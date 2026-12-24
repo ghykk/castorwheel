@@ -15,6 +15,7 @@ same names, as CUDA builds do, a client has one of them, so each is checked on i
 """
 
 import asyncio
+import functools
 import os
 import shutil
 from collections.abc import Iterable
@@ -216,6 +217,10 @@ async def resolve(config: Config, *, versions: bool = False, jobs: int = 4) -> l
             _, err = await process.communicate(_unmarked(case.requirement).encode())
         return " ".join(err.decode("utf-8", "replace").split()) if process.returncode else None
 
+    @functools.cache
+    def combinations(asking: str) -> list[tuple[str, ...]]:
+        return builds(config.upstreams, asking)  # the same for every case of an index
+
     async def run(case: Case) -> None:
         # A package on the default index that needs nothing owned resolves from that index
         # alone, and then does so whichever build a client has. Only when it does not is it
@@ -223,7 +228,7 @@ async def resolve(config: Config, *, versions: bool = False, jobs: int = 4) -> l
         if case.upstream == default and await attempt(case, ()) is None:
             return
         failed: dict[str, list[str]] = {}
-        for owners in builds(config.upstreams, case.upstream):
+        for owners in combinations(case.upstream):
             if problem := await attempt(case, owners):
                 beside = [name for name in owners if name != case.upstream]
                 failed.setdefault(problem, []).append(" and ".join(beside))

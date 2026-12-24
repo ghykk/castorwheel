@@ -152,9 +152,18 @@ def builds(upstreams: Iterable[Upstream], asking: str) -> list[tuple[str, ...]]:
         # them has been given already, so a set they could join is not a new one.
         if not open_ and not closed:
             yield tuple(sorted(u.name for u in chosen))
-        for i, u in enumerate(open_):
-            later = [o for o in open_[i + 1 :] if together(o, u)]
-            yield from grow([*chosen, u], later, [c for c in closed if together(c, u)])
+            return
+        # Every set that no index could join holds the pivot or one it cannot stand beside.
+        # Starting from those alone leaves out the many orders in which indexes that share
+        # nothing could be added, which would otherwise double the work with each index.
+        pivot = max([*open_, *closed], key=lambda p: sum(together(p, o) for o in open_))
+        for u in [o for o in open_ if o is pivot or not together(o, pivot)]:
+            open_ = [o for o in open_ if o is not u]
+            yield from grow(
+                [*chosen, u],
+                [o for o in open_ if together(o, u)],
+                [c for c in closed if together(c, u)],
+            )
             closed = [*closed, u]
 
     first = [u for u in owners if u.name == asking]
