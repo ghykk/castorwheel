@@ -237,6 +237,48 @@ def test_a_sync_refuses_a_mirror_another_is_writing_to_and_plan_only_reads(run):
     assert run("sync", index=index).exit_code == 0
 
 
+BY_PYTHON = """ "lib<2; python_version < '3.13'", "lib>=2; python_version >= '3.13'" """
+
+
+@needs_uv
+def test_requirements_split_by_python_version_are_each_met_on_their_own_targets(run):
+    index = Index("pypi.test")
+    index.add("lib", wheel("lib", "1"), wheel("lib", "2"))
+    assert run("sync", packages=BY_PYTHON, index=index).exit_code == 0
+    page = json.loads((run.mirror / "current/pypi/simple/lib/index.json").read_bytes())
+    assert len(page["files"]) == 2
+    result = run("verify", "--hashes", "--resolve", packages=BY_PYTHON)
+    assert result.exit_code == 0 and "4 checks, 0 failed, 0 skipped" in result.stdout
+
+
+@needs_uv
+def test_a_requirement_for_another_platform_is_neither_mirrored_nor_checked(run):
+    linux = TARGETS.replace('"windows-amd64", ', "")
+    upstream = '[upstream.pypi]\nurl = "https://pypi.test/simple/"\npackages = '
+    toml = linux + upstream + """["winonly; sys_platform == 'win32'", "lib"]"""
+    index = Index("pypi.test")
+    index.add("lib", wheel("lib", "1"))
+    index.add("winonly", wheel("winonly", "1"))
+    synced = run("sync", index=index, toml=toml)
+    assert synced.exit_code == 0 and "applies to no target" in synced.stdout
+    assert not (run.mirror / "current/pypi/simple/winonly").exists()
+    assert not any("winonly" in line for line in index.log)
+    result = run("verify", "--resolve", toml=toml)
+    assert result.exit_code == 0 and "2 checks, 0 failed, 0 skipped" in result.stdout
+
+
+@needs_uv
+def test_requirements_that_contradict_each_other_fail_for_the_target_they_meet_on(run):
+    conflict = """ "lib<2", "lib>=2; python_version >= '3.13'" """
+    index = Index("pypi.test")
+    index.add("lib", wheel("lib", "1"), wheel("lib", "2"))
+    synced = run("sync", packages=conflict, index=index)
+    assert "pypi/lib<2,>=2, needed by the configuration for python 3.13 on" in synced.stdout
+    result = run("verify", "--resolve", packages=conflict)
+    assert result.exit_code == 1 and "6 checks, 2 failed, 0 skipped" in result.stdout
+    assert "lib>=2; python_version >= '3.13' for python 3.13 on windows-amd64" in result.stdout
+
+
 class Terminal(io.StringIO):
     def isatty(self):
         return True

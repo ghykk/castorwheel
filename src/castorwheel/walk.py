@@ -19,6 +19,11 @@ release, to learn what that asks of others, and is then mirrored in full.
 long ago would bring in source releases that no current Python can build.
 
 A minimum in the configuration is a hard stop: nothing else can pull older versions back in.
+
+A requirement named in the configuration limits the package only on the targets its marker
+applies to. `lib<2; python_version < "3.13"` beside `lib>=2; python_version >= "3.13"` asks
+for old versions on one Python and new ones on the other, and the files of both are kept. Two
+requirements that apply to the same target must both hold there.
 """
 
 import re
@@ -76,7 +81,8 @@ class WantInfo:
 @dataclass
 class Project:
     key: Key
-    hard: SpecifierSet
+    hard: SpecifierSet  # the configured minimum: for every target
+    limits: dict[Target, SpecifierSet] = field(default_factory=dict)  # configured, where it applies
     extras: set[str] = field(default_factory=set)
     all_extras: bool = False
     named: bool = False
@@ -115,7 +121,11 @@ def file_version(f: File) -> Version | None:
 
 
 def wanted_on(r: Requirement, target: Target) -> bool:
-    """Whether a requirement's marker, if it has one, applies to this target."""
+    """Whether a requirement's marker, if it has one, applies to this target.
+
+    The one rule for a configured requirement: planning limits a package by it on these
+    targets only, and verification checks it on these targets only.
+    """
     return r.marker is None or any(
         r.marker.evaluate({**e, "extra": ""}) for e in target.environments
     )
@@ -202,6 +212,7 @@ class Walk:
         self.incomplete: list[tuple[Key, str]] = []
         self.unreadable: list[tuple[Key, str, str]] = []
         self.invalid: dict[str, str] = {}
+        self.idle: list[tuple[str, str]] = []  # (upstream, requirement) that no target wants
         self._queue: deque[WantPage | WantInfo] = deque()
         self._unanswered = 0
         self._open_ended: list[tuple[Project, SpecifierSet]] = []
@@ -211,18 +222,23 @@ class Walk:
             {tuple(sorted(e.items())): e for t in targets for e in t.environments}.values()
         )
 
-        named = [(u, Requirement(text)) for u in upstreams for text in u.packages]
-        for u, r in named:  # every hard minimum is known before anything is followed
-            name = canonicalize_name(r.name)
-            if self.route(name, u.name) != [u.name]:
-                raise ValueError(
-                    f"{name} is listed under {u.name} "
-                    f"but served by {', '.join(self.route(name, u.name))}"
-                )
-            self._project(Key(u.name, name), "named in the configuration").hard &= r.specifier
-        for u, r in named:
-            p = self.projects[Key(u.name, canonicalize_name(r.name))]
-            p.all_extras = p.named = True
+        for u in upstreams:  # every configured limit is known before anything is followed
+            for text in u.packages:
+                r = Requirement(text)
+                name = canonicalize_name(r.name)
+                if self.route(name, u.name) != [u.name]:
+                    raise ValueError(
+                        f"{name} is listed under {u.name} "
+                        f"but served by {', '.join(self.route(name, u.name))}"
+                    )
+                wanting = [t for t in targets if wanted_on(r, t)]
+                if not wanting:  # a Windows-only package, say, on a mirror for Linux alone
+                    self.idle.append((u.name, text))
+                    continue
+                p = self._project(Key(u.name, name), "named in the configuration")
+                p.all_extras = p.named = True
+                for t in wanting:
+                    p.limits[t] = p.limits.get(t, SpecifierSet()) & r.specifier
 
     # -------------------------------------------------------------- the caller's side
     def questions(self) -> Iterator[WantPage | WantInfo]:
@@ -244,17 +260,25 @@ class Walk:
             p.missing = True
             return
         p.page = page
-        p.available = {
-            v: fs
-            for v, fs in select(page, self.targets, self.sdists).items()
-            if p.hard.contains(v, prereleases=True)
-        }
+        for version, files in select(page, self.targets, self.sdists).items():
+            if p.hard.contains(version, prereleases=True) and (
+                allowed := self._allowed(p, version, files)
+            ):
+                p.available[version] = allowed
         if p.named and p.available:
             self._keep_from(p, next(iter(p.available)), "the configuration")
-        elif (
-            p.named
-        ):  # for instance a PyTorch build that has no torchaudio yet: say so, and carry on
-            self.unmet[key, str(p.hard)] = "the configuration"
+        # What the configuration asks for and no version meets is said, and the rest goes on.
+        # That is a PyTorch build that has no torchaudio yet, or two requirements that apply
+        # to the same target and contradict each other.
+        asked: dict[str, list[Target]] = {}
+        for t, limit in p.limits.items():
+            asked.setdefault(str(limit & p.hard), []).append(t)
+        for text, wanting in asked.items():
+            if not any(SpecifierSet(text).contains(v, prereleases=True) for v in p.available):
+                everywhere = len(wanting) == len(self.targets)
+                self.unmet[key, text] = "the configuration" + (
+                    "" if everywhere else f" for {', '.join(map(str, wanting))}"
+                )
         for spec in list(p.specs):
             self._consider(p, spec)
 
@@ -281,6 +305,22 @@ class Walk:
         self.unreadable.append((key, filename, reason))
 
     # -------------------------------------------------------------- rules
+    def _allowed(self, p: Project, version: Version, files: list[File]) -> list[File]:
+        """The files of a version that the configuration leaves open to some target.
+
+        A target the configuration says nothing about for this package is open to any version.
+        """
+        if not p.limits:
+            return files
+        free = [
+            t
+            for t in self.targets
+            if t not in p.limits or p.limits[t].contains(version, prereleases=True)
+        ]
+        if len(free) == len(self.targets):
+            return files
+        return [f for f in files if fits(f, free)] if free else []
+
     def route(self, name: str, asking: str) -> list[str]:
         owners = self.owners.get(name)
         if owners is None:
@@ -395,9 +435,9 @@ class Walk:
         for u in self.upstreams.values():
             for text in u.packages:
                 r = Requirement(text)
-                p = self.projects[Key(u.name, canonicalize_name(r.name))]
+                p = self.projects.get(Key(u.name, canonicalize_name(r.name)))
                 served: set[Target] = set()
-                offered = select(p.page, self.targets, self.sdists) if p.page else {}
+                offered = select(p.page, self.targets, self.sdists) if p and p.page else {}
                 for version, files in offered.items():
                     if r.specifier.contains(version, prereleases=True):
                         for f in files:

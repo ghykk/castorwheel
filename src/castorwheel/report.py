@@ -53,6 +53,9 @@ def notes(walk: Walk) -> dict[str, list[str]]:
         "Dependencies written in a form that cannot be parsed": [
             f"{t}: {e}" for t, e in walk.invalid.items()
         ],
+        "Configured requirements whose marker applies to no target, so nothing is mirrored": [
+            f"{upstream}: {text}" for upstream, text in walk.idle
+        ],
     }
 
 

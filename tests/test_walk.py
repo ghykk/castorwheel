@@ -10,6 +10,7 @@ Plain values in and out: nothing here touches a network or a disk.
 from datetime import date
 
 import pytest
+from packaging.version import Version
 
 from castorwheel.dists import Info
 from castorwheel.pages import File, Page
@@ -155,6 +156,54 @@ def test_a_named_package_the_index_does_not_have_yet_is_reported_and_the_rest_go
     assert kept(walk, "torch") == ["2"] and not kept(walk, "audio")
     assert [(str(k), spec, why) for k, spec, why in walk.gaps()] == [
         ("pypi/audio", ">=2", "the configuration")
+    ]
+
+
+BY_PYTHON = ["lib<2; python_version < '3.13'", "lib>=2; python_version >= '3.13'"]
+
+
+def test_configured_requirements_limit_a_package_only_where_their_markers_apply():
+    walk = run(BY_PYTHON, {"lib": {"1": Info(), "2": Info(), "3": Info()}})
+    assert kept(walk, "lib") == ["1", "2", "3"] and not walk.gaps() and not walk.idle
+
+
+def test_a_file_only_a_target_shut_out_by_the_configuration_could_use_is_left_out():
+    old, new = (f"lib-2-cp{v}-cp{v}-manylinux_2_28_x86_64.whl" for v in ("312", "313"))
+    walk = run(BY_PYTHON, {"lib": {"1": Info(), old: Info(), new: Info()}})
+    assert [f.filename for f in walk.projects[Key("pypi", "lib")].kept[Version("2")]] == [new]
+
+
+def test_a_dependency_cannot_bring_back_what_the_configuration_shuts_out_on_every_target():
+    walk = run(
+        ["lib>=2; python_version < '3.13'", "lib>=3; python_version >= '3.13'", "a"],
+        {"a": {"1": Info(["lib<2"])}, "lib": {"1": Info(), "2": Info(), "3": Info()}},
+    )
+    assert kept(walk, "lib") == ["2", "3"]
+    assert [(str(k), spec) for k, spec, _ in walk.gaps()] == [("pypi/lib", "<2")]
+
+
+def test_a_requirement_whose_marker_fits_no_target_is_set_aside_and_said():
+    for_windows = "winonly>=2; sys_platform == 'win32'"
+    index = {"a": {"1": Info()}, "winonly": {"1": Info(), "2": Info()}}
+    walk = run([for_windows, "a"], index)
+    assert kept(walk, "winonly") is None and not walk.gaps()
+    assert walk.idle == [("pypi", for_windows)] and walk.unavailable() == {"pypi": {}}
+    # reached some other way, the package is not held to a limit meant for Windows
+    index["a"]["1"] = Info(["winonly"])
+    assert kept(run([for_windows, "a"], index), "winonly") == ["1", "2"]
+
+
+def test_requirements_that_contradict_each_other_on_one_target_are_reported():
+    index = {"lib": {"1": Info(), "2": Info()}}
+    walk = run(["lib<2", "lib>=2"], index)
+    assert not kept(walk, "lib")
+    assert [(str(k), s, why) for k, s, why in walk.gaps()] == [
+        ("pypi/lib", "<2,>=2", "the configuration")
+    ]
+    walk = run(["lib<2", "lib>=2; python_version >= '3.13'"], index)
+    assert kept(walk, "lib") == ["1"]  # what Python 3.12 was promised still arrives
+    assert [(str(k), s, why) for k, s, why in walk.gaps()] == [
+        ("pypi/lib", "<2,>=2", "the configuration for python 3.13 on ubuntu-24.04-x86_64")
     ]
 
 

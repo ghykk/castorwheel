@@ -46,6 +46,7 @@ Results go to standard output, and the log goes to standard error. Give `-c FILE
 
 - **One lowest version per package, for the whole mirror.** Each requirement found accepts some oldest version. The lowest of those is where the package starts, and every later version is mirrored too. The requirements of every version kept are then followed in the same way.
 - **A minimum you set is final.** With `flask>=3`, nothing can bring Flask 2 back. If something does ask for it, `plan` reports the gap. Use `[minimums]` to do the same for packages you did not name.
+- **A requirement with a marker limits only the targets it applies to.** `"numpy<2; python_version < '3.13'"` beside `"numpy>=2; python_version >= '3.13'"` mirrors old releases for one Python and new ones for the other. Requirements that apply to the same target must all hold there, and `plan` reports the gap when they cannot. A requirement whose marker fits none of your targets mirrors nothing, and `plan` says so. `verify --resolve` uses the same rule to decide where each requirement is checked.
 - **Extras:** all of them for packages you name, and only the ones asked for further down.
 - **Files:** only wheels that one of your targets can install. A source archive is kept when some target has no wheel for that version, along with the tools to build it.
 - **Metadata:** pages list only files the mirror holds. Wheel metadata, sizes and Python limits are filled in when an index leaves them out, as PyTorch's does.
