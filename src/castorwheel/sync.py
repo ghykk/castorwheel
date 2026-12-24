@@ -47,6 +47,7 @@ class Report:
     written: int = 0
     failed: list[str] = field(default_factory=list)
     withdrawn: list[str] = field(default_factory=list)  # still mirrored, no longer upstream
+    moved: list[str] = field(default_factory=list)  # taken off an index that no longer owns them
     switched: bool = False  # whether the index moved to a new generation
     generation: str | None = None  # the generation in use afterwards
 
@@ -219,6 +220,22 @@ class Mirror:
         await asyncio.gather(*(measure(f) for f in unsized))
         return out
 
+    def moved(self) -> list[str]:
+        """Projects an index still serves though the configuration now gives them to another.
+
+        A name is served by the indexes that own it and by no other, or a client with both
+        indexes would be offered two different builds. So when ownership changes, the next
+        generation leaves the project's pages out of the index that lost it. The files stay
+        at their addresses, which lock files hold, and are no longer listed.
+        """
+        out = []
+        for name, store in self.stores.items():
+            for project in store.projects():
+                if not self.walk.serves(name, project):
+                    now = ", ".join(self.walk.route(project, name))
+                    out.append(f"{project}: leaves {name}, which no longer owns it, for {now}")
+        return sorted(out)
+
     def new_projects(self) -> list[Key]:
         have = {name: set(store.projects()) for name, store in self.stores.items()}
         return sorted(
@@ -261,7 +278,7 @@ class Mirror:
             return await self._publish(partial)
 
     async def _publish(self, partial: bool) -> Report:
-        report = Report([str(k) for k in self.new_projects()])
+        report = Report([str(k) for k in self.new_projects()], moved=self.moved())
         todo = [
             (p.key, f)
             for p in self.walk.projects.values()
@@ -383,8 +400,12 @@ class Mirror:
                 yield f"{where}/index.html", made[1]
         unavailable = self.walk.unavailable()
         for name, store in self.stores.items():
-            for project in store.projects():  # the mirror only grows: what was served stays
-                if project not in listed[name] and (old := store.page(project)) is not None:
+            # The mirror only grows: what was served stays, except on an index that no
+            # longer owns the name. See `moved`.
+            for project in store.projects():
+                if project in listed[name] or not self.walk.serves(name, project):
+                    continue
+                if (old := store.page(project)) is not None:
                     listed[name].append(project)
                     yield f"{name}/simple/{project}/index.json", old[0]
                     yield f"{name}/simple/{project}/index.html", old[1]

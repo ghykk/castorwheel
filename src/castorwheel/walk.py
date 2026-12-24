@@ -348,6 +348,11 @@ class Walk:
             return [self.default]
         return [asking] if asking in owners else owners
 
+    def serves(self, upstream: str, name: str) -> bool:
+        """Whether this index is one a name may be served from: `route`, asked the other way."""
+        owners = self.owners.get(name)
+        return upstream == self.default if owners is None else upstream in owners
+
     def _project(self, key: Key, why: str) -> Project:
         if key not in self.projects:
             self.projects[key] = Project(key, self.minimums.get(key.name, SpecifierSet()), why=why)

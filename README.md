@@ -57,6 +57,8 @@ New names deserve a look before they cross the airgap: old releases sometimes de
 
 Each `[upstream.*]` becomes its own directory and its own index. Names under `owns` are served from that index and never from the others. Everything else goes to the one upstream without an `owns` list.
 
+That holds for a mirror that already exists too. If you give a name to another index, say by adding a PyTorch index to a mirror that had torch from PyPI, the next sync takes the package's pages off the index that lost it, so no client is offered two different builds. `plan` lists such packages beforehand and `sync` lists them as it does it. The files themselves stay where they were, so a lock file that holds their addresses still installs. They are no longer listed.
+
 This keeps clients from choosing the wrong PyTorch. The PyPI mirror never contains torch, so `--extra-index-url` has only one place to find it.
 
 ### PyTorch

@@ -132,13 +132,14 @@ def plan(
             LOG.info("Reading indexes and metadata")
             walk = await mirror.explore()
             pending = await mirror.pending()
-            new = mirror.new_projects()
+            new, moved = mirror.new_projects(), mirror.moved()
             requests = net.requests
         if as_json:
-            out.stream.write(json.dumps(report.plan_data(walk, pending, new), indent=1) + "\n")
+            data = report.plan_data(walk, pending, new, moved)
+            out.stream.write(json.dumps(data, indent=1) + "\n")
         else:
             limit = 10**9 if everything else report.SHORT
-            report.show_plan(out, walk, pending, new, requests, limit)
+            report.show_plan(out, walk, pending, new, moved, requests, limit)
         return 0
 
     _run(ctx, work, lock=True)

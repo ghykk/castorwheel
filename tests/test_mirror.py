@@ -28,7 +28,7 @@ from castorwheel.cli import only_run
 from castorwheel.config import ConfigError, load
 from castorwheel.net import Net, retry_after
 from castorwheel.pages import File
-from castorwheel.store import Busy, Store, generation, writing
+from castorwheel.store import Busy, Store, digest, generation, writing
 from castorwheel.sync import Mirror
 from castorwheel.verify import NOTHING
 from castorwheel.verify import cases as verify_cases
@@ -197,6 +197,63 @@ def test_a_configured_limit_that_shuts_out_what_upstream_has_is_not_blamed_on_up
     mirror, _ = sync(cfg, pypi())
     assert mirror.walk.unavailable() == {"pypi": {}}
     assert {c.problem for c in verify_cases(cfg)} == {NOTHING}
+
+
+def owned_torch(*names):
+    """Indexes that each own torch and serve their own build of it, with their configuration."""
+    indexes, more = [], ""
+    for name in names:
+        more += f'[upstream.{name}]\nurl = "https://{name}.test/simple/"\n'
+        more += 'packages = ["torch>=2"]\nowns = ["torch"]\n'
+        indexes.append(Index(f"{name}.test"))
+        indexes[-1].add("torch", wheel("torch", f"2.0+{name}"))
+    return indexes, more
+
+
+def test_a_package_given_to_another_index_is_withdrawn_from_the_one_that_had_it(tmp_path):
+    main = pypi()
+    main.add("torch", wheel("torch", "3.0"))
+    main.add("six", wheel("six", "1.0"))
+    cfg = config(tmp_path, '"torch", "six", "app"')
+    assert sync(cfg, main)[1].moved == []
+    old = listed(cfg, "torch")["torch-3.0-py3-none-any.whl"]
+    address = (cfg.mirror / "current/pypi/simple/torch" / old["url"]).resolve()
+
+    builds, more = owned_torch("cu1", "cu2")
+    cfg = config(tmp_path, '"six"', more)
+    mirror, report = sync(cfg, main, *builds)
+    assert report.switched and report.moved == [
+        "torch: leaves pypi, which no longer owns it, for cu1, cu2"
+    ]
+    # torch is offered by the indexes that own it, each with its own build, and by no other
+    assert not (cfg.mirror / "current/pypi/simple/torch").exists()
+    assert set(listed(cfg, "torch", "cu1")) == {"torch-2.0+cu1-py3-none-any.whl"}
+    assert set(listed(cfg, "torch", "cu2")) == {"torch-2.0+cu2-py3-none-any.whl"}
+    # what else the mirror had stays, named in the configuration or not
+    assert Store(cfg.mirror, "pypi").catalog() == (["app", "lib", "six"], [])
+    # and a lock file that holds the old file's address still finds it there
+    assert address.is_file() and digest(address) == old["hashes"]["sha256"]
+    assert address == (cfg.mirror / "current/pypi/files").resolve() / address.relative_to(
+        cfg.mirror / "pypi/files"
+    )
+    for name in ("pypi", "cu1", "cu2"):
+        assert Store(cfg.mirror, name).check(hashes=True)[1] == []
+    assert mirror.moved() == []
+    _, again = sync(cfg, main, *builds)
+    assert not again.switched and again.moved == []
+
+
+def test_a_package_handed_back_to_the_default_index_leaves_the_index_that_owned_it(tmp_path):
+    main = pypi()
+    main.add("torch", wheel("torch", "3.0"))
+    builds, more = owned_torch("cu1")
+    sync(config(tmp_path, '"app"', more), main, *builds)
+    handed_back = '[upstream.cu1]\nurl = "https://cu1.test/simple/"\nowns = ["other"]\n'
+    cfg = config(tmp_path, '"app", "torch"', handed_back)
+    _, report = sync(cfg, main, *builds)
+    assert report.moved == ["torch: leaves cu1, which no longer owns it, for pypi"]
+    assert not (cfg.mirror / "current/cu1/simple").exists()
+    assert set(listed(cfg, "torch")) == {"torch-3.0-py3-none-any.whl"}
 
 
 def test_an_index_taken_out_of_the_configuration_keeps_serving_what_it_had(tmp_path):

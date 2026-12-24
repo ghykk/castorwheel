@@ -63,7 +63,12 @@ def _bytes(files: list[File]) -> int:
     return sum(f.size or 0 for f in files)
 
 
-def plan_data(walk: Walk, pending: dict[Key, list[File]], new: list[Key]) -> dict[str, Any]:
+MOVED = "Changed index, so withdrawn from the old one. Files stay at their addresses"
+
+
+def plan_data(
+    walk: Walk, pending: dict[Key, list[File]], new: list[Key], moved: list[str]
+) -> dict[str, Any]:
     """The plan as plain data, for `plan --json`."""
     projects = {}
     for p in sorted(walk.projects.values(), key=lambda p: str(p.key)):
@@ -78,6 +83,7 @@ def plan_data(walk: Walk, pending: dict[Key, list[File]], new: list[Key]) -> dic
     return {
         "projects": projects,
         "new": [str(k) for k in new],
+        "moved": moved,
         "download-files": sum(map(len, pending.values())),
         "download-bytes": sum(map(_bytes, pending.values())),
         "notes": notes(walk),
@@ -85,7 +91,13 @@ def plan_data(walk: Walk, pending: dict[Key, list[File]], new: list[Key]) -> dic
 
 
 def show_plan(
-    out: Out, walk: Walk, pending: dict[Key, list[File]], new: list[Key], requests: int, limit: int
+    out: Out,
+    walk: Walk,
+    pending: dict[Key, list[File]],
+    new: list[Key],
+    moved: list[str],
+    requests: int,
+    limit: int,
 ) -> None:
     rows = []
     for k in new:
@@ -98,6 +110,7 @@ def show_plan(
         )
     listed = [f"{size(n):>9}  {text}" for n, text in sorted(rows, reverse=True)]
     _section(out, "New projects", listed, limit)
+    _section(out, MOVED, moved, limit)
     for title, lines in notes(walk).items():
         _section(out, title, lines, limit)
     wanted = sum(len(files) for p in walk.projects.values() for files in p.kept.values())
@@ -117,6 +130,7 @@ def show_plan(
 def show_sync(out: Out, walk: Walk, report: Report, limit: int) -> None:
     _section(out, "New projects", report.new_projects, limit)
     _section(out, "Kept, though no longer upstream", report.withdrawn, limit)
+    _section(out, MOVED, report.moved, limit)
     for title, lines in notes(walk).items():
         _section(out, title, lines, limit)
     _section(out, "FAILED", report.failed, limit, "bold red")

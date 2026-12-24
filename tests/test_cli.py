@@ -17,7 +17,7 @@ import sys
 import pytest
 from fake import Index, transport, wheel
 from rich.logging import RichHandler
-from test_mirror import TOML, pypi
+from test_mirror import PYTORCH, TOML, pypi
 from typer.testing import CliRunner
 
 from castorwheel import cli
@@ -42,7 +42,7 @@ def run(tmp_path, monkeypatch):
 
     def invoke(*args, packages='"app>=1"', index=None, where=True, toml=None):
         if index is not None:
-            served[:] = [index]
+            served[:] = index if isinstance(index, list) else [index]
         (tmp_path / "castorwheel.toml").write_text(toml or TOML.format(packages=packages))
         before = ["-c", str(tmp_path / "castorwheel.toml")] if where else []
         result = CliRunner().invoke(cli.app, [*before, *args])
@@ -250,6 +250,29 @@ def test_a_sync_that_could_not_read_what_a_wheel_requires_ends_with_status_1(run
     again = run("sync", index=index)
     assert again.exit_code == 0 and "Switched to generation 000001" in again.stdout
     assert (run.mirror / "current/pypi/simple/lib/index.json").is_file()
+
+
+def test_plan_and_sync_say_which_packages_change_index(run):
+    main = Index("pypi.test")
+    main.add("torch", wheel("torch", "3.0"))
+    main.add("six", wheel("six", "1.0"))
+    assert run("sync", packages='"torch", "six"', index=main).exit_code == 0
+    build = Index("pt.test")
+    build.add("torch", wheel("torch", "2.0+cu1"))
+    toml = TOML.format(packages='"six"') + PYTORCH
+    said = "torch: leaves pypi, which no longer owns it, for pt"
+    plan = run("plan", index=[main, build], toml=toml)
+    assert plan.exit_code == 0 and "Changed index, so withdrawn from the old one" in plan.stdout
+    assert said in plan.stdout
+    as_json = run("plan", "--json", index=[main, build], toml=toml)
+    assert json.loads(as_json.stdout)["moved"] == [said]
+    assert (run.mirror / "current/pypi/simple/torch").exists()  # a plan changes nothing
+    synced = run("sync", index=[main, build], toml=toml)
+    assert synced.exit_code == 0 and said in synced.stdout
+    assert not (run.mirror / "current/pypi/simple/torch").exists()
+    assert (run.mirror / "current/pt/simple/torch/index.json").is_file()
+    assert run("verify", "--hashes", toml=toml).exit_code == 0
+    assert said not in run("plan", index=[main, build], toml=toml).stdout
 
 
 BY_PYTHON = """ "lib<2; python_version < '3.13'", "lib>=2; python_version >= '3.13'" """
