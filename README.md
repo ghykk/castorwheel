@@ -27,13 +27,15 @@ Mirrors the Python packages you name, and everything they need, into a plain dir
 
 To add a package, add a line to the configuration and run `sync` again. Files already mirrored are never removed, even if they disappear upstream. `sync` lists those.
 
-`verify --resolve` checks every requirement in the configuration, as written, on every target, and each extra on the newest version that target can install. It fails when the mirror cannot satisfy one, and names the requirement and the target. A requirement that the upstream index itself could not serve at the last sync, such as a Linux-only package on Windows, is listed as skipped. `--strict` turns those into failures, and `--every-version` also checks each mirrored version.
+`verify` needs no network and no uv. It reads each index's list of projects and fails when a listed project lacks either of its pages, or a page names a file that is absent or of the wrong size. `--hashes` also reads every file and compares its hash. It fails too when `current` is missing, is not a link, or points to a generation that is not there, because nothing is served from such a directory. `sync` refuses such a mirror too and changes nothing: without the link it would take the mirror for a new one and clear its generations away. Its message gives the `ln -s` command that puts the link back. A first sync that was stopped, even just before its switch, is simply taken up again. An index that nothing was published to is sound and passes. Run it on a copy of the mirror to see that the copy is whole.
+
+`verify --resolve` checks every requirement in the configuration, as written, on every target, and each extra on the newest version that target can install. It fails when the mirror cannot satisfy one, and names the requirement and the target. A requirement that the upstream index itself could not serve at the last sync, such as a Linux-only package on Windows, is listed as skipped. `--strict` turns those into failures, and `--every-version` also checks each mirrored version. uv is given the indexes a client would have: the default one, and the index that owns a name wherever one does. A package on PyPI that needs torch is therefore resolved with torch from its PyTorch index. With several CUDA builds it is resolved once for each build, never with two at once, and a failure names the build.
 
 `plan` does not touch the mirror. It does download source archives into `state`, because their build requirements are only written inside them, and `sync` then reuses them.
 
 ### Output and exit status
 
-Results go to standard output, and the log goes to standard error. Give `-c FILE` and the other general options before the command: `castorwheel -c mirror.toml sync`.
+Results go to standard output, and the log goes to standard error. Give `-c FILE` and the other general options before the command: `castorwheel -c mirror.toml sync`. `--mirror DIR` is one of them. It names the mirror directory in place of the one in the configuration file, which is how a copy is checked: `castorwheel --mirror /media/transfer/mirror verify --hashes`. `verify` starts by printing the directory it checks, and fails when that directory is not there.
 
 - On a terminal the log is styled with rich. Through a pipe, in a file, under cron or journald, it is plain lines with no escape sequences and nothing redrawn. `--plain` forces that on a terminal too.
 - `--syslog` sends the log to the system log instead. `-q` logs only warnings and errors, and `-v` logs more.
@@ -44,6 +46,7 @@ Results go to standard output, and the log goes to standard error. Give `-c FILE
 
 - **One lowest version per package, for the whole mirror.** Each requirement found accepts some oldest version. The lowest of those is where the package starts, and every later version is mirrored too. The requirements of every version kept are then followed in the same way.
 - **A minimum you set is final.** With `flask>=3`, nothing can bring Flask 2 back. If something does ask for it, `plan` reports the gap. Use `[minimums]` to do the same for packages you did not name.
+- **A requirement with a marker limits only the targets it applies to.** `"numpy<2; python_version < '3.13'"` beside `"numpy>=2; python_version >= '3.13'"` mirrors old releases for one Python and new ones for the other. Requirements that apply to the same target must all hold there, and `plan` reports the gap when they cannot. A requirement whose marker fits none of your targets mirrors nothing, and `plan` says so. `verify --resolve` uses the same rule: it checks each requirement on the targets it applies to, and where several apply to one target it also checks them as one, so two that each pass with a different version still fail together.
 - **Extras:** all of them for packages you name, and only the ones asked for further down.
 - **Files:** only wheels that one of your targets can install. A source archive is kept when some target has no wheel for that version, along with the tools to build it.
 - **Metadata:** pages list only files the mirror holds. Wheel metadata, sizes and Python limits are filled in when an index leaves them out, as PyTorch's does.
@@ -53,6 +56,8 @@ New names deserve a look before they cross the airgap: old releases sometimes de
 ## Several indexes
 
 Each `[upstream.*]` becomes its own directory and its own index. Names under `owns` are served from that index and never from the others. Everything else goes to the one upstream without an `owns` list.
+
+That holds for a mirror that already exists too. If you give a name to another index, say by adding a PyTorch index to a mirror that had torch from PyPI, the next sync takes the package's pages off the index that lost it, so no client is offered two different builds. `plan` lists such packages beforehand and `sync` lists them as it does it. The pages leave the old index only once an index that owns the name has the package to serve. Until then they stay, and both commands say so each time, because something still mirrored may need the package. The files themselves stay where they were, so a lock file that holds their addresses still installs. They are no longer listed.
 
 This keeps clients from choosing the wrong PyTorch. The PyPI mirror never contains torch, so `--extra-index-url` has only one place to find it.
 
@@ -116,6 +121,7 @@ The mirror directory looks like this:
       generations/000041/...                the generation before, kept for readers still on it
       pypi/files/<ab>/<sha256>/<file>       the files themselves, written once and never changed
       pytorch-cu135/files/...
+      .lock                                 held by the one sync that is writing
 
 A sync works in three steps.
 
@@ -127,10 +133,14 @@ What follows from that:
 
 - At every moment, `current` is one complete index: the one from before the sync or the one after it. This holds across every index in the mirror, so a new torch and the PyPI packages it needs appear together.
 - A sync that is interrupted, at any point, changes nothing that is served. The next run clears what it left behind.
+- One sync writes to a mirror directory at a time, whatever state directory each works from. A second one ends at once with status 1 and changes nothing. Where the system has no file locks, a sync that finds `current` moved by another one stops before its own switch. `plan` and `verify` only read, and run at any time.
 - An index you take out of the configuration keeps its pages and files in every later generation. Lock files hold its addresses, so nothing that was served goes away.
 - A sync with a failed download does not switch. It exits 1 and the mirror keeps serving the previous generation. Run it again, or pass `--partial` to switch without the files that failed.
+- A file is published only after what it requires has been read and followed. When a wheel's metadata file cannot be fetched, the requirements are read from the wheel itself. When nothing about it can be fetched while dependencies are being worked out, the file counts as failed even if its download succeeds later: the sync does not switch, and the next run reads the requirements from the copy already in place. `--partial` leaves such a file out.
 - A sync that finds nothing new makes no generation and writes nothing.
 - Any snapshot of the directory is a consistent index. To be sure it also holds everything you configured, take it after `castorwheel sync` exits 0 and `castorwheel verify --resolve` passes.
+
+To carry the mirror across an air gap and know that what arrived is the generation someone approved, see [docs/air-gap-transfer.md](docs/air-gap-transfer.md). It is an optional recipe that signs a list of the mirror's contents with your own signing tool and checks it, with `verify --hashes`, before the receiving side switches.
 
 `keep-generations` sets how many generations stay on disk, 2 unless you say otherwise. A generation is only pages, a few megabytes even for a large mirror.
 
@@ -150,6 +160,8 @@ Two things to know. The directory needs a file system with symbolic links, and c
     uv run ruff check && uv run ruff format --check
     uv run mypy src
     uv run reuse lint                         # every file carries its licence
+
+CI names each GitHub Action by the commit of a release, with the release in a comment beside it, and installs one stated uv in every job. Dependabot proposes newer actions each week (`.github/dependabot.yml`). The uv version is the `UV_VERSION` line at the top of `.github/workflows/ci.yml`: raise it by hand, and raise the `uv_build` range in `pyproject.toml` with it when the minor version changes.
 
 The code is licensed under MIT. See `LICENSES/MIT.txt`.
 

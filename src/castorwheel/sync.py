@@ -9,8 +9,11 @@ must reach the disk before the next step run in a worker thread.
 """
 
 import asyncio
+import contextlib
 import json
+import struct
 import threading
+import zlib
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -30,6 +33,8 @@ from castorwheel.store import (
     generation,
     retired,
     switch,
+    unusable,
+    writing,
 )
 from castorwheel.walk import Key, Walk, WantInfo, WantPage, file_version
 
@@ -45,8 +50,17 @@ class Report:
     written: int = 0
     failed: list[str] = field(default_factory=list)
     withdrawn: list[str] = field(default_factory=list)  # still mirrored, no longer upstream
+    moved: list[str] = field(default_factory=list)  # taken off an index that no longer owns them
     switched: bool = False  # whether the index moved to a new generation
     generation: str | None = None  # the generation in use afterwards
+
+
+def _moves(project: str, index: str, owners: list[str], ready: bool) -> str:
+    """One line on a project that an index serves and no longer owns."""
+    now = ", ".join(owners)
+    if ready:
+        return f"{project}: leaves {index}, which no longer owns it, for {now}"
+    return f"{project}: stays on {index} until an index that owns it now serves it ({now})"
 
 
 class Mirror:
@@ -55,6 +69,10 @@ class Mirror:
         self.stores = {u.name: Store(config.mirror, u.name) for u in config.upstreams}
         self._listed: dict[Key, dict[str, str]] = {}  # what a project's page already serves
         self._busy: dict[str, asyncio.Lock] = {}  # one worker per file address
+        self._writer = False
+        # Files whose requirements no request could bring back. What they need was not
+        # followed, so the walk is not known to be whole, and they cannot be published.
+        self._unread: dict[tuple[Key, str], str] = {}
         self.walk = Walk(
             config.targets,
             config.upstreams,
@@ -122,6 +140,10 @@ class Mirror:
                 async with self._one(f):
                     info = await asyncio.to_thread(dists.read_sdist, await self._fetch(q.key, f))
         except (FetchError, dists.DistError) as e:
+            # A file that is there and says nothing usable is what it is, and is mirrored as
+            # such. One that could not be fetched may well say something on the next try.
+            if isinstance(e, FetchError):
+                self._unread[q.key, f.filename] = str(e)
             self.walk.feed_unreadable(q.key, f.filename, str(e))
         else:
             self.walk.feed_info(q.key, f.filename, info)
@@ -141,10 +163,8 @@ class Mirror:
             saved = self.stores[key.upstream].path(sha, f.filename + ".metadata")
             if (data := await aread(saved)) is not None:
                 return data
-        if f.metadata:
-            sha = f.metadata.get("sha256") if isinstance(f.metadata, dict) else None
-            if data := await self.net.constant(f.url + ".metadata", sha):
-                return data
+        if data := await self._metadata_file(f):
+            return data
         slot = self.net._slot("extracted", f.url)
         if (data := await aread(slot)) is not None:
             return data
@@ -158,13 +178,30 @@ class Mirror:
                 span = reader.send(await self.net.span(f.url, *span))
         except StopIteration as done:
             data = done.value
-        except RuntimeError as e:  # no byte ranges here, so the whole file it is
-            if not isinstance(e, FetchError):
-                raise
+        except (FetchError, dists.DistError, struct.error, zlib.error) as e:
+            # No byte ranges here, or ranges that do not hold what the end of a wheel holds.
+            # A reply that is short or mangled reads just like a broken archive, so this
+            # says nothing yet about the wheel. The whole file settles it.
+            LOG.debug("%s: %s. Reading the whole file instead", f.url, e)
             async with self._one(f):
                 data = await asyncio.to_thread(dists.wheel_metadata, await self._fetch(key, f))
         await awrite(slot, data)
         return data
+
+    async def _metadata_file(self, f: File) -> bytes | None:
+        """The metadata upstream serves beside a wheel, if it does and it is as advertised.
+
+        The wheel holds the same thing, so a metadata file that cannot be fetched is no reason
+        to give up on the wheel: the caller reads it from there.
+        """
+        if not f.metadata:
+            return None
+        sha = f.metadata.get("sha256") if isinstance(f.metadata, dict) else None
+        try:
+            return await self.net.constant(f.url + ".metadata", sha)
+        except FetchError as e:
+            LOG.warning("%s. Reading the wheel itself instead", e)
+            return None
 
     async def _fetch(self, key: Key, f: File) -> Path:
         """A verified local copy: from the mirror, from an earlier download, or from upstream."""
@@ -196,6 +233,32 @@ class Mirror:
         await asyncio.gather(*(measure(f) for f in unsized))
         return out
 
+    def moved(self) -> list[str]:
+        """Projects an index still serves though the configuration now gives them to another,
+        and what the next generation does with each. A forecast, for `plan`.
+
+        A name is served by the indexes that own it and by no other, or a client with both
+        indexes would be offered two different builds. So when ownership changes, the next
+        generation leaves the project's pages out of the index that lost it. The files stay
+        at their addresses, which lock files hold, and are no longer listed.
+
+        That waits until an owner has the project to serve. Something still mirrored may
+        need it, and an owner nobody asked anything of has nothing: taking the old pages
+        away then would leave the name on no index at all.
+        """
+        out = []
+        for name, store in self.stores.items():
+            for project in store.projects():
+                if not self.walk.serves(name, project):
+                    owners = self.walk.route(project, name)
+                    ready = any(
+                        project in self.stores[o].projects()
+                        or ((p := self.walk.projects.get(Key(o, project))) and p.kept)
+                        for o in owners
+                    )
+                    out.append(_moves(project, name, owners, bool(ready)))
+        return sorted(out)
+
     def new_projects(self) -> list[Key]:
         have = {name: set(store.projects()) for name, store in self.stores.items()}
         return sorted(
@@ -208,12 +271,40 @@ class Mirror:
         )
 
     # ---------------------------------------------------------------- downloading and publishing
+    @contextlib.contextmanager
+    def writer(self) -> Iterator[None]:
+        """Claim the mirror directory for writing, or raise `Busy` if another sync has it.
+
+        `publish` claims it for itself. Claiming it earlier, around `explore` too, lets a
+        second sync end before it has asked the network for anything.
+        """
+        if self._writer:
+            yield
+            return
+        with writing(self.config.mirror):
+            self._writer = True
+            try:
+                yield
+            finally:
+                self._writer = False
+
     async def publish(self, *, partial: bool = False) -> Report:
         """Fetch what is missing, then switch the whole index to the new state in one step.
 
         When a file cannot be fetched nothing is switched, and the mirror keeps showing its
         previous state, unless `partial` allows publishing without the missing files.
+
+        The mirror directory is held from the first file written until the old generations
+        are removed, so that no other sync writes to it in between.
         """
+        with self.writer():
+            return await self._publish(partial)
+
+    async def _publish(self, partial: bool) -> Report:
+        # What the mirror serves is carried into the next generation from the one in use.
+        # If that cannot be read, a sync would quietly publish a mirror that forgot it.
+        if fault := unusable(self.config.mirror):
+            raise RuntimeError(f"{fault}. Nothing was changed: restore the mirror first")
         report = Report([str(k) for k in self.new_projects()])
         todo = [
             (p.key, f)
@@ -255,6 +346,17 @@ class Mirror:
             await asyncio.gather(*jobs, return_exceptions=True)
             raise
 
+        # A file is published only once what it requires has been read and followed. One
+        # whose requirements could not be fetched is in place by now all the same, where the
+        # next run reads them from, but it counts as failed here.
+        for (key, filename), why in self._unread.items():
+            if (key, filename) not in lost:
+                lost.add((key, filename))
+                report.failed.append(
+                    f"{key}: {filename}: what it requires could not be read, so its "
+                    f"dependencies were not followed: {why}"
+                )
+
         # Every file is in place. Until the switch below, readers and snapshots see the
         # previous generation, whole. A generation with files missing is never switched to.
         if lost and not partial:
@@ -262,6 +364,7 @@ class Mirror:
             report.written = sum(s.written for s in self.stores.values())
             return report
         withdrawn: set[str] = set()
+        moved: set[str] = set()
         before = [s.live for s in self.stores.values() if s.live.parent == self.config.mirror]
         gone = retired(self.config.mirror, self.stores)
         for name in gone:
@@ -272,7 +375,7 @@ class Mirror:
                 switch,
                 self.config.mirror,
                 [*self.stores, *gone],
-                lambda: self._generation(lost, withdrawn, gone),
+                lambda: self._generation(lost, withdrawn, gone, moved),
                 self.config.keep_generations,
                 stop.is_set,
             )
@@ -300,6 +403,7 @@ class Mirror:
             )
         report.generation = generation(self.config.mirror)
         report.withdrawn = sorted(withdrawn)
+        report.moved = sorted(moved)
         report.pages = sum(  # <upstream>/simple/<project>/index.json
             rel.endswith("/index.json") and rel.count("/") == 3 for rel in changed or []
         )
@@ -307,9 +411,17 @@ class Mirror:
         return report
 
     def _generation(
-        self, lost: set[tuple[Key, str]], withdrawn: set[str], gone: Iterable[str] = ()
+        self,
+        lost: set[tuple[Key, str]],
+        withdrawn: set[str],
+        gone: Iterable[str] = (),
+        moved: set[str] | None = None,
     ) -> Iterator[tuple[str, bytes]]:
-        """Every file of the next generation, as (path within it, content). Blocking."""
+        """Every file of the next generation, as (path within it, content). Blocking.
+
+        `withdrawn` and `moved` are filled in with what was found on the way, for the report.
+        """
+        moved = set() if moved is None else moved
         listed: dict[str, list[str]] = {name: [] for name in self.stores}
         for p in self.walk.projects.values():
             kept = [f for files in p.kept.values() for f in files]
@@ -324,12 +436,28 @@ class Mirror:
                 yield f"{where}/index.json", made[0]
                 yield f"{where}/index.html", made[1]
         unavailable = self.walk.unavailable()
+        # The mirror only grows: what an index served, and may still serve, stays.
+        misplaced = []
         for name, store in self.stores.items():
-            for project in store.projects():  # the mirror only grows: what was served stays
-                if project not in listed[name] and (old := store.page(project)) is not None:
+            for project in store.projects():
+                if project in listed[name]:
+                    continue
+                if not self.walk.serves(name, project):
+                    misplaced.append((name, project))
+                elif (old := store.page(project)) is not None:
                     listed[name].append(project)
                     yield f"{name}/simple/{project}/index.json", old[0]
                     yield f"{name}/simple/{project}/index.html", old[1]
+        # What an index no longer owns leaves it, once an owner serves it. See `moved`.
+        for name, project in misplaced:
+            owners = self.walk.route(project, name)
+            ready = any(project in listed[o] for o in owners)
+            moved.add(_moves(project, name, owners, ready))
+            if not ready and (old := self.stores[name].page(project)) is not None:
+                listed[name].append(project)
+                yield f"{name}/simple/{project}/index.json", old[0]
+                yield f"{name}/simple/{project}/index.html", old[1]
+        for name in self.stores:
             if listed[name]:
                 root = pages.render_root(sorted(listed[name]))
                 yield f"{name}/simple/index.json", root[0]
@@ -352,10 +480,9 @@ class Mirror:
         if not f.is_wheel:
             f.metadata = False
             return
-        advertised = f.metadata.get("sha256") if isinstance(f.metadata, dict) else None
-        data = await aread(store.path(sha, f.filename + ".metadata"))
-        if data is None and f.metadata:
-            data = await self.net.constant(f.url + ".metadata", advertised)
+        data = await aread(store.path(sha, f.filename + ".metadata")) or (
+            await self._metadata_file(f)
+        )
         if data is None:  # upstream has none, or it is wrong: the wheel itself is the authority
             data = await asyncio.to_thread(dists.wheel_metadata, path)
         f.metadata = await asyncio.to_thread(store.put_metadata, sha, f.filename, data)

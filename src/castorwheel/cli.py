@@ -11,8 +11,8 @@ import asyncio
 import contextlib
 import json
 import tomllib
-from collections.abc import Callable, Coroutine, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -24,7 +24,7 @@ from castorwheel.config import Config, ConfigError, load
 from castorwheel.net import FetchError, Net
 from castorwheel.output import LOG, SYSLOG_SOCKET, Out, setup_logging
 from castorwheel.pages import PageError
-from castorwheel.store import Store
+from castorwheel.store import CURRENT, Store, locked, unusable
 from castorwheel.sync import Mirror
 from castorwheel.verify import resolve
 
@@ -62,23 +62,12 @@ All = Annotated[bool, typer.Option("--all", help="Do not shorten lists.")]
 class Session:
     config: Path
     out: Out
+    mirror: Path | None = None  # in place of the configured mirror directory
 
 
-@contextlib.contextmanager
-def only_run(state: Path) -> Iterator[None]:
+def only_run(state: Path) -> contextlib.AbstractContextManager[None]:
     """Two runs sharing one state directory would write over each other's downloads."""
-    state.mkdir(parents=True, exist_ok=True)
-    with (state / "lock").open("w") as handle:
-        try:
-            import fcntl
-        except ImportError:  # Windows: rely on the person
-            yield
-            return
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ConfigError(f"another plan or sync is using {state}") from None
-        yield
+    return locked(state / "lock", f"another plan or sync is using {state}")
 
 
 def open_net(config: Config) -> Net:
@@ -92,6 +81,8 @@ def _run(
     session: Session = ctx.obj
     try:
         config = load(session.config)
+        if session.mirror is not None:
+            config = replace(config, mirror=session.mirror)
         with only_run(config.state) if lock else contextlib.nullcontext():
             status = asyncio.run(work(config, session.out))
     except EXPECTED as e:
@@ -109,6 +100,13 @@ def main(
     config: Annotated[Path, typer.Option("--config", "-c", help="The configuration file.")] = Path(
         "castorwheel.toml"
     ),
+    mirror: Annotated[
+        Path | None,
+        typer.Option(
+            "--mirror",
+            help="Work on this mirror directory, whatever the configuration file says.",
+        ),
+    ] = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Log more.")] = False,
     quiet: Annotated[
         bool, typer.Option("--quiet", "-q", help="Log only warnings and errors.")
@@ -127,7 +125,7 @@ def main(
     except RuntimeError as e:
         typer.echo(f"castorwheel: {e}", err=True)
         raise typer.Exit(1) from None
-    ctx.obj = Session(config, Out(plain=plain))
+    ctx.obj = Session(config, Out(plain=plain), mirror)
 
 
 @app.command()
@@ -144,13 +142,14 @@ def plan(
             LOG.info("Reading indexes and metadata")
             walk = await mirror.explore()
             pending = await mirror.pending()
-            new = mirror.new_projects()
+            new, moved = mirror.new_projects(), mirror.moved()
             requests = net.requests
         if as_json:
-            out.stream.write(json.dumps(report.plan_data(walk, pending, new), indent=1) + "\n")
+            data = report.plan_data(walk, pending, new, moved)
+            out.stream.write(json.dumps(data, indent=1) + "\n")
         else:
             limit = 10**9 if everything else report.SHORT
-            report.show_plan(out, walk, pending, new, requests, limit)
+            report.show_plan(out, walk, pending, new, moved, requests, limit)
         return 0
 
     _run(ctx, work, lock=True)
@@ -170,12 +169,15 @@ def sync(
     """Download what is missing, then switch the whole index over in one step."""
 
     async def work(config: Config, out: Out) -> int:
+        # The mirror is claimed before anything is asked of the network, so that a second
+        # sync into the same directory ends at once, whatever state directory it uses.
         async with open_net(config) as net:
             mirror = Mirror(config, net)
-            LOG.info("Reading indexes and metadata")
-            walk = await mirror.explore()
-            LOG.info("Fetching files for %d projects", len(walk.projects))
-            outcome = await mirror.publish(partial=partial)
+            with mirror.writer():
+                LOG.info("Reading indexes and metadata")
+                walk = await mirror.explore()
+                LOG.info("Fetching files for %d projects", len(walk.projects))
+                outcome = await mirror.publish(partial=partial)
         report.show_sync(out, walk, outcome, 10**9 if everything else report.SHORT)
         if outcome.failed:
             LOG.error("%d files could not be fetched", len(outcome.failed))
@@ -216,6 +218,16 @@ def verify(
     async def work(config: Config, out: Out) -> int:
         limit = 10**9 if everything else report.SHORT
         problems = 0
+        # Say which directory this is about, and insist that it is there. A path that is
+        # mistyped, or not the one meant, would otherwise pass as a mirror with nothing in it.
+        if not config.mirror.is_dir():
+            raise FileNotFoundError(f"{config.mirror} is not a directory, so there is no mirror")
+        out.line(f"Checking {config.mirror.resolve()}")
+        link = config.mirror / CURRENT
+        if not link.is_symlink() and not link.exists() and not unusable(config.mirror):
+            # Each index would pass below, as one that nothing was published to.
+            out.line(f"{link} is missing, so nothing is published from this directory")
+            problems += 1
         for u in config.upstreams:
             store = Store(config.mirror, u.name)
             count, bad = await asyncio.to_thread(store.check, hashes=hashes)

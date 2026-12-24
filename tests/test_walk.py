@@ -7,14 +7,17 @@
 Plain values in and out: nothing here touches a network or a disk.
 """
 
+import itertools
+import random
 from datetime import date
 
 import pytest
+from packaging.version import Version
 
 from castorwheel.dists import Info
 from castorwheel.pages import File, Page
 from castorwheel.targets import build, supported
-from castorwheel.walk import Key, Upstream, Walk, WantPage, fits
+from castorwheel.walk import Key, Upstream, Walk, WantPage, builds, fits
 
 LINUX = build(["3.12", "3.13"], ["ubuntu-24.04-x86_64"])
 
@@ -155,6 +158,108 @@ def test_a_named_package_the_index_does_not_have_yet_is_reported_and_the_rest_go
     assert kept(walk, "torch") == ["2"] and not kept(walk, "audio")
     assert [(str(k), spec, why) for k, spec, why in walk.gaps()] == [
         ("pypi/audio", ">=2", "the configuration")
+    ]
+
+
+def test_a_client_has_one_of_the_indexes_that_own_the_same_names_and_all_of_the_others():
+    def owner(name, *owns):
+        return Upstream(name, f"https://{name}/", owns=frozenset(owns))
+
+    pypi = Upstream("pypi", "https://p/")
+    assert builds([pypi], "pypi") == [()]
+    cuda = [owner("cu1", "torch", "vision"), owner("cu2", "torch", "vision")]
+    assert builds([pypi, *cuda], "pypi") == [("cu1",), ("cu2",)]
+    assert builds([pypi, *cuda], "cu2") == [("cu2",)]
+    other = owner("corp", "internal")
+    assert builds([pypi, *cuda, other], "pypi") == [("corp", "cu1"), ("corp", "cu2")]
+    assert builds([pypi, *cuda, other], "cu1") == [("corp", "cu1")]
+    assert builds([pypi, *cuda, other], "corp") == [("corp", "cu1"), ("corp", "cu2")]
+    # b shares a name with a and another with c, which does not make a and c alternatives
+    chain = [owner("a", "alpha"), owner("b", "alpha", "beta"), owner("c", "beta")]
+    assert builds([pypi, *chain], "a") == [("a", "c")]
+    assert builds([pypi, *chain], "b") == [("b",)]
+    assert builds([pypi, *chain], "pypi") == [("a", "c"), ("b",)]
+
+
+def test_the_ways_to_combine_indexes_are_every_maximal_set_and_found_without_trying_all():
+    def owner(name, *owns):
+        return Upstream(name, f"https://{name}/", owns=frozenset(owns))
+
+    pypi = Upstream("pypi", "https://p/")
+    # Sixty indexes that share nothing make one combination. Trying each subset of them
+    # would not end, so that this returns at all is the test.
+    apart = [owner(f"i{n:02}", f"p{n}") for n in range(60)]
+    assert builds([pypi, *apart], "pypi") == [tuple(u.name for u in apart)]
+    cuda = [owner(f"cu{n}", "torch") for n in range(3)]
+    assert builds([pypi, *apart, *cuda], "pypi") == [
+        tuple(sorted([*(u.name for u in apart), c.name])) for c in cuda
+    ]
+    # against the definition, on every way seven indexes can share four names
+    chooser = random.Random(7)
+    for _ in range(300):
+        some = [
+            owner(f"x{n}", *chooser.sample("abcd", chooser.randint(1, 3)))
+            for n in range(chooser.randint(1, 7))
+        ]
+        apart_sets = [
+            c
+            for size in range(len(some) + 1)
+            for c in itertools.combinations(some, size)
+            if all(not a.owns & b.owns for a, b in itertools.combinations(c, 2))
+        ]
+        maximal = [c for c in apart_sets if not any(set(c) < set(d) for d in apart_sets)]
+        assert builds([pypi, *some], "pypi") == sorted(tuple(u.name for u in c) for c in maximal)
+        asking = some[0]
+        assert builds([pypi, *some], asking.name) == sorted(
+            tuple(u.name for u in c) for c in maximal if asking in c
+        )
+
+
+BY_PYTHON = ["lib<2; python_version < '3.13'", "lib>=2; python_version >= '3.13'"]
+
+
+def test_configured_requirements_limit_a_package_only_where_their_markers_apply():
+    walk = run(BY_PYTHON, {"lib": {"1": Info(), "2": Info(), "3": Info()}})
+    assert kept(walk, "lib") == ["1", "2", "3"] and not walk.gaps() and not walk.idle
+
+
+def test_a_file_only_a_target_shut_out_by_the_configuration_could_use_is_left_out():
+    old, new = (f"lib-2-cp{v}-cp{v}-manylinux_2_28_x86_64.whl" for v in ("312", "313"))
+    walk = run(BY_PYTHON, {"lib": {"1": Info(), old: Info(), new: Info()}})
+    assert [f.filename for f in walk.projects[Key("pypi", "lib")].kept[Version("2")]] == [new]
+
+
+def test_a_dependency_cannot_bring_back_what_the_configuration_shuts_out_on_every_target():
+    walk = run(
+        ["lib>=2; python_version < '3.13'", "lib>=3; python_version >= '3.13'", "a"],
+        {"a": {"1": Info(["lib<2"])}, "lib": {"1": Info(), "2": Info(), "3": Info()}},
+    )
+    assert kept(walk, "lib") == ["2", "3"]
+    assert [(str(k), spec) for k, spec, _ in walk.gaps()] == [("pypi/lib", "<2")]
+
+
+def test_a_requirement_whose_marker_fits_no_target_is_set_aside_and_said():
+    for_windows = "winonly>=2; sys_platform == 'win32'"
+    index = {"a": {"1": Info()}, "winonly": {"1": Info(), "2": Info()}}
+    walk = run([for_windows, "a"], index)
+    assert kept(walk, "winonly") is None and not walk.gaps()
+    assert walk.idle == [("pypi", for_windows)] and walk.unavailable() == {"pypi": {}}
+    # reached some other way, the package is not held to a limit meant for Windows
+    index["a"]["1"] = Info(["winonly"])
+    assert kept(run([for_windows, "a"], index), "winonly") == ["1", "2"]
+
+
+def test_requirements_that_contradict_each_other_on_one_target_are_reported():
+    index = {"lib": {"1": Info(), "2": Info()}}
+    walk = run(["lib<2", "lib>=2"], index)
+    assert not kept(walk, "lib")
+    assert [(str(k), s, why) for k, s, why in walk.gaps()] == [
+        ("pypi/lib", "<2,>=2", "the configuration")
+    ]
+    walk = run(["lib<2", "lib>=2; python_version >= '3.13'"], index)
+    assert kept(walk, "lib") == ["1"]  # what Python 3.12 was promised still arrives
+    assert [(str(k), s, why) for k, s, why in walk.gaps()] == [
+        ("pypi/lib", "<2,>=2", "the configuration for python 3.13 on ubuntu-24.04-x86_64")
     ]
 
 

@@ -86,6 +86,8 @@ class Index:
             str, int
         ] = {}  # filename -> cut the first reply off after so many bytes
         self.corrupt: set[str] = set()
+        self.refuse: dict[str, int] = {}  # file name -> answer so many requests with HTTP 503
+        self.short: set[str] = set()  # file names whose byte ranges come back cut off
 
     def add(self, project: str, *dists: tuple[str, bytes]) -> None:
         self.projects.setdefault(project, {}).update(dict(dists))
@@ -135,6 +137,9 @@ class Index:
                 return httpx.Response(304)
             return httpx.Response(200, content=body, headers={"content-type": kind, "etag": etag})
         project, name = parts[0], unquote(parts[1])
+        if self.refuse.get(name, 0) > 0:
+            self.refuse[name] -= 1
+            return httpx.Response(503)
         if name.endswith(".metadata"):
             data = self.projects[project].get(name.removesuffix(".metadata"))
             return (
@@ -150,7 +155,10 @@ class Index:
         span = request.headers.get("range")
         if span and self.ranges:
             first, _, last = span.removeprefix("bytes=").partition("-")
-            return httpx.Response(206, content=data[int(first) : int(last) + 1 if last else None])
+            part = data[int(first) : int(last) + 1 if last else None]
+            return httpx.Response(
+                206, content=part[: len(part) // 2] if name in self.short else part
+            )
         if cut := self.break_after.pop(name, 0):
             return httpx.Response(200, stream=Broken(data[:cut]))
         return httpx.Response(200, content=data, headers={"content-length": str(len(data))})

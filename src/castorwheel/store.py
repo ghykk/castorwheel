@@ -27,12 +27,13 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import quote, unquote
 
 import aiofiles
@@ -74,14 +75,19 @@ async def aread(path: Path) -> bytes | None:
         return None
 
 
+T = TypeVar("T")
 CURRENT, GENERATIONS = "current", "generations"
+PAGES = ("index.json", "index.html")
+NEXT = f".{CURRENT}-next"  # the link that becomes `current`, from just before a switch
+LOCK = ".lock"  # in the mirror directory, beside `current`, where no web server looks
 
 
 class Store:
     """One upstream's part of the mirror: its files, and its pages in the generation in use."""
 
-    def __init__(self, mirror: Path, upstream: str) -> None:
+    def __init__(self, mirror: Path, upstream: str, at: Path | None = None) -> None:
         self.mirror, self.upstream = mirror, upstream
+        self._at = at  # read pages from here, whatever `current` points to: see `pinned`
         self.files = mirror / upstream / "files"
         self.written = 0
         self._counting = threading.Lock()  # files are placed from several threads at once
@@ -97,10 +103,39 @@ class Store:
         A mirror made before generations existed has its pages beside its files. They are read
         from there until the first switch, so nothing that mirror served is forgotten.
         """
+        if self._at is not None:
+            return self._at
         before = self.mirror / self.upstream
         if generation(self.mirror) is None and (before / "simple").is_dir():
             return before
         return self.mirror / CURRENT / self.upstream
+
+    def pinned(self) -> "Store":
+        """This store reading the generation in use now, wherever `current` goes afterwards.
+
+        Each look at `live` follows `current` afresh. Something that reads several pages and
+        compares them would, across a switch, set a page of one generation against a page of
+        the next and find a fault in a mirror that has none.
+        """
+        return (
+            self if self._at is not None else Store(self.mirror, self.upstream, self.live.resolve())
+        )
+
+    def _settled(self, read: Callable[["Store"], tuple[T, list[str]]]) -> tuple[T, list[str]]:
+        """What `read` finds, with its problems, in a generation that stayed whole meanwhile.
+
+        A pinned generation is only a directory, and syncs that switch while it is read can
+        clear it away, at once with `keep-generations = 1`. A read that found faults while
+        `current` moved, or whose generation is gone, says nothing about the mirror, so it
+        is made again on the generation then in use.
+        """
+        for _ in range(3):
+            before = generation(self.mirror)
+            view = self.pinned()
+            result = read(view)
+            if generation(self.mirror) == before or (view.live.is_dir() and not result[1]):
+                break
+        return result
 
     def path(self, sha256: str, filename: str) -> Path:
         return self.files / sha256[:2] / sha256 / filename
@@ -162,13 +197,56 @@ class Store:
     def projects(self) -> list[str]:
         return sorted(p.parent.name for p in self.live.glob("simple/*/index.json"))
 
+    def catalog(self) -> tuple[list[str], list[str]]:
+        """The projects the index says it has, and what is wrong with its pages.
+
+        The root page is the promise made to clients, so it is read first and every project
+        on it must have both of its pages. Going by the pages that happen to be there would
+        pass a copy that lost some on the way. An index nothing was published to has no
+        pages at all, and that is not a fault.
+        """
+        if self._at is None:
+            return self._settled(Store.catalog)
+        if fault := unusable(self.mirror):
+            return [], [fault]
+        simple = self.live / "simple"
+        if not simple.is_dir():
+            return [], []
+        here = f"{self.upstream}/simple"
+        bad = [f"{here}/{n} is missing" for n in PAGES if not (simple / n).is_file()]
+        try:
+            root = json.loads((simple / "index.json").read_bytes())
+            listed = sorted(str(p["name"]) for p in root["projects"])
+        except FileNotFoundError:  # said above. What is left of the pages is still checked
+            return self.projects(), bad
+        except (ValueError, KeyError, TypeError):
+            return self.projects(), [*bad, f"{here}/index.json does not hold a list of projects"]
+        with contextlib.suppress(OSError):
+            links = set(re.findall(r'<a href="([^"/]+)/"', (simple / "index.html").read_text()))
+            for name in sorted(links.symmetric_difference(listed)):
+                bad.append(f"{here}/index.html and index.json disagree about {name}")
+        complete = []
+        for name in listed:
+            lost = [n for n in PAGES if not (simple / name / n).is_file()]
+            bad += [f"{here}/{name}/{n} is missing, and the index lists {name}" for n in lost]
+            if PAGES[0] not in lost:
+                complete.append(name)
+        for name in sorted(set(self.projects()) - set(listed)):
+            bad.append(f"{here}/{name} has pages, but the index does not list {name}")
+            complete.append(name)
+        return sorted(complete), bad
+
     def check(self, *, hashes: bool = False) -> tuple[int, list[str]]:
-        """Every file a page names must exist, with the right size and metadata.
+        """Every listed project must have its pages, and every file a page names must exist,
+        with the right size and metadata.
 
         Returns (files, problems).
         """
-        count, bad = 0, []
-        for project in self.projects():
+        if self._at is None:
+            return self._settled(lambda view: view.check(hashes=hashes))
+        count = 0
+        projects, bad = self.catalog()
+        for project in projects:
             for e in self.entries(project):
                 count += 1
                 path = (self.live / "simple" / project / unquote(e["url"])).resolve()
@@ -191,6 +269,59 @@ def generation(mirror: Path) -> str | None:
         return Path(os.readlink(mirror / CURRENT)).name
     except OSError:
         return None
+
+
+def unusable(mirror: Path) -> str | None:
+    """What is wrong with `current` itself, if anything.
+
+    Pages are found through `current`. When it leads nowhere, every index looks as if
+    nothing had been published to it, which is a state a sound mirror can be in. So the
+    link is judged first, and by itself: if there is a `current`, it must be a link to a
+    generation that is there.
+
+    No `current` at all is how a mirror starts, and how a first sync that was stopped
+    leaves it. It is a fault once a generation has been switched to, since a sync would
+    take the mirror for a new one and clear those generations away as leftovers. The one
+    generation that says nothing is the one a stopped switch built and never switched to,
+    which `.current-next` names.
+    """
+    link = mirror / CURRENT
+    if generation(mirror) is not None:
+        if link.is_dir():
+            return None
+        return f"{link} points to {os.readlink(link)}, which is not there"
+    if link.exists():
+        return f"{link} is not a symbolic link, so this copy of the mirror did not keep its links"
+    if held := published(mirror):
+        return (
+            f"{link} is missing, though {_listing(held)} there, so this mirror has been "
+            f"published before. If {held[-1]} is the one that was in use, put the link back "
+            f"with `ln -s {GENERATIONS}/{held[-1]} {link}`"
+        )
+    return None
+
+
+def published(mirror: Path) -> list[str]:
+    """The generations that have been switched to, oldest first.
+
+    A generation gets its number only when it is complete, and `current` moves to it right
+    after. A stop between the two leaves one that never was in use: `.current-next` is
+    made before the generation gets its number, and names it until the switch.
+    """
+    try:
+        pending = Path(os.readlink(mirror / NEXT)).name
+    except OSError:
+        pending = None
+    root = mirror / GENERATIONS
+    if not root.is_dir():
+        return []
+    return sorted(p.name for p in root.iterdir() if p.name.isdigit() and p.name != pending)
+
+
+def _listing(names: list[str]) -> str:
+    if len(names) == 1:
+        return f"generation {names[0]} is"
+    return f"generations {', '.join(names[:-1])} and {names[-1]} are"
 
 
 def _put(path: Path, data: bytes) -> None:
@@ -244,6 +375,43 @@ class Abandoned(Exception):
     """A switch was told to stop before it moved `current`. Nothing that is served changed."""
 
 
+class Busy(RuntimeError):
+    """Another process is using what this one needs. Nothing was changed."""
+
+
+@contextlib.contextmanager
+def locked(path: Path, busy: str) -> Iterator[None]:
+    """Hold a lock file for as long as the block runs, or raise `Busy` at once if it is held.
+
+    The lock belongs to the open file, so it goes when the process does, however it ends.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        try:
+            import fcntl
+        except ImportError:  # Windows: rely on the person, and on the check in `switch`
+            yield
+            return
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Busy(busy) from None
+        yield
+
+
+def writing(mirror: Path) -> contextlib.AbstractContextManager[None]:
+    """One writer for each mirror directory, whichever state directory it works from.
+
+    A writer decides what the next generation holds from the one in use, and afterwards
+    removes what it takes for leftovers. Two at once would each leave out what the other
+    published, and delete it. Reading needs no lock: `plan` and `verify` take none.
+    """
+    return locked(
+        mirror / LOCK,
+        f"another sync is writing to {mirror}. Nothing was changed: run this again once it ends",
+    )
+
+
 def retired(mirror: Path, upstreams: Iterable[str]) -> list[str]:
     """Indexes the generation in use serves that are not among `upstreams` any more."""
     now = generation(mirror)
@@ -282,12 +450,32 @@ def switch(
     root = mirror / GENERATIONS
     now = generation(mirror)
     old = root / now if now else None
+    with contextlib.suppress(OSError):
+        # A pointer to the generation in use is from a switch that gave way to another
+        # writer, which then made a generation of the same number. It says nothing now.
+        if Path(os.readlink(mirror / NEXT)).name == now:
+            (mirror / NEXT).unlink()
 
     def proceed(*made: Path) -> None:
         if abandon():
             for path in made:
                 shutil.rmtree(path, ignore_errors=True)
             raise Abandoned
+
+    def unmoved() -> None:
+        """Everything here was worked out from generation `now`, and anything newer is taken
+        for a leftover and removed. Neither holds once another writer has switched.
+
+        Nothing is cleared away on giving way. By then the other writer may have removed
+        what this one built and made a generation of the same number, the one now in use.
+        Whatever is left is for the next run to judge, from the generation it finds.
+        """
+        if (live := generation(mirror)) != now:
+            raise Busy(
+                f"{mirror} went from {_called(now)} to {_called(live)} while this sync worked "
+                "on it, so another sync is writing to it. Nothing was switched here: run "
+                "this again once the other ends"
+            )
 
     if old is not None:
         seen: set[str] = set()
@@ -299,6 +487,10 @@ def switch(
         if not differs and seen == _held(old):
             return None
     root.mkdir(parents=True, exist_ok=True)
+    unmoved()
+    if now is None and (fault := unusable(mirror)):
+        # With no generation in use, every one that is there counts below as a leftover.
+        raise RuntimeError(f"{fault}. Nothing was changed")
     for leftover in root.iterdir():  # from a run that was stopped before its switch
         unused = leftover.name.isdigit() and int(leftover.name) > int(now or 0)
         if unused or leftover.name.startswith(".tmp-"):
@@ -320,17 +512,30 @@ def switch(
         os.symlink(os.path.join("..", "..", "..", upstream, "files"), build / upstream / "files")
     for where, _, _ in os.walk(build):
         _settle(Path(where))
+    # The pointer comes first, and names the generation from before it has its number
+    # until `current` takes the pointer's place. A generation with a number and no such
+    # pointer has therefore been switched to, which `published` goes by.
+    pointer = mirror / NEXT
+    pointer.unlink(missing_ok=True)
+    os.symlink(os.path.join(GENERATIONS, name), pointer)
+    _settle(mirror)
     _move(build, root / name)
     _settle(root)
-    pointer = mirror / f".{CURRENT}-next"
-    pointer.unlink(missing_ok=True)
-    proceed(root / name)
-    os.symlink(os.path.join(GENERATIONS, name), pointer)
+    try:
+        proceed(root / name)
+    except Abandoned:
+        pointer.unlink(missing_ok=True)
+        raise
+    unmoved()
     _move(pointer, mirror / CURRENT)  # the switch: everything before this is invisible
     _settle(mirror)
     for stale in sorted(p for p in root.iterdir() if p.name.isdigit())[: -max(keep, 1)]:
         shutil.rmtree(stale)
     return changed
+
+
+def _called(name: str | None) -> str:
+    return f"generation {name}" if name else "no generation"
 
 
 def digest(path: Path) -> str:

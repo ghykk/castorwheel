@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -16,14 +17,17 @@ import sys
 import pytest
 from fake import Index, transport, wheel
 from rich.logging import RichHandler
-from test_mirror import TOML, pypi
+from test_mirror import PYTORCH, TOML, pypi
 from typer.testing import CliRunner
 
 from castorwheel import cli
+from castorwheel import store as store_module
 from castorwheel.net import Net
 from castorwheel.output import LOG, Out, setup_logging
+from castorwheel.store import writing
 
 needs_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed")
+TARGETS = TOML.partition("[upstream.pypi]")[0]
 
 
 @pytest.fixture
@@ -37,10 +41,10 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "open_net", open_net)
     monkeypatch.delenv("JOURNAL_STREAM", raising=False)
 
-    def invoke(*args, packages='"app>=1"', index=None, where=True):
+    def invoke(*args, packages='"app>=1"', index=None, where=True, toml=None):
         if index is not None:
-            served[:] = [index]
-        (tmp_path / "castorwheel.toml").write_text(TOML.format(packages=packages))
+            served[:] = index if isinstance(index, list) else [index]
+        (tmp_path / "castorwheel.toml").write_text(toml or TOML.format(packages=packages))
         before = ["-c", str(tmp_path / "castorwheel.toml")] if where else []
         result = CliRunner().invoke(cli.app, [*before, *args])
         for text in (result.stdout, result.stderr):  # nothing here is an interactive terminal
@@ -89,6 +93,37 @@ def test_a_missing_or_wrong_configuration_is_one_line_and_status_1(run, tmp_path
     assert result.exit_code == 1 and "Traceback" not in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("section", "said"),
+    [
+        ('url = "https://pypi.test/simple/"\npackages = "flask"', "packages must be a list"),
+        ('url = "https://pypi.test/simple/"\npackages = ["flask", 3]', "packages must be a list"),
+        ('url = "https://pypi.test/simple/"\nowns = "torch"', "owns must be a list of strings"),
+        ('packages = ["flask"]', r"\[upstream.pypi\] needs url"),
+        ("url = 3", r"\[upstream.pypi\] needs url"),
+    ],
+)
+def test_a_mistyped_upstream_is_one_clear_error_before_anything_is_fetched(
+    run, tmp_path, section, said
+):
+    index = pypi()
+    for name in "flask":  # what a string read letter by letter would have asked for
+        index.add(name, wheel(name, "1"))
+    result = run("plan", "--json", index=index, toml=TARGETS + "[upstream.pypi]\n" + section)
+    assert result.exit_code == 1 and result.stdout == ""
+    assert len(result.stderr.strip().splitlines()) == 1 and re.search(said, result.stderr)
+    assert "such as" in result.stderr and index.log == []
+
+
+def test_a_list_of_packages_is_taken_whole_and_may_be_empty(run):
+    index = pypi()
+    index.add("flask", wheel("flask", "1"))
+    section = '[upstream.pypi]\nurl = "https://pypi.test/simple/"\npackages = '
+    result = run("plan", "--json", index=index, toml=TARGETS + section + '["flask"]')
+    assert result.exit_code == 0 and list(json.loads(result.stdout)["projects"]) == ["pypi/flask"]
+    assert run("plan", "--json", index=index, toml=TARGETS + section + "[]").exit_code == 0
+
+
 def test_plan_prints_json_alone_on_standard_output(run):
     result = run("plan", "--json")
     assert result.exit_code == 0
@@ -123,7 +158,12 @@ def test_sync_is_status_1_when_a_download_fails(run):
 
 def test_verify_fails_on_a_mirror_that_has_not_been_synced(run):
     result = run("verify", "--hashes", "--resolve")
-    assert result.exit_code == 1
+    assert result.exit_code == 1 and "is not a directory, so there is no mirror" in result.stderr
+    run.mirror.mkdir()  # there, and empty: every requirement is then named as unmet
+    assert run("verify", "--hashes").exit_code == 1
+    result = run("verify", "--hashes", "--resolve")
+    assert result.exit_code == 1 and f"Checking {run.mirror}" in result.stdout
+    assert "current is missing, so nothing is published from this directory" in result.stdout
     assert "pypi: app>=1 for python 3.12 on windows-amd64" in result.stdout
     assert "nothing in the mirror satisfies it" in result.stdout
 
@@ -147,6 +187,270 @@ def test_strict_counts_what_upstream_could_not_serve(run):
     assert lenient.exit_code == 0 and "2 checks, 0 failed, 2 skipped" in lenient.stdout
     assert "Skipped (1):" in lenient.stdout and "windows-amd64" in lenient.stdout
     assert run("verify", "--resolve", "--strict", packages='"nix"').exit_code == 1
+
+
+@pytest.mark.parametrize("hashes", [(), ("--hashes",)])
+@pytest.mark.parametrize("lost", ["lib", "lib/index.json", "lib/index.html", "index.json"])
+def test_verify_misses_no_page_that_the_index_lists(run, tmp_path, hashes, lost):
+    assert run("sync").exit_code == 0
+    whole = run("verify", *hashes)
+    assert whole.exit_code == 0 and "pypi: 4 files checked, 0 problems" in whole.stdout
+    simple = run.mirror / "current" / "pypi" / "simple"
+    (simple / lost).rename(tmp_path / "elsewhere")  # as a copy that lost it on the way
+    result = run("verify", *hashes)
+    assert result.exit_code == 1
+    named = "pypi/simple/lib" if lost == "lib" else f"pypi/simple/{lost}"
+    assert f"{named}/index.json is missing" in result.stdout or (
+        f"{named} is missing" in result.stdout
+    )
+    if lost.startswith("lib"):
+        assert "the index lists lib" in result.stdout
+    if lost == "lib/index.html":  # its files are still there to be checked
+        assert "pypi: 4 files checked, 1 problems" in result.stdout
+
+
+def test_verify_reports_pages_that_the_index_does_not_list(run):
+    assert run("sync").exit_code == 0
+    simple = run.mirror / "current" / "pypi" / "simple"
+    root = json.loads((simple / "index.json").read_bytes())
+    root["projects"] = [p for p in root["projects"] if p["name"] != "lib"]
+    (simple / "index.json").write_text(json.dumps(root))
+    result = run("verify")
+    assert result.exit_code == 1
+    assert "pypi/simple/index.html and index.json disagree about lib" in result.stdout
+    assert "pypi/simple/lib has pages, but the index does not list lib" in result.stdout
+
+
+def test_verify_passes_an_index_that_nothing_was_published_to(run):
+    empty = TARGETS + '[upstream.pypi]\nurl = "https://pypi.test/simple/"\n'
+    assert run("sync", toml=empty).exit_code == 0
+    assert (run.mirror / "current" / "pypi").is_dir()
+    result = run("verify", "--hashes", toml=empty)
+    assert result.exit_code == 0 and "pypi: 0 files checked, 0 problems" in result.stdout
+
+
+def test_a_sync_refuses_a_mirror_another_is_writing_to_and_plan_only_reads(run):
+    index = pypi()
+    assert run("plan", index=index).exit_code == 0
+    assert not run.mirror.exists()  # a plan leaves the mirror directory alone
+    asked = len(index.log)
+    with writing(run.mirror):
+        result = run("sync", index=index)
+        assert result.exit_code == 1 and "another sync is writing to" in result.stderr
+        assert len(index.log) == asked and not (run.mirror / "current").exists()
+        assert run("plan", index=index).exit_code == 0
+        assert "nothing is published from this directory" in run("verify").stdout
+    assert run("sync", index=index).exit_code == 0
+    with writing(run.mirror):  # reading needs no lock
+        assert run("verify").exit_code == 0
+
+
+def test_a_sync_that_could_not_read_what_a_wheel_requires_ends_with_status_1(run):
+    index = Index("pypi.test")
+    index.add("app", wheel("app", "1.0", ["lib>=2"]))
+    index.add("lib", wheel("lib", "2.0"))
+    name = "app-1.0-py3-none-any.whl"
+    index.refuse.update({name + ".metadata": 6, name: 12})
+    result = run("sync", index=index)
+    assert result.exit_code == 1 and "Not switched" in result.stdout
+    assert "what it requires could not be read" in result.stdout
+    assert "Nothing was switched" in result.stderr and not (run.mirror / "current").exists()
+    again = run("sync", index=index)
+    assert again.exit_code == 0 and "Switched to generation 000001" in again.stdout
+    assert (run.mirror / "current/pypi/simple/lib/index.json").is_file()
+
+
+def test_plan_and_sync_say_which_packages_change_index(run):
+    main = Index("pypi.test")
+    main.add("torch", wheel("torch", "3.0"))
+    main.add("six", wheel("six", "1.0"))
+    assert run("sync", packages='"torch", "six"', index=main).exit_code == 0
+    build = Index("pt.test")
+    build.add("torch", wheel("torch", "2.0+cu1"))
+    toml = TOML.format(packages='"six"') + PYTORCH
+    said = "torch: leaves pypi, which no longer owns it, for pt"
+    plan = run("plan", index=[main, build], toml=toml)
+    assert plan.exit_code == 0 and "Given to another index" in plan.stdout
+    assert said in plan.stdout
+    as_json = run("plan", "--json", index=[main, build], toml=toml)
+    assert json.loads(as_json.stdout)["moved"] == [said]
+    assert (run.mirror / "current/pypi/simple/torch").exists()  # a plan changes nothing
+    synced = run("sync", index=[main, build], toml=toml)
+    assert synced.exit_code == 0 and said in synced.stdout
+    assert not (run.mirror / "current/pypi/simple/torch").exists()
+    assert (run.mirror / "current/pt/simple/torch/index.json").is_file()
+    assert run("verify", "--hashes", toml=toml).exit_code == 0
+    assert said not in run("plan", index=[main, build], toml=toml).stdout
+
+
+BY_PYTHON = """ "lib<2; python_version < '3.13'", "lib>=2; python_version >= '3.13'" """
+
+
+@needs_uv
+def test_requirements_split_by_python_version_are_each_met_on_their_own_targets(run):
+    index = Index("pypi.test")
+    index.add("lib", wheel("lib", "1"), wheel("lib", "2"))
+    assert run("sync", packages=BY_PYTHON, index=index).exit_code == 0
+    page = json.loads((run.mirror / "current/pypi/simple/lib/index.json").read_bytes())
+    assert len(page["files"]) == 2
+    result = run("verify", "--hashes", "--resolve", packages=BY_PYTHON)
+    assert result.exit_code == 0 and "4 checks, 0 failed, 0 skipped" in result.stdout
+
+
+@needs_uv
+def test_a_requirement_for_another_platform_is_neither_mirrored_nor_checked(run):
+    linux = TARGETS.replace('"windows-amd64", ', "")
+    upstream = '[upstream.pypi]\nurl = "https://pypi.test/simple/"\npackages = '
+    toml = linux + upstream + """["winonly; sys_platform == 'win32'", "lib"]"""
+    index = Index("pypi.test")
+    index.add("lib", wheel("lib", "1"))
+    index.add("winonly", wheel("winonly", "1"))
+    synced = run("sync", index=index, toml=toml)
+    assert synced.exit_code == 0 and "applies to no target" in synced.stdout
+    assert not (run.mirror / "current/pypi/simple/winonly").exists()
+    assert not any("winonly" in line for line in index.log)
+    result = run("verify", "--resolve", toml=toml)
+    assert result.exit_code == 0 and "2 checks, 0 failed, 0 skipped" in result.stdout
+
+
+@needs_uv
+def test_requirements_that_contradict_each_other_fail_for_the_target_they_meet_on(run):
+    conflict = """ "lib<2", "lib>=2; python_version >= '3.13'" """
+    index = Index("pypi.test")
+    index.add("lib", wheel("lib", "1"), wheel("lib", "2"))
+    synced = run("sync", packages=conflict, index=index)
+    assert "pypi/lib<2,>=2, needed by the configuration for python 3.13 on" in synced.stdout
+    result = run("verify", "--resolve", packages=conflict)
+    # six checks of one requirement on one target, and two of the pair where both apply
+    assert result.exit_code == 1 and "8 checks, 4 failed, 0 skipped" in result.stdout
+    assert "lib>=2; python_version >= '3.13' for python 3.13 on windows-amd64" in result.stdout
+
+
+@needs_uv
+def test_requirements_that_each_pass_alone_fail_together_on_the_target_they_share(run):
+    # Python 3.12 may have any lib, so both releases are mirrored. On 3.13 one requirement
+    # is met by lib 1 and the other by lib 2, and no release meets both.
+    packages = """ "lib; python_version < '3.13'", "lib<2; python_version >= '3.13'",
+        "LIB >= 2 ; python_version >= '3.13'" """
+    index = Index("pypi.test")
+    index.add("lib", wheel("lib", "1"), wheel("lib", "2"))
+    synced = run("sync", packages=packages, index=index)
+    assert "pypi/lib<2,>=2, needed by the configuration for python 3.13 on" in synced.stdout
+    page = json.loads((run.mirror / "current/pypi/simple/lib/index.json").read_bytes())
+    assert len(page["files"]) == 2
+    result = run("verify", "--resolve", "--strict", packages=packages)
+    assert result.exit_code == 1 and "8 checks, 2 failed, 0 skipped" in result.stdout
+    assert (
+        "pypi: lib<2,>=2 for python 3.13 on windows-amd64, python 3.13 on ubuntu" in result.stdout
+    )
+    assert "apply together on this target, and nothing in the mirror meets them all" in (
+        result.stdout
+    )
+    # requirements that do agree on a target are resolved as one, and pass
+    agreeing = """ "lib>=1", "lib<2; python_version >= '3.13'" """
+    assert run("sync", packages=agreeing, index=index).exit_code == 0
+    result = run("verify", "--resolve", "--strict", packages=agreeing)
+    assert result.exit_code == 0 and "8 checks, 0 failed, 0 skipped" in result.stdout
+
+
+@pytest.mark.parametrize("damage", ["target gone", "not a link"])
+@pytest.mark.parametrize("hashes", [(), ("--hashes",)])
+def test_verify_and_sync_refuse_a_current_that_leads_nowhere(run, tmp_path, damage, hashes):
+    assert run("sync").exit_code == 0
+    if damage == "target gone":  # the link is there, and the generation it names is not
+        (run.mirror / "generations/000001").rename(tmp_path / "elsewhere")
+        said = "current points to generations/000001, which is not there"
+    else:  # as a copy that followed links leaves it
+        (run.mirror / "current").unlink()
+        shutil.copytree(run.mirror / "generations/000001", run.mirror / "current")
+        said = "current is not a symbolic link"
+    result = run("verify", *hashes)
+    assert result.exit_code == 1 and said in result.stdout
+    assert "pypi: 0 files checked, 1 problems" in result.stdout
+    synced = run("sync")
+    assert (
+        synced.exit_code == 1 and said in synced.stderr and "Nothing was changed" in (synced.stderr)
+    )
+    assert not (run.mirror / "generations/000002").exists()
+
+
+def test_verify_fails_on_a_copy_that_lost_its_current_link(run):
+    assert run("sync").exit_code == 0 and run("verify", "--hashes").exit_code == 0
+    (run.mirror / "current").unlink()  # as `rsync -r` without `-l` leaves a copy
+    result = run("verify", "--hashes")
+    assert result.exit_code == 1 and "pypi: 0 files checked, 1 problems" in result.stdout
+    assert "current is missing, though generation 000001 is there" in result.stdout
+    assert f"ln -s generations/000001 {run.mirror}/current" in result.stdout
+
+
+def catalogs(mirror):
+    """Every page of every generation, by path."""
+    return {
+        str(p.relative_to(mirror)): p.read_bytes()
+        for p in sorted((mirror / "generations").rglob("index.*"))
+        if "files" not in p.relative_to(mirror).parts
+    }
+
+
+def test_a_sync_keeps_the_generations_of_a_mirror_that_lost_its_current_link(run, tmp_path):
+    index = pypi()
+    index.add("six", wheel("six", "1.0"))
+    assert run("sync", index=index).exit_code == 0  # app, and lib which it needs
+    assert run("sync", packages='"six"').exit_code == 0  # generation 2 lists six as well
+    assert sorted(p.name for p in (run.mirror / "generations").iterdir()) == ["000001", "000002"]
+    before = catalogs(run.mirror)
+    assert any("000001/pypi/simple/lib" in p for p in before)
+    assert any("000002/pypi/simple/six" in p for p in before)
+    (run.mirror / "current").rename(tmp_path / "current")  # the link alone goes
+
+    checked = run("verify", "--hashes", packages='"six"')
+    assert checked.exit_code == 1 and "current is missing" in checked.stdout
+    result = run("sync", packages='"six"')
+    assert result.exit_code == 1 and "Nothing was changed" in result.stderr
+    assert "current is missing, though generations 000001 and 000002 are there" in result.stderr
+    assert f"ln -s generations/000002 {run.mirror}/current" in result.stderr
+    assert catalogs(run.mirror) == before and not (run.mirror / "current").is_symlink()
+
+    # the recovery the message gives
+    os.symlink("generations/000002", run.mirror / "current")
+    assert run("verify", "--hashes", packages='"six"').exit_code == 0
+    assert run("sync", packages='"six"').exit_code == 0 and catalogs(run.mirror) == before
+
+
+def test_a_first_sync_that_stopped_just_before_its_switch_is_taken_up_again(run, monkeypatch):
+    real = store_module._move
+
+    def stop_at_the_switch(source, target):
+        if target.name == "current":
+            raise KeyboardInterrupt
+        return real(source, target)
+
+    monkeypatch.setattr(store_module, "_move", stop_at_the_switch)
+    assert run("sync").exit_code == 130
+    # the generation is whole and was never switched to, which its pointer says
+    assert [p.name for p in (run.mirror / "generations").iterdir()] == ["000001"]
+    assert not (run.mirror / "current").is_symlink()
+    assert os.readlink(run.mirror / ".current-next") == "generations/000001"
+    monkeypatch.setattr(store_module, "_move", real)
+    assert run("sync").exit_code == 0
+    assert os.readlink(run.mirror / "current") == "generations/000001"
+    assert not (run.mirror / ".current-next").is_symlink()
+    assert run("verify", "--hashes").exit_code == 0
+
+
+def test_the_mirror_option_names_the_directory_that_is_checked(run, tmp_path):
+    assert run("sync").exit_code == 0
+    copy = tmp_path / "copy"
+    shutil.copytree(run.mirror, copy, symlinks=True)
+    shutil.rmtree(copy / "generations/000001/pypi/simple/lib")
+    # the configuration names the sound mirror. The copy is what is asked about
+    sound = run("verify")
+    assert sound.exit_code == 0 and f"Checking {run.mirror}" in sound.stdout
+    damaged = run("--mirror", str(copy), "verify", where=True)
+    assert damaged.exit_code == 1 and f"Checking {copy}" in damaged.stdout
+    assert "the index lists lib" in damaged.stdout
+    absent = run("--mirror", str(tmp_path / "typo"), "verify")
+    assert absent.exit_code == 1 and "is not a directory, so there is no mirror" in absent.stderr
 
 
 class Terminal(io.StringIO):

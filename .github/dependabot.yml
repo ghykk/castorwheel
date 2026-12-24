@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+# The workflow names each action by the commit of a release, with the release in a
+# comment beside it. Dependabot proposes the next release by moving both together.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

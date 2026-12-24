@@ -5,12 +5,14 @@
 """Whole syncs against an in-memory index."""
 
 import asyncio
+import contextlib
 import itertools
 import json
 import os
 import shutil
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -26,11 +28,11 @@ from castorwheel.cli import only_run
 from castorwheel.config import ConfigError, load
 from castorwheel.net import Net, retry_after
 from castorwheel.pages import File
-from castorwheel.store import Store
+from castorwheel.store import Busy, Store, digest, generation, writing
 from castorwheel.sync import Mirror
 from castorwheel.verify import NOTHING
 from castorwheel.verify import cases as verify_cases
-from castorwheel.walk import file_version
+from castorwheel.walk import Key, file_version
 
 TOML = """
 [targets]
@@ -170,7 +172,7 @@ def test_one_switch_covers_every_index(tmp_path):
     one = cfg.mirror / "generations" / "000001"
     assert before == {k: (one / k).read_bytes() for k in before}  # the old one is untouched
     assert os.readlink(cfg.mirror / "current") == "generations/000002"
-    assert [p.name for p in cfg.mirror.iterdir() if p.name.startswith(".")] == []
+    assert [p.name for p in cfg.mirror.iterdir() if p.name.startswith(".")] == [".lock"]
 
 
 def test_two_indexes_that_name_the_same_address_each_get_the_file(tmp_path):
@@ -195,6 +197,100 @@ def test_a_configured_limit_that_shuts_out_what_upstream_has_is_not_blamed_on_up
     mirror, _ = sync(cfg, pypi())
     assert mirror.walk.unavailable() == {"pypi": {}}
     assert {c.problem for c in verify_cases(cfg)} == {NOTHING}
+
+
+def owned_torch(*names):
+    """Indexes that each own torch and serve their own build of it, with their configuration."""
+    indexes, more = [], ""
+    for name in names:
+        more += f'[upstream.{name}]\nurl = "https://{name}.test/simple/"\n'
+        more += 'packages = ["torch>=2"]\nowns = ["torch"]\n'
+        indexes.append(Index(f"{name}.test"))
+        indexes[-1].add("torch", wheel("torch", f"2.0+{name}"))
+    return indexes, more
+
+
+def test_a_package_given_to_another_index_is_withdrawn_from_the_one_that_had_it(tmp_path):
+    main = pypi()
+    main.add("torch", wheel("torch", "3.0"))
+    main.add("six", wheel("six", "1.0"))
+    cfg = config(tmp_path, '"torch", "six", "app"')
+    assert sync(cfg, main)[1].moved == []
+    old = listed(cfg, "torch")["torch-3.0-py3-none-any.whl"]
+    address = (cfg.mirror / "current/pypi/simple/torch" / old["url"]).resolve()
+
+    builds, more = owned_torch("cu1", "cu2")
+    cfg = config(tmp_path, '"six"', more)
+    mirror, report = sync(cfg, main, *builds)
+    assert report.switched and report.moved == [
+        "torch: leaves pypi, which no longer owns it, for cu1, cu2"
+    ]
+    # torch is offered by the indexes that own it, each with its own build, and by no other
+    assert not (cfg.mirror / "current/pypi/simple/torch").exists()
+    assert set(listed(cfg, "torch", "cu1")) == {"torch-2.0+cu1-py3-none-any.whl"}
+    assert set(listed(cfg, "torch", "cu2")) == {"torch-2.0+cu2-py3-none-any.whl"}
+    # what else the mirror had stays, named in the configuration or not
+    assert Store(cfg.mirror, "pypi").catalog() == (["app", "lib", "six"], [])
+    # and a lock file that holds the old file's address still finds it there
+    assert address.is_file() and digest(address) == old["hashes"]["sha256"]
+    assert address == (cfg.mirror / "current/pypi/files").resolve() / address.relative_to(
+        cfg.mirror / "pypi/files"
+    )
+    for name in ("pypi", "cu1", "cu2"):
+        assert Store(cfg.mirror, name).check(hashes=True)[1] == []
+    assert mirror.moved() == []
+    _, again = sync(cfg, main, *builds)
+    assert not again.switched and again.moved == []
+
+
+def test_a_package_stays_where_it_was_until_an_index_that_owns_it_serves_it(tmp_path):
+    # `trainer` was mirrored with the torch it needs. It is then dropped from the
+    # configuration, where it stays served, and torch is given to an index nobody asks
+    # anything of. Taking torch off PyPI now would leave trainer with no torch anywhere.
+    main = Index("pypi.test")
+    main.add("trainer", wheel("trainer", "1.0", ["torch>=2"]))
+    main.add("torch", wheel("torch", "2.0"))
+    main.add("six", wheel("six", "1.0"))
+    sync(config(tmp_path, '"trainer"'), main)
+    build = Index("pt.test")
+    build.add("torch", wheel("torch", "2.0+cu1"))
+    owner = '[upstream.pt]\nurl = "https://pt.test/simple/"\nowns = ["torch"]\n'
+    cfg = config(tmp_path, '"six"', owner)
+    waits = "torch: stays on pypi until an index that owns it now serves it (pt)"
+
+    async def forecast():
+        async with Net(cfg.state / "cache", rate=1e6, transport=transport(main, build)) as net:
+            mirror = Mirror(cfg, net)
+            await mirror.explore()
+            return mirror.moved()
+
+    assert asyncio.run(forecast()) == [waits]
+    _, report = sync(cfg, main, build)
+    assert report.switched and report.moved == [waits]
+    assert set(listed(cfg, "torch")) == {"torch-2.0-py3-none-any.whl"} and unmet(cfg) == []
+    assert not (cfg.mirror / "current/pt/simple").exists()
+    _, again = sync(cfg, main, build)
+    assert not again.switched and again.moved == [waits]  # said each time, until it is so
+
+    cfg = config(tmp_path, '"six"', owner + 'packages = ["torch>=2"]\n')
+    _, report = sync(cfg, main, build)
+    assert report.moved == ["torch: leaves pypi, which no longer owns it, for pt"]
+    assert not (cfg.mirror / "current/pypi/simple/torch").exists()
+    assert set(listed(cfg, "torch", "pt")) == {"torch-2.0+cu1-py3-none-any.whl"}
+    assert sync(cfg, main, build)[1].moved == []
+
+
+def test_a_package_handed_back_to_the_default_index_leaves_the_index_that_owned_it(tmp_path):
+    main = pypi()
+    main.add("torch", wheel("torch", "3.0"))
+    builds, more = owned_torch("cu1")
+    sync(config(tmp_path, '"app"', more), main, *builds)
+    handed_back = '[upstream.cu1]\nurl = "https://cu1.test/simple/"\nowns = ["other"]\n'
+    cfg = config(tmp_path, '"app", "torch"', handed_back)
+    _, report = sync(cfg, main, *builds)
+    assert report.moved == ["torch: leaves cu1, which no longer owns it, for pypi"]
+    assert not (cfg.mirror / "current/cu1/simple").exists()
+    assert set(listed(cfg, "torch")) == {"torch-3.0-py3-none-any.whl"}
 
 
 def test_an_index_taken_out_of_the_configuration_keeps_serving_what_it_had(tmp_path):
@@ -373,6 +469,83 @@ def test_a_failed_download_holds_the_switch_back_unless_partial_is_allowed(tmp_p
     _, report = sync(cfg, index)
     assert report.downloaded == 1 and report.switched and not report.failed
     assert "lib-5.0-py3-none-any.whl" in listed(cfg, "lib")
+
+
+APP = "app-1.0-py3-none-any.whl"
+
+
+def app_and_lib():
+    index = Index("pypi.test")
+    index.add("app", wheel("app", "1.0", ["lib>=2"]))
+    index.add("lib", wheel("lib", "2.0"))
+    return index
+
+
+def test_a_metadata_file_that_cannot_be_fetched_is_read_from_the_wheel_instead(tmp_path):
+    cfg, index = config(tmp_path), app_and_lib()
+    index.refuse[APP + ".metadata"] = 6  # every try the first reader makes; the seventh works
+    _, report = sync(cfg, index)
+    assert report.switched and not report.failed and index.refuse[APP + ".metadata"] == 0
+    assert set(listed(cfg, "app")) == {APP} and set(listed(cfg, "lib")) == {
+        "lib-2.0-py3-none-any.whl"
+    }
+    assert unmet(cfg) == [] and Store(cfg.mirror, "pypi").check(hashes=True)[1] == []
+
+
+@pytest.mark.parametrize("ranges", ["cut off", "not a wheel's end"])
+def test_a_range_reply_that_is_wrong_sends_the_reader_to_the_whole_wheel(
+    tmp_path, monkeypatch, ranges
+):
+    cfg, index = config(tmp_path), app_and_lib()
+    index.refuse[APP + ".metadata"] = 6
+    if ranges == "cut off":
+        index.short.add(APP)
+    else:  # the right length, and nothing a wheel ends with
+
+        async def garbled(self, url, start, stop):
+            return b"\0" * (stop - start)
+
+        monkeypatch.setattr(Net, "span", garbled)
+    _, report = sync(cfg, index)
+    assert report.switched and not report.failed
+    assert set(listed(cfg, "app")) == {APP} and listed(cfg, "lib") and unmet(cfg) == []
+
+
+def test_a_file_whose_requirements_were_never_read_holds_the_switch_back(tmp_path):
+    cfg, index = config(tmp_path, '"app", "six"'), app_and_lib()
+    index.add("six", wheel("six", "1.0"))
+    sync(cfg, index)
+    before = served(cfg)
+    index.add("app", wheel("app", "2.0", ["lib>=2", "new"]))
+    index.add("new", wheel("new", "1.0"))
+    for p in (cfg.state / "cache" / "pages").rglob("*"):
+        os.utime(p, (0, 0))
+    # nothing about the new wheel can be fetched while its requirements are looked for:
+    # not the metadata file, not a part of the wheel, not the whole of it. Then it recovers.
+    late = "app-2.0-py3-none-any.whl"
+    index.refuse.update({late + ".metadata": 6, late: 12})
+    mirror, report = sync(cfg, index)
+    assert index.refuse[late] == 0 and Key("pypi", "new") not in mirror.walk.projects
+    assert len(report.failed) == 1 and "what it requires could not be read" in report.failed[0]
+    assert not report.switched and report.generation == "000001" and served(cfg) == before
+    # the next run finds the wheel where the last one left it, and reads it there
+    asked = len(index.log)
+    _, report = sync(cfg, index)
+    assert report.switched and not report.failed and unmet(cfg) == []
+    assert late in listed(cfg, "app") and listed(cfg, "new")
+    assert not [line for line in index.log[asked:] if line.endswith(late)]
+
+
+def test_partial_leaves_out_a_file_whose_requirements_were_never_read(tmp_path):
+    cfg, index = config(tmp_path, '"app", "six"'), app_and_lib()
+    index.add("six", wheel("six", "1.0"))
+    index.refuse.update({APP + ".metadata": 6, APP: 12})
+    _, report = sync(cfg, index, partial=True)
+    assert report.switched and len(report.failed) == 1
+    assert listed(cfg, "six") and not listed(cfg, "app") and unmet(cfg) == []
+    assert Store(cfg.mirror, "pypi").check()[1] == []
+    _, report = sync(cfg, index)
+    assert report.switched and not report.failed and listed(cfg, "app") and listed(cfg, "lib")
 
 
 def test_generations_share_unchanged_pages_and_old_ones_are_cleared_away(tmp_path):
@@ -584,6 +757,38 @@ def test_only_a_bounded_number_of_files_are_in_hand_at_once(tmp_path, monkeypatc
     assert report.downloaded == 40 and most[0] == 3
 
 
+@pytest.mark.parametrize(
+    "minimums",
+    ["minimums = 2", 'minimums = [{lib = "2"}]', "[minimums]\nlib = 2", '[minimums]\nlib = "two"'],
+)
+def test_a_mistyped_minimums_is_a_named_mistake(tmp_path, minimums):
+    (tmp_path / "castorwheel.toml").write_text(
+        (minimums + "\n" if not minimums.startswith("[") else "")
+        + TOML.format(packages='"app"')
+        + (minimums + "\n" if minimums.startswith("[") else "")
+    )
+    with pytest.raises(ConfigError, match=r"\[minimums\]"):
+        load(tmp_path / "castorwheel.toml")
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        '[network]\ndownloads = "4"',
+        "[network]\ndownloads = [4]",
+        "[network]\ndownloads = 2.5",
+        "[network]\nrequests-per-second = {a = 1}",
+        '[network]\nrequests-per-second = "fast"',
+        "[network]\nrequests-per-second = true",
+        "[network]\ncontact = 5",
+    ],
+)
+def test_a_mistyped_network_setting_is_a_named_mistake(tmp_path, setting):
+    (tmp_path / "castorwheel.toml").write_text(TOML.format(packages='"app"') + setting + "\n")
+    with pytest.raises(ConfigError, match=r"\[network\]"):
+        load(tmp_path / "castorwheel.toml")
+
+
 def test_configuration_mistakes_are_named(tmp_path):
     with pytest.raises(ConfigError, match=r"unknown setting.*pakages"):
         config(tmp_path, '"a"', "pakages = []")
@@ -657,10 +862,183 @@ def test_pages_are_valid_for_both_kinds_of_client(tmp_path):
     ]
 
 
+def three():
+    index = Index("pypi.test")
+    for name in ("original", "first", "second"):
+        index.add(name, wheel(name, "1.0"))
+    return index
+
+
+def into_one_mirror(tmp_path, who, package):
+    """A configuration with a state directory of its own, writing to the mirror all share."""
+    (tmp_path / who).mkdir()
+    (tmp_path / who / "castorwheel.toml").write_text(
+        f'mirror = "{tmp_path}/mirror"\nstate = "{tmp_path}/{who}/state"\n'
+        + TOML.format(packages=f'"{package}"')
+    )
+    return load(tmp_path / who / "castorwheel.toml")
+
+
+def root_page(cfg):
+    """The projects a client is shown. Fails if `current` points at nothing."""
+    page = json.loads((cfg.mirror / "current" / "pypi" / "simple" / "index.json").read_bytes())
+    return [p["name"] for p in page["projects"]]
+
+
+def held_at_its_first_render(monkeypatch, cfg):
+    """Stop the sync of `cfg` once it has read the generation in use, until it is let go."""
+    reached, go, real = threading.Event(), threading.Event(), Mirror._generation
+
+    def paused(self, *args, **kwargs):
+        if self.config.state == cfg.state and not reached.is_set():
+            reached.set()
+            assert go.wait(20)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Mirror, "_generation", paused)
+    return reached, go
+
+
+def in_its_own_thread(cfg):
+    def run():
+        with only_run(cfg.state):
+            return sync(cfg, three())[1]
+
+    return ThreadPoolExecutor(1).submit(run)
+
+
+def test_a_second_sync_into_the_same_mirror_ends_before_it_changes_anything(tmp_path, monkeypatch):
+    sync(into_one_mirror(tmp_path, "0", "original"), three())
+    a, b = into_one_mirror(tmp_path, "a", "first"), into_one_mirror(tmp_path, "b", "second")
+    reached, go = held_at_its_first_render(monkeypatch, a)
+    first = in_its_own_thread(a)
+    assert reached.wait(20)
+    before = served(a)
+    with only_run(b.state), pytest.raises(Busy, match="another sync is writing to"):
+        sync(b, three())
+    assert served(a) == before and generation(a.mirror) == "000001"
+    assert not list((b.mirror / "pypi" / "files").rglob("second-*"))
+    go.set()
+    assert first.result(20).generation == "000002" and root_page(a) == ["first", "original"]
+    with only_run(b.state):
+        assert sync(b, three())[1].generation == "000003"
+    assert root_page(a) == ["first", "original", "second"]
+    assert Store(a.mirror, "pypi").check(hashes=True)[1] == []
+
+
+def test_a_switch_gives_way_when_the_mirror_was_switched_under_it(tmp_path, monkeypatch):
+    # As where no lock can be had: the writer that finds `current` moved must not switch,
+    # nor clear away the generation the other one made.
+    monkeypatch.setattr("castorwheel.sync.writing", lambda mirror: contextlib.nullcontext())
+    sync(into_one_mirror(tmp_path, "0", "original"), three())
+    a, b = into_one_mirror(tmp_path, "a", "first"), into_one_mirror(tmp_path, "b", "second")
+    reached, go = held_at_its_first_render(monkeypatch, a)
+    first = in_its_own_thread(a)
+    assert reached.wait(20)
+    assert sync(b, three())[1].generation == "000002"
+    go.set()
+    with pytest.raises(Busy, match="went from generation 000001 to generation 000002"):
+        first.result(20)
+    assert generation(a.mirror) == "000002" and root_page(a) == ["original", "second"]
+    assert sorted(p.name for p in (a.mirror / "generations").iterdir()) == ["000001", "000002"]
+    assert sync(a, three())[1].generation == "000003"
+    assert root_page(a) == ["first", "original", "second"]
+    assert Store(a.mirror, "pypi").check(hashes=True)[1] == []
+
+
+def test_a_writer_that_gives_way_leaves_the_generation_in_use_alone(tmp_path, monkeypatch):
+    # Two writers with no lock between them. The first has its generation 000002 ready and
+    # stops just short of switching. The second takes that for a leftover, clears it away,
+    # makes its own 000002 and switches. The first must then give way without touching it.
+    cfg = config(tmp_path)
+    sync(cfg, pypi())
+    root = cfg.mirror / "generations"
+    ready, go, real = threading.Event(), threading.Event(), store_module._move
+
+    def held(source, dest):
+        real(source, dest)
+        if dest == root / "000002" and not ready.is_set():
+            ready.set()
+            assert go.wait(20)
+
+    monkeypatch.setattr(store_module, "_move", held)
+
+    def pages(text):
+        return lambda: iter([("pypi/simple/index.json", text)])
+
+    first = ThreadPoolExecutor(1).submit(store_module.switch, cfg.mirror, ["pypi"], pages(b"1"))
+    assert ready.wait(20)
+    assert store_module.switch(cfg.mirror, ["pypi"], pages(b"2")) is not None
+    go.set()
+    with pytest.raises(Busy, match="went from generation 000001 to generation 000002"):
+        first.result(20)
+    assert (cfg.mirror / "current/pypi/simple/index.json").read_bytes() == b"2"
+
+
+def test_a_check_reads_one_generation_even_if_the_index_switches_meanwhile(tmp_path, monkeypatch):
+    cfg, index = config(tmp_path), pypi()
+    sync(cfg, index)
+    real, switched = Path.read_bytes, []
+
+    def switching(self):
+        data = real(self)
+        if self.parent.name == "simple" and self.name == "index.json" and not switched:
+            switched.append(True)  # between the two root pages, a sync adds a project
+            index.add("six", wheel("six", "1.0"))
+            sync(config(tmp_path, '"app", "six"'), index)
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", switching)
+    assert Store(cfg.mirror, "pypi").check(hashes=True) == (4, [])
+    assert switched and generation(cfg.mirror) == "000002"
+    assert Store(cfg.mirror, "pypi").check(hashes=True) == (5, [])
+
+
+def test_a_check_starts_again_when_the_generation_it_reads_is_cleared_away(tmp_path, monkeypatch):
+    def cfg(packages):
+        text = "keep-generations = 1\n" + TOML.format(packages=packages)
+        (tmp_path / "castorwheel.toml").write_text(text)
+        return load(tmp_path / "castorwheel.toml")
+
+    index = pypi()
+    sync(cfg('"app"'), index)
+    real, switched = Path.read_bytes, []
+
+    def switching(self):
+        data = real(self)
+        if self.parent.name == "simple" and self.name == "index.json" and not switched:
+            switched.append(True)  # a sync switches, and keeps no generation but its own
+            index.add("six", wheel("six", "1.0"))
+            sync(cfg('"app", "six"'), index)
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", switching)
+    store = Store(tmp_path / "mirror", "pypi")
+    assert store.check(hashes=True) == (5, [])
+    assert switched and not (tmp_path / "mirror/generations/000001").exists()
+
+
+def test_the_mirror_is_let_go_when_a_sync_ends_however_it_ends(tmp_path):
+    cfg, index = config(tmp_path), pypi()
+    index.corrupt.add("lib-3.0-py3-none-any.whl")
+    assert sync(cfg, index)[1].failed
+    with writing(cfg.mirror):
+        pass
+    with writing(cfg.mirror), pytest.raises(Busy):
+        sync(cfg, pypi())
+
+
+def test_an_index_cannot_take_a_name_the_mirror_directory_uses_itself(tmp_path):
+    for name in (".lock", "current", "a/b"):
+        more = f'[upstream."{name}"]\nurl = "https://x.test/"\nowns = ["x"]\n'
+        with pytest.raises(ConfigError, match="an index cannot be called"):
+            config(tmp_path, more=more)
+
+
 def test_two_runs_cannot_share_one_state_directory(tmp_path):
     with (
         only_run(tmp_path / "state"),
-        pytest.raises(ConfigError, match="another plan or sync"),
+        pytest.raises(Busy, match="another plan or sync"),
         only_run(tmp_path / "state"),
     ):
         pass

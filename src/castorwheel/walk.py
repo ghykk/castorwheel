@@ -19,11 +19,16 @@ release, to learn what that asks of others, and is then mirrored in full.
 long ago would bring in source releases that no current Python can build.
 
 A minimum in the configuration is a hard stop: nothing else can pull older versions back in.
+
+A requirement named in the configuration limits the package only on the targets its marker
+applies to. `lib<2; python_version < "3.13"` beside `lib>=2; python_version >= "3.13"` asks
+for old versions on one Python and new ones on the other, and the files of both are kept. Two
+requirements that apply to the same target must both hold there.
 """
 
 import re
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -76,7 +81,8 @@ class WantInfo:
 @dataclass
 class Project:
     key: Key
-    hard: SpecifierSet
+    hard: SpecifierSet  # the configured minimum: for every target
+    limits: dict[Target, SpecifierSet] = field(default_factory=dict)  # configured, where it applies
     extras: set[str] = field(default_factory=set)
     all_extras: bool = False
     named: bool = False
@@ -115,10 +121,69 @@ def file_version(f: File) -> Version | None:
 
 
 def wanted_on(r: Requirement, target: Target) -> bool:
-    """Whether a requirement's marker, if it has one, applies to this target."""
+    """Whether a requirement's marker, if it has one, applies to this target.
+
+    The one rule for a configured requirement: planning limits a package by it on these
+    targets only, and verification checks it on these targets only.
+    """
     return r.marker is None or any(
         r.marker.evaluate({**e, "extra": ""}) for e in target.environments
     )
+
+
+def builds(upstreams: Iterable[Upstream], asking: str) -> list[tuple[str, ...]]:
+    """The owning indexes a client of `asking` has beside the default one, in each way it can.
+
+    This is `Walk.route` seen from the client. Two indexes that own some of the same names
+    are alternatives, such as two CUDA builds: a client has one of them, and a requirement
+    met on one build is sent to that build alone. Indexes that share no names are used
+    together. The answer is every set of indexes, no two of which share a name, that no
+    further index could join. Each holds `asking` when that is itself an owning index.
+    """
+    owners = sorted((u for u in upstreams if u.owns), key=lambda u: u.name)
+
+    def together(a: Upstream, b: Upstream) -> bool:
+        return not a.owns & b.owns
+
+    def grow(
+        chosen: list[Upstream], open_: list[Upstream], closed: list[Upstream]
+    ) -> Iterator[tuple[str, ...]]:
+        # `open_` can still join `chosen`. `closed` could too, but every set with one of
+        # them has been given already, so a set they could join is not a new one.
+        if not open_ and not closed:
+            yield tuple(sorted(u.name for u in chosen))
+            return
+        # Every set that no index could join holds the pivot or one it cannot stand beside.
+        # Starting from those alone leaves out the many orders in which indexes that share
+        # nothing could be added, which would otherwise double the work with each index.
+        pivot = max([*open_, *closed], key=lambda p: sum(together(p, o) for o in open_))
+        for u in [o for o in open_ if o is pivot or not together(o, pivot)]:
+            open_ = [o for o in open_ if o is not u]
+            yield from grow(
+                [*chosen, u],
+                [o for o in open_ if together(o, u)],
+                [c for c in closed if together(c, u)],
+            )
+            closed = [*closed, u]
+
+    first = [u for u in owners if u.name == asking]
+    rest = [u for u in owners if all(together(u, f) for f in first)]
+    return sorted(grow(first, rest, []))
+
+
+def limit_on(requirements: Iterable[Requirement], target: Target) -> SpecifierSet | None:
+    """What the configured requirements for one package ask of it on one target, together.
+
+    Those whose markers apply there must all hold. None when none applies. Planning keeps
+    to this limit and verification checks it, so the two cannot come to differ.
+    """
+    applying = [r.specifier for r in requirements if wanted_on(r, target)]
+    if not applying:
+        return None
+    limit = SpecifierSet()
+    for specifier in applying:
+        limit &= specifier
+    return limit
 
 
 def has_lower_limit(spec: SpecifierSet) -> bool:
@@ -202,6 +267,7 @@ class Walk:
         self.incomplete: list[tuple[Key, str]] = []
         self.unreadable: list[tuple[Key, str, str]] = []
         self.invalid: dict[str, str] = {}
+        self.idle: list[tuple[str, str]] = []  # (upstream, requirement) that no target wants
         self._queue: deque[WantPage | WantInfo] = deque()
         self._unanswered = 0
         self._open_ended: list[tuple[Project, SpecifierSet]] = []
@@ -211,18 +277,26 @@ class Walk:
             {tuple(sorted(e.items())): e for t in targets for e in t.environments}.values()
         )
 
-        named = [(u, Requirement(text)) for u in upstreams for text in u.packages]
-        for u, r in named:  # every hard minimum is known before anything is followed
-            name = canonicalize_name(r.name)
-            if self.route(name, u.name) != [u.name]:
-                raise ValueError(
-                    f"{name} is listed under {u.name} "
-                    f"but served by {', '.join(self.route(name, u.name))}"
-                )
-            self._project(Key(u.name, name), "named in the configuration").hard &= r.specifier
-        for u, r in named:
-            p = self.projects[Key(u.name, canonicalize_name(r.name))]
+        named: dict[Key, list[Requirement]] = {}
+        for u in upstreams:  # every configured limit is known before anything is followed
+            for text in u.packages:
+                r = Requirement(text)
+                name = canonicalize_name(r.name)
+                if self.route(name, u.name) != [u.name]:
+                    raise ValueError(
+                        f"{name} is listed under {u.name} "
+                        f"but served by {', '.join(self.route(name, u.name))}"
+                    )
+                if not any(wanted_on(r, t) for t in targets):
+                    self.idle.append((u.name, text))  # Windows-only, say, with Linux alone
+                    continue
+                named.setdefault(Key(u.name, name), []).append(r)
+        for key, requirements in named.items():
+            p = self._project(key, "named in the configuration")
             p.all_extras = p.named = True
+            for t in targets:
+                if (limit := limit_on(requirements, t)) is not None:
+                    p.limits[t] = limit
 
     # -------------------------------------------------------------- the caller's side
     def questions(self) -> Iterator[WantPage | WantInfo]:
@@ -244,17 +318,25 @@ class Walk:
             p.missing = True
             return
         p.page = page
-        p.available = {
-            v: fs
-            for v, fs in select(page, self.targets, self.sdists).items()
-            if p.hard.contains(v, prereleases=True)
-        }
+        for version, files in select(page, self.targets, self.sdists).items():
+            if p.hard.contains(version, prereleases=True) and (
+                allowed := self._allowed(p, version, files)
+            ):
+                p.available[version] = allowed
         if p.named and p.available:
             self._keep_from(p, next(iter(p.available)), "the configuration")
-        elif (
-            p.named
-        ):  # for instance a PyTorch build that has no torchaudio yet: say so, and carry on
-            self.unmet[key, str(p.hard)] = "the configuration"
+        # What the configuration asks for and no version meets is said, and the rest goes on.
+        # That is a PyTorch build that has no torchaudio yet, or two requirements that apply
+        # to the same target and contradict each other.
+        asked: dict[str, list[Target]] = {}
+        for t, limit in p.limits.items():
+            asked.setdefault(str(limit & p.hard), []).append(t)
+        for text, wanting in asked.items():
+            if not any(SpecifierSet(text).contains(v, prereleases=True) for v in p.available):
+                everywhere = len(wanting) == len(self.targets)
+                self.unmet[key, text] = "the configuration" + (
+                    "" if everywhere else f" for {', '.join(map(str, wanting))}"
+                )
         for spec in list(p.specs):
             self._consider(p, spec)
 
@@ -281,11 +363,32 @@ class Walk:
         self.unreadable.append((key, filename, reason))
 
     # -------------------------------------------------------------- rules
+    def _allowed(self, p: Project, version: Version, files: list[File]) -> list[File]:
+        """The files of a version that the configuration leaves open to some target.
+
+        A target the configuration says nothing about for this package is open to any version.
+        """
+        if not p.limits:
+            return files
+        free = [
+            t
+            for t in self.targets
+            if t not in p.limits or p.limits[t].contains(version, prereleases=True)
+        ]
+        if len(free) == len(self.targets):
+            return files
+        return [f for f in files if fits(f, free)] if free else []
+
     def route(self, name: str, asking: str) -> list[str]:
         owners = self.owners.get(name)
         if owners is None:
             return [self.default]
         return [asking] if asking in owners else owners
+
+    def serves(self, upstream: str, name: str) -> bool:
+        """Whether this index is one a name may be served from: `route`, asked the other way."""
+        owners = self.owners.get(name)
+        return upstream == self.default if owners is None else upstream in owners
 
     def _project(self, key: Key, why: str) -> Project:
         if key not in self.projects:
@@ -395,9 +498,9 @@ class Walk:
         for u in self.upstreams.values():
             for text in u.packages:
                 r = Requirement(text)
-                p = self.projects[Key(u.name, canonicalize_name(r.name))]
+                p = self.projects.get(Key(u.name, canonicalize_name(r.name)))
                 served: set[Target] = set()
-                offered = select(p.page, self.targets, self.sdists) if p.page else {}
+                offered = select(p.page, self.targets, self.sdists) if p and p.page else {}
                 for version, files in offered.items():
                     if r.specifier.contains(version, prereleases=True):
                         for f in files:
