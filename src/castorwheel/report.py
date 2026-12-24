@@ -4,6 +4,7 @@
 
 """Turn the outcome of a command into text or JSON. Nothing here decides or fetches anything."""
 
+from pathlib import Path
 from typing import Any
 
 from castorwheel.output import Out
@@ -17,6 +18,15 @@ SHORT = 25  # entries of a list shown unless everything is asked for
 
 def size(n: int) -> str:
     return f"{n / 1e9:.2f} GB" if n >= 1e8 else f"{n / 1e6:.1f} MB"
+
+
+def show_unlisted(out: Out, mirror: Path, upstream: str, paths: list[Path], limit: int) -> None:
+    total = sum(p.stat().st_size for p in paths)
+    out.line(f"{upstream}: {len(paths)} files that no page lists, {size(total)}")
+    for path in paths[:limit]:
+        out.line(f"  {path.relative_to(mirror)}")
+    if len(paths) > limit:
+        out.line(f"  ... and {len(paths) - limit} more, listed in full by --all")
 
 
 def _section(out: Out, title: str, lines: list[str], limit: int, style: str = "bold") -> None:
