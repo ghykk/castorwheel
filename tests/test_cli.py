@@ -157,7 +157,12 @@ def test_sync_is_status_1_when_a_download_fails(run):
 
 def test_verify_fails_on_a_mirror_that_has_not_been_synced(run):
     result = run("verify", "--hashes", "--resolve")
-    assert result.exit_code == 1
+    assert result.exit_code == 1 and "is not a directory, so there is no mirror" in result.stderr
+    run.mirror.mkdir()  # there, and empty: every requirement is then named as unmet
+    assert run("verify", "--hashes").exit_code == 1
+    result = run("verify", "--hashes", "--resolve")
+    assert result.exit_code == 1 and f"Checking {run.mirror}" in result.stdout
+    assert "current is missing, so nothing is published from this directory" in result.stdout
     assert "pypi: app>=1 for python 3.12 on windows-amd64" in result.stdout
     assert "nothing in the mirror satisfies it" in result.stdout
 
@@ -233,8 +238,10 @@ def test_a_sync_refuses_a_mirror_another_is_writing_to_and_plan_only_reads(run):
         assert result.exit_code == 1 and "another sync is writing to" in result.stderr
         assert len(index.log) == asked and not (run.mirror / "current").exists()
         assert run("plan", index=index).exit_code == 0
-        assert run("verify").exit_code == 0
+        assert "nothing is published from this directory" in run("verify").stdout
     assert run("sync", index=index).exit_code == 0
+    with writing(run.mirror):  # reading needs no lock
+        assert run("verify").exit_code == 0
 
 
 def test_a_sync_that_could_not_read_what_a_wheel_requires_ends_with_status_1(run):
@@ -313,8 +320,80 @@ def test_requirements_that_contradict_each_other_fail_for_the_target_they_meet_o
     synced = run("sync", packages=conflict, index=index)
     assert "pypi/lib<2,>=2, needed by the configuration for python 3.13 on" in synced.stdout
     result = run("verify", "--resolve", packages=conflict)
-    assert result.exit_code == 1 and "6 checks, 2 failed, 0 skipped" in result.stdout
+    # six checks of one requirement on one target, and two of the pair where both apply
+    assert result.exit_code == 1 and "8 checks, 4 failed, 0 skipped" in result.stdout
     assert "lib>=2; python_version >= '3.13' for python 3.13 on windows-amd64" in result.stdout
+
+
+@needs_uv
+def test_requirements_that_each_pass_alone_fail_together_on_the_target_they_share(run):
+    # Python 3.12 may have any lib, so both releases are mirrored. On 3.13 one requirement
+    # is met by lib 1 and the other by lib 2, and no release meets both.
+    packages = """ "lib; python_version < '3.13'", "lib<2; python_version >= '3.13'",
+        "LIB >= 2 ; python_version >= '3.13'" """
+    index = Index("pypi.test")
+    index.add("lib", wheel("lib", "1"), wheel("lib", "2"))
+    synced = run("sync", packages=packages, index=index)
+    assert "pypi/lib<2,>=2, needed by the configuration for python 3.13 on" in synced.stdout
+    page = json.loads((run.mirror / "current/pypi/simple/lib/index.json").read_bytes())
+    assert len(page["files"]) == 2
+    result = run("verify", "--resolve", "--strict", packages=packages)
+    assert result.exit_code == 1 and "8 checks, 2 failed, 0 skipped" in result.stdout
+    assert (
+        "pypi: lib<2,>=2 for python 3.13 on windows-amd64, python 3.13 on ubuntu" in result.stdout
+    )
+    assert "apply together on this target, and nothing in the mirror meets them all" in (
+        result.stdout
+    )
+    # requirements that do agree on a target are resolved as one, and pass
+    agreeing = """ "lib>=1", "lib<2; python_version >= '3.13'" """
+    assert run("sync", packages=agreeing, index=index).exit_code == 0
+    result = run("verify", "--resolve", "--strict", packages=agreeing)
+    assert result.exit_code == 0 and "8 checks, 0 failed, 0 skipped" in result.stdout
+
+
+@pytest.mark.parametrize("damage", ["target gone", "not a link"])
+@pytest.mark.parametrize("hashes", [(), ("--hashes",)])
+def test_verify_and_sync_refuse_a_current_that_leads_nowhere(run, tmp_path, damage, hashes):
+    assert run("sync").exit_code == 0
+    if damage == "target gone":  # the link is there, and the generation it names is not
+        (run.mirror / "generations/000001").rename(tmp_path / "elsewhere")
+        said = "current points to generations/000001, which is not there"
+    else:  # as a copy that followed links leaves it
+        (run.mirror / "current").unlink()
+        shutil.copytree(run.mirror / "generations/000001", run.mirror / "current")
+        said = "current is not a symbolic link"
+    result = run("verify", *hashes)
+    assert result.exit_code == 1 and said in result.stdout
+    assert "pypi: 0 files checked, 1 problems" in result.stdout
+    synced = run("sync")
+    assert (
+        synced.exit_code == 1 and said in synced.stderr and "Nothing was changed" in (synced.stderr)
+    )
+    assert not (run.mirror / "generations/000002").exists()
+
+
+def test_verify_fails_on_a_copy_that_lost_its_current_link(run):
+    assert run("sync").exit_code == 0 and run("verify", "--hashes").exit_code == 0
+    (run.mirror / "current").unlink()  # as `rsync -r` without `-l` leaves a copy
+    result = run("verify", "--hashes")
+    assert result.exit_code == 1 and "pypi: 0 files checked, 0 problems" in result.stdout
+    assert "current is missing, so nothing is published from this directory" in result.stdout
+
+
+def test_the_mirror_option_names_the_directory_that_is_checked(run, tmp_path):
+    assert run("sync").exit_code == 0
+    copy = tmp_path / "copy"
+    shutil.copytree(run.mirror, copy, symlinks=True)
+    shutil.rmtree(copy / "generations/000001/pypi/simple/lib")
+    # the configuration names the sound mirror. The copy is what is asked about
+    sound = run("verify")
+    assert sound.exit_code == 0 and f"Checking {run.mirror}" in sound.stdout
+    damaged = run("--mirror", str(copy), "verify", where=True)
+    assert damaged.exit_code == 1 and f"Checking {copy}" in damaged.stdout
+    assert "the index lists lib" in damaged.stdout
+    absent = run("--mirror", str(tmp_path / "typo"), "verify")
+    assert absent.exit_code == 1 and "is not a directory, so there is no mirror" in absent.stderr
 
 
 class Terminal(io.StringIO):

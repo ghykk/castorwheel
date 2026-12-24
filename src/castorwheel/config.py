@@ -12,6 +12,7 @@ from typing import Any
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
 
 from castorwheel.targets import Target, build
 from castorwheel.walk import Upstream
@@ -112,9 +113,16 @@ def load(path: Path) -> Config:
     state = _string(data, "state", "the file", '"state"', "state")
     if not isinstance(data.get("build-tools", True), bool):
         raise ConfigError("build-tools must be true or false")
-    minimums = _take(data.get("minimums", {}), "[minimums]", set(data.get("minimums", {})))
-    if not all(isinstance(v, str) for v in minimums.values()):
+    minimums = data.get("minimums", {})
+    if not isinstance(minimums, dict) or not all(isinstance(v, str) for v in minimums.values()):
         raise ConfigError('[minimums] takes a version for each package, such as numpy = "2.0"')
+    for name, version in minimums.items():
+        try:
+            Version(version)
+        except InvalidVersion:
+            raise ConfigError(
+                f'[minimums] {name} = "{version}" is not a version, such as "2.0"'
+            ) from None
     skip = _strings(data, "skip-extras", "the file", '["dev"]')
     t = _take(data.get("targets", {}), "[targets]", {"python", "platforms"})
     _strings(t, "platforms", "[targets]", '["windows-amd64"]')
@@ -150,13 +158,21 @@ def load(path: Path) -> Config:
         raise ConfigError(f"[targets] needs {e}") from e
     except ValueError as e:
         raise ConfigError(str(e)) from e
+    rate, downloads = net.get("requests-per-second", 4), net.get("downloads", 4)
     if (
-        not 0 < float(net.get("requests-per-second", 4)) <= 20
-        or not 1 <= int(net.get("downloads", 4)) <= 16
+        type(rate) not in (int, float)
+        or type(downloads) is not int
+        or not 0 < rate <= 20
+        or not 1 <= downloads <= 16
     ):
         raise ConfigError(
-            "[network] requests-per-second must be between 0 and 20, and downloads between 1 and 16"
+            "[network] requests-per-second must be a number between 0 and 20, "
+            "and downloads a whole number between 1 and 16"
         )
+    if not isinstance(contact := net.get("contact", ""), str):
+        raise ConfigError('[network] contact takes text, such as "ops@example.org"')
+    if not isinstance(build_tools := data.get("build-tools", True), bool):
+        raise ConfigError("build-tools is true or false")
     for u in upstreams:
         for text in u.packages:
             try:
@@ -187,11 +203,11 @@ def load(path: Path) -> Config:
         targets,
         upstreams,
         sdists,
-        data.get("build-tools", True),
+        build_tools,
         minimums,
         frozenset(map(canonicalize_name, skip)),
-        float(net.get("requests-per-second", 4)),
-        int(net.get("downloads", 4)),
-        str(net.get("contact", "")),
+        float(rate),
+        downloads,
+        contact,
         keep,
     )

@@ -18,6 +18,7 @@ from test_mirror import config, pypi, sync
 from typer.testing import CliRunner
 
 from castorwheel import cli
+from castorwheel.config import load
 from castorwheel.store import Busy, generation
 
 ROOT = Path(__file__).parent.parent
@@ -66,11 +67,10 @@ def site(tmp_path):
         return done.returncode, done.stdout + done.stderr
 
     def verify(staged):
-        toml = (tmp_path / "castorwheel.toml").read_text()
-        (tmp_path / "import.toml").write_text(f'mirror = "{staged}"\n' + toml)
-        return CliRunner().invoke(
-            cli.app, ["-c", str(tmp_path / "import.toml"), "verify", "--hashes"]
-        )
+        """The guide's own command for the staged copy, with the configuration left alone."""
+        written = re.search(r"^   castorwheel (--mirror /srv/mirrors/000042 .*)$", GUIDE, re.M)
+        words = written.group(1).replace("/srv/mirrors/000042", str(staged)).split()
+        return CliRunner().invoke(cli.app, ["-c", str(tmp_path / "castorwheel.toml"), *words])
 
     sh.verify = verify
     return sh
@@ -146,6 +146,39 @@ def test_the_checks_in_the_transfer_guide_catch_a_copy_that_is_not_what_was_sign
         assert result.exit_code == 1 and "has the wrong hash" in result.stdout
     else:  # a file no page names is no fault of the index: only the manifest can know
         assert result.exit_code == 0
+
+
+def test_every_check_in_the_transfer_guide_names_its_directory():
+    # Rewriting the configuration file by pattern leaves it as it was when the setting is
+    # spelt another way or left out, and the check then passes on the wrong directory.
+    assert "sed " not in GUIDE
+    commands = re.findall(r"^\s*\$? ?(castorwheel .*verify.*)$", GUIDE, re.M)
+    assert len(commands) == 7
+    assert all(c.startswith("castorwheel --mirror ") for c in commands)
+
+
+SETTINGS = ['mirror="{}"\n', 'mirror = "{}"\n', " mirror  =  '{}'\n", ""]
+
+
+@needs_tools
+@pytest.mark.parametrize("setting", SETTINGS)
+@pytest.mark.parametrize("sound", ["the copy", "the mirror"])
+def test_the_guide_checks_the_copy_however_the_configuration_names_the_mirror(
+    tmp_path, site, setting, sound
+):
+    cfg = config(tmp_path)
+    export(cfg, pypi())
+    toml = tmp_path / "castorwheel.toml"
+    toml.write_text(setting.format(tmp_path / "mirror") + toml.read_text())
+    assert load(toml).mirror == tmp_path / "mirror"  # with the setting, or by default
+    staged = tmp_path / "staged"
+    assert site("rsync -a mirror/ staged/")[0] == 0
+    damaged = staged if sound == "the mirror" else tmp_path / "mirror"
+    shutil.rmtree(damaged / "generations/000001/pypi/simple/lib")
+    result = site.verify(staged)
+    assert result.stdout.startswith(f"Checking {staged}\n")
+    assert result.exit_code == (1 if sound == "the mirror" else 0)
+    assert ("the index lists lib" in result.stdout) == (sound == "the mirror")
 
 
 @needs_tools

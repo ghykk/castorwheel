@@ -193,6 +193,8 @@ class Net:
         )
         if r.status_code != 206:
             raise FetchError(f"{url}: no byte ranges (HTTP {r.status_code})")
+        if len(r.content) != stop - start:
+            raise FetchError(f"{url}: asked for {stop - start} bytes, got {len(r.content)}")
         return r.content
 
     async def download(self, url: str, sha256: str | None) -> tuple[Path, str, int]:

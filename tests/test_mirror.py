@@ -492,6 +492,25 @@ def test_a_metadata_file_that_cannot_be_fetched_is_read_from_the_wheel_instead(t
     assert unmet(cfg) == [] and Store(cfg.mirror, "pypi").check(hashes=True)[1] == []
 
 
+@pytest.mark.parametrize("ranges", ["cut off", "not a wheel's end"])
+def test_a_range_reply_that_is_wrong_sends_the_reader_to_the_whole_wheel(
+    tmp_path, monkeypatch, ranges
+):
+    cfg, index = config(tmp_path), app_and_lib()
+    index.refuse[APP + ".metadata"] = 6
+    if ranges == "cut off":
+        index.short.add(APP)
+    else:  # the right length, and nothing a wheel ends with
+
+        async def garbled(self, url, start, stop):
+            return b"\0" * (stop - start)
+
+        monkeypatch.setattr(Net, "span", garbled)
+    _, report = sync(cfg, index)
+    assert report.switched and not report.failed
+    assert set(listed(cfg, "app")) == {APP} and listed(cfg, "lib") and unmet(cfg) == []
+
+
 def test_a_file_whose_requirements_were_never_read_holds_the_switch_back(tmp_path):
     cfg, index = config(tmp_path, '"app", "six"'), app_and_lib()
     index.add("six", wheel("six", "1.0"))
@@ -736,6 +755,38 @@ def test_only_a_bounded_number_of_files_are_in_hand_at_once(tmp_path, monkeypatc
     monkeypatch.setattr(sync_module, "WORKERS", 3)
     _, report = sync(cfg, index)
     assert report.downloaded == 40 and most[0] == 3
+
+
+@pytest.mark.parametrize(
+    "minimums",
+    ["minimums = 2", 'minimums = [{lib = "2"}]', "[minimums]\nlib = 2", '[minimums]\nlib = "two"'],
+)
+def test_a_mistyped_minimums_is_a_named_mistake(tmp_path, minimums):
+    (tmp_path / "castorwheel.toml").write_text(
+        (minimums + "\n" if not minimums.startswith("[") else "")
+        + TOML.format(packages='"app"')
+        + (minimums + "\n" if minimums.startswith("[") else "")
+    )
+    with pytest.raises(ConfigError, match=r"\[minimums\]"):
+        load(tmp_path / "castorwheel.toml")
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        '[network]\ndownloads = "4"',
+        "[network]\ndownloads = [4]",
+        "[network]\ndownloads = 2.5",
+        "[network]\nrequests-per-second = {a = 1}",
+        '[network]\nrequests-per-second = "fast"',
+        "[network]\nrequests-per-second = true",
+        "[network]\ncontact = 5",
+    ],
+)
+def test_a_mistyped_network_setting_is_a_named_mistake(tmp_path, setting):
+    (tmp_path / "castorwheel.toml").write_text(TOML.format(packages='"app"') + setting + "\n")
+    with pytest.raises(ConfigError, match=r"\[network\]"):
+        load(tmp_path / "castorwheel.toml")
 
 
 def test_configuration_mistakes_are_named(tmp_path):

@@ -206,6 +206,8 @@ class Store:
         """
         if self._at is None:
             return self._settled(Store.catalog)
+        if fault := unusable(self.mirror):
+            return [], [fault]
         simple = self.live / "simple"
         if not simple.is_dir():
             return [], []
@@ -266,6 +268,25 @@ def generation(mirror: Path) -> str | None:
         return Path(os.readlink(mirror / CURRENT)).name
     except OSError:
         return None
+
+
+def unusable(mirror: Path) -> str | None:
+    """What is wrong with `current` itself, if anything.
+
+    Pages are found through `current`. When it leads nowhere, every index looks as if
+    nothing had been published to it, which is a state a sound mirror can be in. So the
+    link is judged first, and by itself: if there is a `current`, it must be a link to a
+    generation that is there. No `current` at all is how a mirror starts, and how a first
+    sync that was stopped leaves it.
+    """
+    link = mirror / CURRENT
+    if generation(mirror) is not None:
+        if link.is_dir():
+            return None
+        return f"{link} points to {os.readlink(link)}, which is not there"
+    if link.exists():
+        return f"{link} is not a symbolic link, so this copy of the mirror did not keep its links"
+    return None
 
 
 def _put(path: Path, data: bytes) -> None:

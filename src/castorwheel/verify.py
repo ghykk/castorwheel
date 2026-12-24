@@ -17,6 +17,7 @@ same names, as CUDA builds do, a client has one of them, so each is checked on i
 import asyncio
 import os
 import shutil
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from packaging.requirements import Requirement
@@ -28,10 +29,11 @@ from castorwheel.dists import parse_metadata
 from castorwheel.pages import File
 from castorwheel.store import Store
 from castorwheel.targets import Target
-from castorwheel.walk import builds, file_version, fits, wanted_on
+from castorwheel.walk import builds, file_version, fits, limit_on, wanted_on
 
 NOTHING = "nothing in the mirror satisfies it for this target"
 UPSTREAM = "the upstream index had nothing for this target at the last sync"
+TOGETHER = "apply together on this target, and nothing in the mirror meets them all"
 
 
 @dataclass
@@ -83,6 +85,47 @@ def _unmarked(requirement: str) -> str:
     return str(r)
 
 
+def _together(
+    upstream: str,
+    packages: Iterable[str],
+    store: Store,
+    unavailable: dict[str, list[str]],
+    targets: list[Target],
+) -> list[Case]:
+    """Requirements for one package that apply on the same target, checked as one.
+
+    Each can be met by a different version and so pass by itself, while a client that has
+    to meet them all finds nothing. Planning treats them as one limit, by `limit_on`, and so
+    does this.
+    """
+    named: dict[str, dict[str, Requirement]] = {}
+    for text in packages:
+        r = Requirement(text)
+        named.setdefault(canonicalize_name(r.name), {})[text] = r
+    out = []
+    for name, written in named.items():
+        mirrored = _mirrored(store, name)
+        for t in targets:
+            applying = [r for r in written.values() if wanted_on(r, t)]
+            limit = limit_on(written.values(), t)
+            if len(applying) < 2 or limit is None:
+                continue
+            extras = sorted({canonicalize_name(e) for r in applying for e in r.extras})
+            both = f"{name}{'[' + ','.join(extras) + ']' if extras else ''}{limit}"
+            met = any(
+                limit.contains(version, prereleases=True) and any(fits(f, [t]) for f, _ in files)
+                for version, files in mirrored.items()
+            )
+            if met:
+                out.append(Case(upstream, both, t))
+            elif any(str(t) in unavailable.get(text, []) for text in written):
+                out.append(Case(upstream, both, t, skipped=UPSTREAM))
+            else:
+                said = " and ".join(f"`{r}`" for r in applying)
+                out.append(Case(upstream, both, t, problem=f"{said} {TOGETHER}"))
+    return out
+
+
 def cases(config: Config, versions: bool = False) -> list[Case]:
     """What to check: each configured requirement on each target, then each extra.
 
@@ -124,6 +167,7 @@ def cases(config: Config, versions: bool = False) -> list[Case]:
                     pins = [f"{name}=={version}"] if versions else []
                     pins += [f"{name}[{x}]=={version}" for x in extras]
                     out += [Case(u.name, pin, t) for pin in pins]
+        out += _together(u.name, u.packages, store, unavailable, config.targets)
     return out
 
 

@@ -12,7 +12,7 @@ import contextlib
 import json
 import tomllib
 from collections.abc import Callable, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -24,7 +24,7 @@ from castorwheel.config import Config, ConfigError, load
 from castorwheel.net import FetchError, Net
 from castorwheel.output import LOG, SYSLOG_SOCKET, Out, setup_logging
 from castorwheel.pages import PageError
-from castorwheel.store import Store, locked
+from castorwheel.store import CURRENT, Store, locked
 from castorwheel.sync import Mirror
 from castorwheel.verify import resolve
 
@@ -62,6 +62,7 @@ All = Annotated[bool, typer.Option("--all", help="Do not shorten lists.")]
 class Session:
     config: Path
     out: Out
+    mirror: Path | None = None  # in place of the configured mirror directory
 
 
 def only_run(state: Path) -> contextlib.AbstractContextManager[None]:
@@ -80,6 +81,8 @@ def _run(
     session: Session = ctx.obj
     try:
         config = load(session.config)
+        if session.mirror is not None:
+            config = replace(config, mirror=session.mirror)
         with only_run(config.state) if lock else contextlib.nullcontext():
             status = asyncio.run(work(config, session.out))
     except EXPECTED as e:
@@ -97,6 +100,13 @@ def main(
     config: Annotated[Path, typer.Option("--config", "-c", help="The configuration file.")] = Path(
         "castorwheel.toml"
     ),
+    mirror: Annotated[
+        Path | None,
+        typer.Option(
+            "--mirror",
+            help="Work on this mirror directory, whatever the configuration file says.",
+        ),
+    ] = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Log more.")] = False,
     quiet: Annotated[
         bool, typer.Option("--quiet", "-q", help="Log only warnings and errors.")
@@ -115,7 +125,7 @@ def main(
     except RuntimeError as e:
         typer.echo(f"castorwheel: {e}", err=True)
         raise typer.Exit(1) from None
-    ctx.obj = Session(config, Out(plain=plain))
+    ctx.obj = Session(config, Out(plain=plain), mirror)
 
 
 @app.command()
@@ -208,6 +218,16 @@ def verify(
     async def work(config: Config, out: Out) -> int:
         limit = 10**9 if everything else report.SHORT
         problems = 0
+        # Say which directory this is about, and insist that it is there. A path that is
+        # mistyped, or not the one meant, would otherwise pass as a mirror with nothing in it.
+        if not config.mirror.is_dir():
+            raise FileNotFoundError(f"{config.mirror} is not a directory, so there is no mirror")
+        out.line(f"Checking {config.mirror.resolve()}")
+        link = config.mirror / CURRENT
+        if not link.is_symlink() and not link.exists():
+            # Each index would pass below, as one that nothing was published to.
+            out.line(f"{link} is missing, so nothing is published from this directory")
+            problems += 1
         for u in config.upstreams:
             store = Store(config.mirror, u.name)
             count, bad = await asyncio.to_thread(store.check, hashes=hashes)

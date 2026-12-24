@@ -27,7 +27,7 @@ Mirrors the Python packages you name, and everything they need, into a plain dir
 
 To add a package, add a line to the configuration and run `sync` again. Files already mirrored are never removed, even if they disappear upstream. `sync` lists those.
 
-`verify` needs no network and no uv. It reads each index's list of projects and fails when a listed project lacks either of its pages, or a page names a file that is absent or of the wrong size. `--hashes` also reads every file and compares its hash. Run it on a copy of the mirror to see that the copy is whole.
+`verify` needs no network and no uv. It reads each index's list of projects and fails when a listed project lacks either of its pages, or a page names a file that is absent or of the wrong size. `--hashes` also reads every file and compares its hash. It fails too when `current` is missing, is not a link, or points to a generation that is not there, because nothing is served from such a directory. An index that nothing was published to is sound and passes. Run it on a copy of the mirror to see that the copy is whole.
 
 `verify --resolve` checks every requirement in the configuration, as written, on every target, and each extra on the newest version that target can install. It fails when the mirror cannot satisfy one, and names the requirement and the target. A requirement that the upstream index itself could not serve at the last sync, such as a Linux-only package on Windows, is listed as skipped. `--strict` turns those into failures, and `--every-version` also checks each mirrored version. uv is given the indexes a client would have: the default one, and the index that owns a name wherever one does. A package on PyPI that needs torch is therefore resolved with torch from its PyTorch index. With several CUDA builds it is resolved once for each build, never with two at once, and a failure names the build.
 
@@ -35,7 +35,7 @@ To add a package, add a line to the configuration and run `sync` again. Files al
 
 ### Output and exit status
 
-Results go to standard output, and the log goes to standard error. Give `-c FILE` and the other general options before the command: `castorwheel -c mirror.toml sync`.
+Results go to standard output, and the log goes to standard error. Give `-c FILE` and the other general options before the command: `castorwheel -c mirror.toml sync`. `--mirror DIR` is one of them. It names the mirror directory in place of the one in the configuration file, which is how a copy is checked: `castorwheel --mirror /media/transfer/mirror verify --hashes`. `verify` starts by printing the directory it checks, and fails when that directory is not there.
 
 - On a terminal the log is styled with rich. Through a pipe, in a file, under cron or journald, it is plain lines with no escape sequences and nothing redrawn. `--plain` forces that on a terminal too.
 - `--syslog` sends the log to the system log instead. `-q` logs only warnings and errors, and `-v` logs more.
@@ -46,7 +46,7 @@ Results go to standard output, and the log goes to standard error. Give `-c FILE
 
 - **One lowest version per package, for the whole mirror.** Each requirement found accepts some oldest version. The lowest of those is where the package starts, and every later version is mirrored too. The requirements of every version kept are then followed in the same way.
 - **A minimum you set is final.** With `flask>=3`, nothing can bring Flask 2 back. If something does ask for it, `plan` reports the gap. Use `[minimums]` to do the same for packages you did not name.
-- **A requirement with a marker limits only the targets it applies to.** `"numpy<2; python_version < '3.13'"` beside `"numpy>=2; python_version >= '3.13'"` mirrors old releases for one Python and new ones for the other. Requirements that apply to the same target must all hold there, and `plan` reports the gap when they cannot. A requirement whose marker fits none of your targets mirrors nothing, and `plan` says so. `verify --resolve` uses the same rule to decide where each requirement is checked.
+- **A requirement with a marker limits only the targets it applies to.** `"numpy<2; python_version < '3.13'"` beside `"numpy>=2; python_version >= '3.13'"` mirrors old releases for one Python and new ones for the other. Requirements that apply to the same target must all hold there, and `plan` reports the gap when they cannot. A requirement whose marker fits none of your targets mirrors nothing, and `plan` says so. `verify --resolve` uses the same rule: it checks each requirement on the targets it applies to, and where several apply to one target it also checks them as one, so two that each pass with a different version still fail together.
 - **Extras:** all of them for packages you name, and only the ones asked for further down.
 - **Files:** only wheels that one of your targets can install. A source archive is kept when some target has no wheel for that version, along with the tools to build it.
 - **Metadata:** pages list only files the mirror holds. Wheel metadata, sizes and Python limits are filled in when an index leaves them out, as PyTorch's does.

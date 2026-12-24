@@ -162,6 +162,21 @@ def builds(upstreams: Iterable[Upstream], asking: str) -> list[tuple[str, ...]]:
     return sorted(grow(first, rest, []))
 
 
+def limit_on(requirements: Iterable[Requirement], target: Target) -> SpecifierSet | None:
+    """What the configured requirements for one package ask of it on one target, together.
+
+    Those whose markers apply there must all hold. None when none applies. Planning keeps
+    to this limit and verification checks it, so the two cannot come to differ.
+    """
+    applying = [r.specifier for r in requirements if wanted_on(r, target)]
+    if not applying:
+        return None
+    limit = SpecifierSet()
+    for specifier in applying:
+        limit &= specifier
+    return limit
+
+
 def has_lower_limit(spec: SpecifierSet) -> bool:
     return any(s.operator in (">=", ">", "==", "~=", "===") for s in spec)
 
@@ -253,6 +268,7 @@ class Walk:
             {tuple(sorted(e.items())): e for t in targets for e in t.environments}.values()
         )
 
+        named: dict[Key, list[Requirement]] = {}
         for u in upstreams:  # every configured limit is known before anything is followed
             for text in u.packages:
                 r = Requirement(text)
@@ -262,14 +278,16 @@ class Walk:
                         f"{name} is listed under {u.name} "
                         f"but served by {', '.join(self.route(name, u.name))}"
                     )
-                wanting = [t for t in targets if wanted_on(r, t)]
-                if not wanting:  # a Windows-only package, say, on a mirror for Linux alone
-                    self.idle.append((u.name, text))
+                if not any(wanted_on(r, t) for t in targets):
+                    self.idle.append((u.name, text))  # Windows-only, say, with Linux alone
                     continue
-                p = self._project(Key(u.name, name), "named in the configuration")
-                p.all_extras = p.named = True
-                for t in wanting:
-                    p.limits[t] = p.limits.get(t, SpecifierSet()) & r.specifier
+                named.setdefault(Key(u.name, name), []).append(r)
+        for key, requirements in named.items():
+            p = self._project(key, "named in the configuration")
+            p.all_extras = p.named = True
+            for t in targets:
+                if (limit := limit_on(requirements, t)) is not None:
+                    p.limits[t] = limit
 
     # -------------------------------------------------------------- the caller's side
     def questions(self) -> Iterator[WantPage | WantInfo]:

@@ -50,11 +50,10 @@ manifest() {    # manifest DIRECTORY BASE
 3. **Check the frozen copy**, not the mirror it was taken from:
 
    ```sh
-   sed 's|^mirror = .*|mirror = "/media/transfer/mirror"|' castorwheel.toml > frozen.toml
-   castorwheel -c frozen.toml verify --hashes --resolve
+   castorwheel --mirror /media/transfer/mirror verify --hashes --resolve
    ```
 
-   With a snapshot, the directory is `/tank/mirror/.zfs/snapshot/000042`. This must exit 0. Read the list of skipped checks too: each is a requirement the upstream index could not serve for one target. Add `--strict` if a skip should stop the export.
+   `--mirror` names the directory to check, whatever the configuration file says, and the first line of output repeats it: `Checking /media/transfer/mirror`. With a snapshot, the directory is `/tank/mirror/.zfs/snapshot/000042`. This must exit 0. Read the list of skipped checks too: each is a requirement the upstream index could not serve for one target. Add `--strict` if a skip should stop the export.
 
 4. **Write the manifest from the frozen copy and sign it.** The signature is the approval, so it comes after steps 1 and 3 and is made by the person who did them.
 
@@ -109,11 +108,10 @@ The web server's root is `/srv/mirror/current`.
 
    ```sh
    manifest /srv/mirrors/000042 000041 | cmp - mirror-000042.manifest
-   sed 's|^mirror = .*|mirror = "/srv/mirrors/000042"|' castorwheel.toml > import.toml
-   castorwheel -c import.toml verify --hashes
+   castorwheel --mirror /srv/mirrors/000042 verify --hashes
    ```
 
-   `cmp` is silent when every file and link is exactly what was signed, with nothing missing and nothing added. `import.toml` is the configuration that came across, pointed at the staged copy. `verify` reads the staged copy as a client would: every project the index lists has its pages, and every file a page names is there with the right hash. It needs no network and no uv.
+   `cmp` is silent when every file and link is exactly what was signed, with nothing missing and nothing added. `castorwheel.toml` is the configuration that came across, and `--mirror` points it at the staged copy. The first line of output must name that directory. `verify` reads the staged copy as a client would: every project the index lists has its pages, and every file a page names is there with the right hash. It needs no network and no uv.
 
 5. **Switch only if every check passed.**
 
@@ -123,7 +121,7 @@ The web server's root is `/srv/mirror/current`.
 
 If any check fails, stop. `/srv/mirror` still points at the previous import and clients notice nothing. Remove the staged directory, find out why, and transfer again.
 
-The three examples below were run as written, on a mirror of two small projects, with the paths shortened to relative ones.
+The three examples below were run as written in `/tmp/walk`, on a mirror of two small projects. The configuration file there names the export side's mirror, as `mirror="export"`, and is never edited: `--mirror` alone decides what is checked.
 
 ## Example: a first import
 
@@ -131,7 +129,8 @@ The export side holds generation `000001` with two projects, `app` and `lib`:
 
 ```console
 $ flock export/.lock rsync -a --delete export/ transfer/mirror/
-$ castorwheel -c frozen.toml verify --hashes --resolve
+$ castorwheel --mirror transfer/mirror verify --hashes --resolve
+Checking /tmp/walk/transfer/mirror
 pypi: 2 files checked, 0 problems
 uv: 4 checks, 0 failed, 0 skipped
 $ manifest transfer/mirror none > mirror-000001.manifest
@@ -149,7 +148,8 @@ $ gpg --verify mirror-000001.manifest.sig mirror-000001.manifest
 gpg: Good signature from "Mirror approval (example)" [ultimate]
 $ rsync -a transfer/mirror/ mirrors/000001/
 $ manifest mirrors/000001 none | cmp - mirror-000001.manifest
-$ castorwheel -c import.toml verify --hashes
+$ castorwheel --mirror mirrors/000001 verify --hashes
+Checking /tmp/walk/mirrors/000001
 pypi: 2 files checked, 0 problems
 $ ln -s mirrors/000001 mirror.next && mv -T mirror.next mirror
 ```
@@ -160,7 +160,8 @@ A later sync added a release of `lib` and switched the export side to generation
 
 ```console
 $ flock export/.lock rsync -a --delete export/ transfer/mirror/
-$ castorwheel -c frozen.toml verify --hashes --resolve
+$ castorwheel --mirror transfer/mirror verify --hashes --resolve
+Checking /tmp/walk/transfer/mirror
 pypi: 3 files checked, 0 problems
 uv: 4 checks, 0 failed, 0 skipped
 $ manifest transfer/mirror 000001 > mirror-000002.manifest
@@ -178,7 +179,8 @@ $ basename "$(readlink mirror/current)"
 $ cp -al mirrors/000001 mirrors/000002
 $ rsync -a --delete transfer/mirror/ mirrors/000002/
 $ manifest mirrors/000002 000001 | cmp - mirror-000002.manifest
-$ castorwheel -c import.toml verify --hashes
+$ castorwheel --mirror mirrors/000002 verify --hashes
+Checking /tmp/walk/mirrors/000002
 pypi: 3 files checked, 0 problems
 $ ln -s mirrors/000002 mirror.next && mv -T mirror.next mirror
 ```
@@ -190,7 +192,8 @@ Here the transfer lost the pages of `lib`. Both checks say so, and the switch is
 ```console
 $ manifest mirrors/000002 000001 | cmp - mirror-000002.manifest
 - mirror-000002.manifest differ: char 1421, line 17
-$ castorwheel -c import.toml verify --hashes
+$ castorwheel --mirror mirrors/000002 verify --hashes
+Checking /tmp/walk/mirrors/000002
 pypi: 1 files checked, 2 problems
   pypi/simple/lib/index.json is missing, and the index lists lib
   pypi/simple/lib/index.html is missing, and the index lists lib

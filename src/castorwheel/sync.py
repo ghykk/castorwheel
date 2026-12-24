@@ -11,7 +11,9 @@ must reach the disk before the next step run in a worker thread.
 import asyncio
 import contextlib
 import json
+import struct
 import threading
+import zlib
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -31,6 +33,7 @@ from castorwheel.store import (
     generation,
     retired,
     switch,
+    unusable,
     writing,
 )
 from castorwheel.walk import Key, Walk, WantInfo, WantPage, file_version
@@ -175,9 +178,11 @@ class Mirror:
                 span = reader.send(await self.net.span(f.url, *span))
         except StopIteration as done:
             data = done.value
-        except RuntimeError as e:  # no byte ranges here, so the whole file it is
-            if not isinstance(e, FetchError):
-                raise
+        except (FetchError, dists.DistError, struct.error, zlib.error) as e:
+            # No byte ranges here, or ranges that do not hold what the end of a wheel holds.
+            # A reply that is short or mangled reads just like a broken archive, so this
+            # says nothing yet about the wheel. The whole file settles it.
+            LOG.debug("%s: %s. Reading the whole file instead", f.url, e)
             async with self._one(f):
                 data = await asyncio.to_thread(dists.wheel_metadata, await self._fetch(key, f))
         await awrite(slot, data)
@@ -296,6 +301,10 @@ class Mirror:
             return await self._publish(partial)
 
     async def _publish(self, partial: bool) -> Report:
+        # What the mirror serves is carried into the next generation from the one in use.
+        # If that cannot be read, a sync would quietly publish a mirror that forgot it.
+        if fault := unusable(self.config.mirror):
+            raise RuntimeError(f"{fault}. Nothing was changed: restore the mirror first")
         report = Report([str(k) for k in self.new_projects()])
         todo = [
             (p.key, f)
