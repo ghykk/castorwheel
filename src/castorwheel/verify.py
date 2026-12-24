@@ -12,14 +12,26 @@ a Linux-only package on Windows: that is reported as skipped.
 uv is given the indexes a client would have: the default one, and the indexes that own names,
 which come first so that an owned name is taken from its owner. Where several indexes own the
 same names, as CUDA builds do, a client has one of them, so each is checked on its own.
+
+uv can only be asked about the systems it has a name for, and the newest of those has glibc
+2.40. A target with a newer glibc is asked for as 2.40, and uv would then refuse a wheel built
+for 2.41 that the target installs. For such a target uv reads a copy of the pages, made for the
+length of the check, in which exactly those wheels carry the tag of 2.40: see `_views`.
 """
 
 import asyncio
+import contextlib
 import functools
+import json
 import os
+import re
 import shutil
+import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
@@ -27,9 +39,9 @@ from packaging.version import Version
 
 from castorwheel.config import Config
 from castorwheel.dists import parse_metadata
-from castorwheel.pages import File
-from castorwheel.store import Store
-from castorwheel.targets import Target
+from castorwheel.pages import File, render
+from castorwheel.store import PAGES, Store
+from castorwheel.targets import UV_GLIBC, Platform, Target
 from castorwheel.walk import builds, file_version, fits, limit_on, wanted_on
 
 NOTHING = "nothing in the mirror satisfies it for this target"
@@ -172,10 +184,85 @@ def cases(config: Config, versions: bool = False) -> list[Case]:
     return out
 
 
+_NEWER = re.compile(rb"manylinux_(\d+)_(\d+)_")
+
+
+def _view(
+    store: Store,
+    root: Path,
+    pages: dict[str, dict[str, Any]],
+    renames: dict[str, dict[str, str]],
+) -> str:
+    """Write one index as uv is to see it, and give its address.
+
+    A project with nothing renamed is a link to its pages in the mirror. The others get pages
+    of their own, which name each renamed wheel through a link to the file in the mirror.
+    """
+    (root / "simple").mkdir(parents=True)
+    (root / "files").symlink_to(store.files.resolve(), target_is_directory=True)
+    for project in store.projects():
+        if project not in renames:
+            there = store.live / "simple" / project
+            (root / "simple" / project).symlink_to(there, target_is_directory=True)
+            continue
+        entries = []
+        for e in pages[project]["files"]:
+            if alias := renames[project].get(e["filename"]):
+                sha = e["hashes"]["sha256"]
+                held = root / "renamed" / sha
+                held.mkdir(parents=True, exist_ok=True)
+                for suffix in ("", ".metadata"):
+                    real = store.path(sha, e["filename"] + suffix).resolve()
+                    if real.is_file():
+                        (held / (alias + suffix)).symlink_to(real)
+                e = e | {"filename": alias, "url": f"../../renamed/{sha}/{quote(alias)}"}
+            entries.append(e)
+        data = pages[project]
+        made = render(data["name"], entries, data["versions"], data.get("project-status"))
+        (root / "simple" / project).mkdir()
+        for name, body in zip(PAGES, made, strict=True):
+            (root / "simple" / project / name).write_bytes(body)
+    return (root / "simple").as_uri()
+
+
+def _views(
+    config: Config, scratch: Path, platforms: Iterable[Platform]
+) -> dict[tuple[str, str], str]:
+    """Where uv reads an index for a platform whose glibc it cannot name: {(platform, index): URL}.
+
+    Only an index that holds a wheel `Platform.uv_filename` renames for the platform is here.
+    Every other index is read from the mirror itself, for every platform.
+    """
+    platforms = sorted(platforms, key=lambda p: p.name)
+    out = {}
+    for u in config.upstreams:
+        store = Store(config.mirror, u.name).pinned()
+        pages = {}
+        for project in store.projects():
+            raw = (store.live / "simple" / project / PAGES[0]).read_bytes()
+            if any((int(a), int(b)) > UV_GLIBC for a, b in _NEWER.findall(raw)):
+                pages[project] = json.loads(raw)
+        made: dict[frozenset[tuple[str, str]], str] = {}  # platforms often share their renames
+        for p in platforms:
+            renames = {}
+            for project, data in pages.items():
+                names = {f["filename"]: p.uv_filename(f["filename"]) for f in data["files"]}
+                if changed := {old: new for old, new in names.items() if old != new}:
+                    renames[project] = changed
+            if not renames:
+                continue
+            same = frozenset(pair for changed in renames.values() for pair in changed.items())
+            if same not in made:
+                made[same] = _view(store, scratch / u.name / str(len(made)), pages, renames)
+            out[p.name, u.name] = made[same]
+    return out
+
+
 async def resolve(config: Config, *, versions: bool = False, jobs: int = 4) -> list[Case]:
     """Run every case through uv, with the mirror directory as its only index."""
     todo = cases(config, versions)
-    if not any(c.problem is None and c.skipped is None for c in todo):
+    pending = [c for c in todo if c.problem is None and c.skipped is None]
+    if not pending:
         return todo
     uv = shutil.which("uv")
     if uv is None:
@@ -188,12 +275,17 @@ async def resolve(config: Config, *, versions: bool = False, jobs: int = 4) -> l
     env = {k: v for k, v in os.environ.items() if not k.startswith("UV_")}
     env["UV_CACHE_DIR"] = str((config.state / "uv").resolve())
     gate = asyncio.Semaphore(jobs)
+    beyond = {
+        c.target.platform for c in pending if (c.target.platform.glibc or UV_GLIBC) > UV_GLIBC
+    }
+    renamed: dict[tuple[str, str], str] = {}
 
     async def attempt(case: Case, owners: tuple[str, ...]) -> str | None:
         """What uv says is wrong with this case, given these indexes beside the default one."""
-        indexes = ["--default-index", url[default]]
+        platform = case.target.platform.name
+        indexes = ["--default-index", renamed.get((platform, default), url[default])]
         for name in owners:
-            indexes += ["--index", url[name]]
+            indexes += ["--index", renamed.get((platform, name), url[name])]
         async with gate:
             process = await asyncio.create_subprocess_exec(
                 uv,
@@ -240,5 +332,12 @@ async def resolve(config: Config, *, versions: bool = False, jobs: int = 4) -> l
             or None
         )
 
-    await asyncio.gather(*(run(c) for c in todo if c.problem is None and c.skipped is None))
+    with contextlib.ExitStack() as stack:
+        if beyond:
+            config.state.mkdir(parents=True, exist_ok=True)
+            scratch = stack.enter_context(
+                tempfile.TemporaryDirectory(dir=config.state, prefix="verify-")
+            )
+            renamed.update(await asyncio.to_thread(_views, config, Path(scratch), beyond))
+        await asyncio.gather(*(run(c) for c in pending))
     return todo

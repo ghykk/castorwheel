@@ -34,6 +34,9 @@ PYTHONS = {
     "3.15": (date(2026, 10, 9), date(2031, 10, 31)),
 }
 LEGACY = {"x86_64": ["manylinux2014", "manylinux2010", "manylinux1"], "aarch64": ["manylinux2014"]}
+# The newest glibc that uv has a platform name for, as of uv 0.14. Raise it when uv adds one.
+UV_GLIBC = (2, 40)
+MANYLINUX = re.compile(r"manylinux_(\d+)_(\d+)_(\w+)")
 
 
 @dataclass(frozen=True)
@@ -64,9 +67,28 @@ class Platform:
     def uv_name(self) -> str:
         if self.glibc is None:
             return "x86_64-pc-windows-msvc"
-        # uv has names up to 2.40. Asking as an older system is stricter, never more lenient.
-        major, minor = min(self.glibc, (2, 40))
+        # A newer system is asked for as the newest one uv can name. By itself that is stricter,
+        # never more lenient, and `uv_filename` makes up the difference.
+        major, minor = min(self.glibc, UV_GLIBC)
         return f"{self.arch}-manylinux_{major}_{minor}"
+
+    def uv_filename(self, filename: str) -> str:
+        """A name under which uv, asked as `uv_name`, takes a wheel exactly when this platform does.
+
+        Asked as glibc 2.40, uv refuses a wheel built for 2.41, which a system with 2.41
+        installs. Such a wheel gets the tag of 2.40 here. A wheel built for a glibc newer than
+        this platform's keeps its name, so uv still refuses it, as the platform would.
+        """
+        if self.glibc is None or self.glibc <= UV_GLIBC or not filename.endswith(".whl"):
+            return filename
+        stem, _, platform = filename.removesuffix(".whl").rpartition("-")
+        tags = []
+        for tag in platform.split("."):
+            m = MANYLINUX.fullmatch(tag)
+            if m and m[3] == self.arch and UV_GLIBC < (int(m[1]), int(m[2])) <= self.glibc:
+                tag = f"manylinux_{UV_GLIBC[0]}_{UV_GLIBC[1]}_{self.arch}"
+            tags.append(tag)
+        return f"{stem}-{'.'.join(dict.fromkeys(tags))}.whl"
 
 
 @dataclass(frozen=True)
