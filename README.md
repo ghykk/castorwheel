@@ -151,6 +151,8 @@ Two things to know. The directory needs a file system with symbolic links, and c
     uv run mypy src
     uv run reuse lint                         # every file carries its licence
 
+CI names each GitHub Action by the commit of a release, with the release in a comment beside it, and installs one stated uv in every job. Dependabot proposes newer actions each week (`.github/dependabot.yml`). The uv version is the `UV_VERSION` line at the top of `.github/workflows/ci.yml`: raise it by hand, and raise the `uv_build` range in `pyproject.toml` with it when the minor version changes.
+
 The code is licensed under MIT. See `LICENSES/MIT.txt`.
 
 ## Limits
