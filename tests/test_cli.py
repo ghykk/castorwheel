@@ -182,6 +182,46 @@ def test_strict_counts_what_upstream_could_not_serve(run):
     assert run("verify", "--resolve", "--strict", packages='"nix"').exit_code == 1
 
 
+@pytest.mark.parametrize("hashes", [(), ("--hashes",)])
+@pytest.mark.parametrize("lost", ["lib", "lib/index.json", "lib/index.html", "index.json"])
+def test_verify_misses_no_page_that_the_index_lists(run, tmp_path, hashes, lost):
+    assert run("sync").exit_code == 0
+    whole = run("verify", *hashes)
+    assert whole.exit_code == 0 and "pypi: 4 files checked, 0 problems" in whole.stdout
+    simple = run.mirror / "current" / "pypi" / "simple"
+    (simple / lost).rename(tmp_path / "elsewhere")  # as a copy that lost it on the way
+    result = run("verify", *hashes)
+    assert result.exit_code == 1
+    named = "pypi/simple/lib" if lost == "lib" else f"pypi/simple/{lost}"
+    assert f"{named}/index.json is missing" in result.stdout or (
+        f"{named} is missing" in result.stdout
+    )
+    if lost.startswith("lib"):
+        assert "the index lists lib" in result.stdout
+    if lost == "lib/index.html":  # its files are still there to be checked
+        assert "pypi: 4 files checked, 1 problems" in result.stdout
+
+
+def test_verify_reports_pages_that_the_index_does_not_list(run):
+    assert run("sync").exit_code == 0
+    simple = run.mirror / "current" / "pypi" / "simple"
+    root = json.loads((simple / "index.json").read_bytes())
+    root["projects"] = [p for p in root["projects"] if p["name"] != "lib"]
+    (simple / "index.json").write_text(json.dumps(root))
+    result = run("verify")
+    assert result.exit_code == 1
+    assert "pypi/simple/index.html and index.json disagree about lib" in result.stdout
+    assert "pypi/simple/lib has pages, but the index does not list lib" in result.stdout
+
+
+def test_verify_passes_an_index_that_nothing_was_published_to(run):
+    empty = TARGETS + '[upstream.pypi]\nurl = "https://pypi.test/simple/"\n'
+    assert run("sync", toml=empty).exit_code == 0
+    assert (run.mirror / "current" / "pypi").is_dir()
+    result = run("verify", "--hashes", toml=empty)
+    assert result.exit_code == 0 and "pypi: 0 files checked, 0 problems" in result.stdout
+
+
 class Terminal(io.StringIO):
     def isatty(self):
         return True

@@ -27,6 +27,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -75,6 +76,7 @@ async def aread(path: Path) -> bytes | None:
 
 
 CURRENT, GENERATIONS = "current", "generations"
+PAGES = ("index.json", "index.html")
 
 
 class Store:
@@ -162,13 +164,50 @@ class Store:
     def projects(self) -> list[str]:
         return sorted(p.parent.name for p in self.live.glob("simple/*/index.json"))
 
+    def catalog(self) -> tuple[list[str], list[str]]:
+        """The projects the index says it has, and what is wrong with its pages.
+
+        The root page is the promise made to clients, so it is read first and every project
+        on it must have both of its pages. Going by the pages that happen to be there would
+        pass a copy that lost some on the way. An index nothing was published to has no
+        pages at all, and that is not a fault.
+        """
+        simple = self.live / "simple"
+        if not simple.is_dir():
+            return [], []
+        here = f"{self.upstream}/simple"
+        bad = [f"{here}/{n} is missing" for n in PAGES if not (simple / n).is_file()]
+        try:
+            root = json.loads((simple / "index.json").read_bytes())
+            listed = sorted(str(p["name"]) for p in root["projects"])
+        except FileNotFoundError:  # said above. What is left of the pages is still checked
+            return self.projects(), bad
+        except (ValueError, KeyError, TypeError):
+            return self.projects(), [*bad, f"{here}/index.json does not hold a list of projects"]
+        with contextlib.suppress(OSError):
+            links = set(re.findall(r'<a href="([^"/]+)/"', (simple / "index.html").read_text()))
+            for name in sorted(links.symmetric_difference(listed)):
+                bad.append(f"{here}/index.html and index.json disagree about {name}")
+        complete = []
+        for name in listed:
+            lost = [n for n in PAGES if not (simple / name / n).is_file()]
+            bad += [f"{here}/{name}/{n} is missing, and the index lists {name}" for n in lost]
+            if PAGES[0] not in lost:
+                complete.append(name)
+        for name in sorted(set(self.projects()) - set(listed)):
+            bad.append(f"{here}/{name} has pages, but the index does not list {name}")
+            complete.append(name)
+        return sorted(complete), bad
+
     def check(self, *, hashes: bool = False) -> tuple[int, list[str]]:
-        """Every file a page names must exist, with the right size and metadata.
+        """Every listed project must have its pages, and every file a page names must exist,
+        with the right size and metadata.
 
         Returns (files, problems).
         """
-        count, bad = 0, []
-        for project in self.projects():
+        count = 0
+        projects, bad = self.catalog()
+        for project in projects:
             for e in self.entries(project):
                 count += 1
                 path = (self.live / "simple" / project / unquote(e["url"])).resolve()

@@ -27,6 +27,8 @@ Mirrors the Python packages you name, and everything they need, into a plain dir
 
 To add a package, add a line to the configuration and run `sync` again. Files already mirrored are never removed, even if they disappear upstream. `sync` lists those.
 
+`verify` needs no network and no uv. It reads each index's list of projects and fails when a listed project lacks either of its pages, or a page names a file that is absent or of the wrong size. `--hashes` also reads every file and compares its hash. Run it on a copy of the mirror to see that the copy is whole.
+
 `verify --resolve` checks every requirement in the configuration, as written, on every target, and each extra on the newest version that target can install. It fails when the mirror cannot satisfy one, and names the requirement and the target. A requirement that the upstream index itself could not serve at the last sync, such as a Linux-only package on Windows, is listed as skipped. `--strict` turns those into failures, and `--every-version` also checks each mirrored version.
 
 `plan` does not touch the mirror. It does download source archives into `state`, because their build requirements are only written inside them, and `sync` then reuses them.
