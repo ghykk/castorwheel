@@ -58,6 +58,9 @@ class Mirror:
         self._listed: dict[Key, dict[str, str]] = {}  # what a project's page already serves
         self._busy: dict[str, asyncio.Lock] = {}  # one worker per file address
         self._writer = False
+        # Files whose requirements no request could bring back. What they need was not
+        # followed, so the walk is not known to be whole, and they cannot be published.
+        self._unread: dict[tuple[Key, str], str] = {}
         self.walk = Walk(
             config.targets,
             config.upstreams,
@@ -125,6 +128,10 @@ class Mirror:
                 async with self._one(f):
                     info = await asyncio.to_thread(dists.read_sdist, await self._fetch(q.key, f))
         except (FetchError, dists.DistError) as e:
+            # A file that is there and says nothing usable is what it is, and is mirrored as
+            # such. One that could not be fetched may well say something on the next try.
+            if isinstance(e, FetchError):
+                self._unread[q.key, f.filename] = str(e)
             self.walk.feed_unreadable(q.key, f.filename, str(e))
         else:
             self.walk.feed_info(q.key, f.filename, info)
@@ -144,10 +151,8 @@ class Mirror:
             saved = self.stores[key.upstream].path(sha, f.filename + ".metadata")
             if (data := await aread(saved)) is not None:
                 return data
-        if f.metadata:
-            sha = f.metadata.get("sha256") if isinstance(f.metadata, dict) else None
-            if data := await self.net.constant(f.url + ".metadata", sha):
-                return data
+        if data := await self._metadata_file(f):
+            return data
         slot = self.net._slot("extracted", f.url)
         if (data := await aread(slot)) is not None:
             return data
@@ -168,6 +173,21 @@ class Mirror:
                 data = await asyncio.to_thread(dists.wheel_metadata, await self._fetch(key, f))
         await awrite(slot, data)
         return data
+
+    async def _metadata_file(self, f: File) -> bytes | None:
+        """The metadata upstream serves beside a wheel, if it does and it is as advertised.
+
+        The wheel holds the same thing, so a metadata file that cannot be fetched is no reason
+        to give up on the wheel: the caller reads it from there.
+        """
+        if not f.metadata:
+            return None
+        sha = f.metadata.get("sha256") if isinstance(f.metadata, dict) else None
+        try:
+            return await self.net.constant(f.url + ".metadata", sha)
+        except FetchError as e:
+            LOG.warning("%s. Reading the wheel itself instead", e)
+            return None
 
     async def _fetch(self, key: Key, f: File) -> Path:
         """A verified local copy: from the mirror, from an earlier download, or from upstream."""
@@ -282,6 +302,17 @@ class Mirror:
             await asyncio.gather(*jobs, return_exceptions=True)
             raise
 
+        # A file is published only once what it requires has been read and followed. One
+        # whose requirements could not be fetched is in place by now all the same, where the
+        # next run reads them from, but it counts as failed here.
+        for (key, filename), why in self._unread.items():
+            if (key, filename) not in lost:
+                lost.add((key, filename))
+                report.failed.append(
+                    f"{key}: {filename}: what it requires could not be read, so its "
+                    f"dependencies were not followed: {why}"
+                )
+
         # Every file is in place. Until the switch below, readers and snapshots see the
         # previous generation, whole. A generation with files missing is never switched to.
         if lost and not partial:
@@ -379,10 +410,9 @@ class Mirror:
         if not f.is_wheel:
             f.metadata = False
             return
-        advertised = f.metadata.get("sha256") if isinstance(f.metadata, dict) else None
-        data = await aread(store.path(sha, f.filename + ".metadata"))
-        if data is None and f.metadata:
-            data = await self.net.constant(f.url + ".metadata", advertised)
+        data = await aread(store.path(sha, f.filename + ".metadata")) or (
+            await self._metadata_file(f)
+        )
         if data is None:  # upstream has none, or it is wrong: the wheel itself is the authority
             data = await asyncio.to_thread(dists.wheel_metadata, path)
         f.metadata = await asyncio.to_thread(store.put_metadata, sha, f.filename, data)

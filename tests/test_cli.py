@@ -237,6 +237,21 @@ def test_a_sync_refuses_a_mirror_another_is_writing_to_and_plan_only_reads(run):
     assert run("sync", index=index).exit_code == 0
 
 
+def test_a_sync_that_could_not_read_what_a_wheel_requires_ends_with_status_1(run):
+    index = Index("pypi.test")
+    index.add("app", wheel("app", "1.0", ["lib>=2"]))
+    index.add("lib", wheel("lib", "2.0"))
+    name = "app-1.0-py3-none-any.whl"
+    index.refuse.update({name + ".metadata": 6, name: 12})
+    result = run("sync", index=index)
+    assert result.exit_code == 1 and "Not switched" in result.stdout
+    assert "what it requires could not be read" in result.stdout
+    assert "Nothing was switched" in result.stderr and not (run.mirror / "current").exists()
+    again = run("sync", index=index)
+    assert again.exit_code == 0 and "Switched to generation 000001" in again.stdout
+    assert (run.mirror / "current/pypi/simple/lib/index.json").is_file()
+
+
 BY_PYTHON = """ "lib<2; python_version < '3.13'", "lib>=2; python_version >= '3.13'" """
 
 

@@ -134,6 +134,7 @@ What follows from that:
 - One sync writes to a mirror directory at a time, whatever state directory each works from. A second one ends at once with status 1 and changes nothing. Where the system has no file locks, a sync that finds `current` moved by another one stops before its own switch. `plan` and `verify` only read, and run at any time.
 - An index you take out of the configuration keeps its pages and files in every later generation. Lock files hold its addresses, so nothing that was served goes away.
 - A sync with a failed download does not switch. It exits 1 and the mirror keeps serving the previous generation. Run it again, or pass `--partial` to switch without the files that failed.
+- A file is published only after what it requires has been read and followed. When a wheel's metadata file cannot be fetched, the requirements are read from the wheel itself. When nothing about it can be fetched while dependencies are being worked out, the file counts as failed even if its download succeeds later: the sync does not switch, and the next run reads the requirements from the copy already in place. `--partial` leaves such a file out.
 - A sync that finds nothing new makes no generation and writes nothing.
 - Any snapshot of the directory is a consistent index. To be sure it also holds everything you configured, take it after `castorwheel sync` exits 0 and `castorwheel verify --resolve` passes.
 

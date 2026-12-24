@@ -32,7 +32,7 @@ from castorwheel.store import Busy, Store, generation, writing
 from castorwheel.sync import Mirror
 from castorwheel.verify import NOTHING
 from castorwheel.verify import cases as verify_cases
-from castorwheel.walk import file_version
+from castorwheel.walk import Key, file_version
 
 TOML = """
 [targets]
@@ -375,6 +375,64 @@ def test_a_failed_download_holds_the_switch_back_unless_partial_is_allowed(tmp_p
     _, report = sync(cfg, index)
     assert report.downloaded == 1 and report.switched and not report.failed
     assert "lib-5.0-py3-none-any.whl" in listed(cfg, "lib")
+
+
+APP = "app-1.0-py3-none-any.whl"
+
+
+def app_and_lib():
+    index = Index("pypi.test")
+    index.add("app", wheel("app", "1.0", ["lib>=2"]))
+    index.add("lib", wheel("lib", "2.0"))
+    return index
+
+
+def test_a_metadata_file_that_cannot_be_fetched_is_read_from_the_wheel_instead(tmp_path):
+    cfg, index = config(tmp_path), app_and_lib()
+    index.refuse[APP + ".metadata"] = 6  # every try the first reader makes; the seventh works
+    _, report = sync(cfg, index)
+    assert report.switched and not report.failed and index.refuse[APP + ".metadata"] == 0
+    assert set(listed(cfg, "app")) == {APP} and set(listed(cfg, "lib")) == {
+        "lib-2.0-py3-none-any.whl"
+    }
+    assert unmet(cfg) == [] and Store(cfg.mirror, "pypi").check(hashes=True)[1] == []
+
+
+def test_a_file_whose_requirements_were_never_read_holds_the_switch_back(tmp_path):
+    cfg, index = config(tmp_path, '"app", "six"'), app_and_lib()
+    index.add("six", wheel("six", "1.0"))
+    sync(cfg, index)
+    before = served(cfg)
+    index.add("app", wheel("app", "2.0", ["lib>=2", "new"]))
+    index.add("new", wheel("new", "1.0"))
+    for p in (cfg.state / "cache" / "pages").rglob("*"):
+        os.utime(p, (0, 0))
+    # nothing about the new wheel can be fetched while its requirements are looked for:
+    # not the metadata file, not a part of the wheel, not the whole of it. Then it recovers.
+    late = "app-2.0-py3-none-any.whl"
+    index.refuse.update({late + ".metadata": 6, late: 12})
+    mirror, report = sync(cfg, index)
+    assert index.refuse[late] == 0 and Key("pypi", "new") not in mirror.walk.projects
+    assert len(report.failed) == 1 and "what it requires could not be read" in report.failed[0]
+    assert not report.switched and report.generation == "000001" and served(cfg) == before
+    # the next run finds the wheel where the last one left it, and reads it there
+    asked = len(index.log)
+    _, report = sync(cfg, index)
+    assert report.switched and not report.failed and unmet(cfg) == []
+    assert late in listed(cfg, "app") and listed(cfg, "new")
+    assert not [line for line in index.log[asked:] if line.endswith(late)]
+
+
+def test_partial_leaves_out_a_file_whose_requirements_were_never_read(tmp_path):
+    cfg, index = config(tmp_path, '"app", "six"'), app_and_lib()
+    index.add("six", wheel("six", "1.0"))
+    index.refuse.update({APP + ".metadata": 6, APP: 12})
+    _, report = sync(cfg, index, partial=True)
+    assert report.switched and len(report.failed) == 1
+    assert listed(cfg, "six") and not listed(cfg, "app") and unmet(cfg) == []
+    assert Store(cfg.mirror, "pypi").check()[1] == []
+    _, report = sync(cfg, index)
+    assert report.switched and not report.failed and listed(cfg, "app") and listed(cfg, "lib")
 
 
 def test_generations_share_unchanged_pages_and_old_ones_are_cleared_away(tmp_path):

@@ -86,6 +86,7 @@ class Index:
             str, int
         ] = {}  # filename -> cut the first reply off after so many bytes
         self.corrupt: set[str] = set()
+        self.refuse: dict[str, int] = {}  # file name -> answer so many requests with HTTP 503
 
     def add(self, project: str, *dists: tuple[str, bytes]) -> None:
         self.projects.setdefault(project, {}).update(dict(dists))
@@ -135,6 +136,9 @@ class Index:
                 return httpx.Response(304)
             return httpx.Response(200, content=body, headers={"content-type": kind, "etag": etag})
         project, name = parts[0], unquote(parts[1])
+        if self.refuse.get(name, 0) > 0:
+            self.refuse[name] -= 1
+            return httpx.Response(503)
         if name.endswith(".metadata"):
             data = self.projects[project].get(name.removesuffix(".metadata"))
             return (
