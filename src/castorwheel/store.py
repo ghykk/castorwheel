@@ -78,6 +78,7 @@ async def aread(path: Path) -> bytes | None:
 T = TypeVar("T")
 CURRENT, GENERATIONS = "current", "generations"
 PAGES = ("index.json", "index.html")
+NEXT = f".{CURRENT}-next"  # the link that becomes `current`, from just before a switch
 LOCK = ".lock"  # in the mirror directory, beside `current`, where no web server looks
 
 
@@ -276,8 +277,13 @@ def unusable(mirror: Path) -> str | None:
     Pages are found through `current`. When it leads nowhere, every index looks as if
     nothing had been published to it, which is a state a sound mirror can be in. So the
     link is judged first, and by itself: if there is a `current`, it must be a link to a
-    generation that is there. No `current` at all is how a mirror starts, and how a first
-    sync that was stopped leaves it.
+    generation that is there.
+
+    No `current` at all is how a mirror starts, and how a first sync that was stopped
+    leaves it. It is a fault once a generation has been switched to, since a sync would
+    take the mirror for a new one and clear those generations away as leftovers. The one
+    generation that says nothing is the one a stopped switch built and never switched to,
+    which `.current-next` names.
     """
     link = mirror / CURRENT
     if generation(mirror) is not None:
@@ -286,7 +292,36 @@ def unusable(mirror: Path) -> str | None:
         return f"{link} points to {os.readlink(link)}, which is not there"
     if link.exists():
         return f"{link} is not a symbolic link, so this copy of the mirror did not keep its links"
+    if held := published(mirror):
+        return (
+            f"{link} is missing, though {_listing(held)} there, so this mirror has been "
+            f"published before. If {held[-1]} is the one that was in use, put the link back "
+            f"with `ln -s {GENERATIONS}/{held[-1]} {link}`"
+        )
     return None
+
+
+def published(mirror: Path) -> list[str]:
+    """The generations that have been switched to, oldest first.
+
+    A generation gets its number only when it is complete, and `current` moves to it right
+    after. A stop between the two leaves one that never was in use: `.current-next` is
+    made before the generation gets its number, and names it until the switch.
+    """
+    try:
+        pending = Path(os.readlink(mirror / NEXT)).name
+    except OSError:
+        pending = None
+    root = mirror / GENERATIONS
+    if not root.is_dir():
+        return []
+    return sorted(p.name for p in root.iterdir() if p.name.isdigit() and p.name != pending)
+
+
+def _listing(names: list[str]) -> str:
+    if len(names) == 1:
+        return f"generation {names[0]} is"
+    return f"generations {', '.join(names[:-1])} and {names[-1]} are"
 
 
 def _put(path: Path, data: bytes) -> None:
@@ -415,6 +450,11 @@ def switch(
     root = mirror / GENERATIONS
     now = generation(mirror)
     old = root / now if now else None
+    with contextlib.suppress(OSError):
+        # A pointer to the generation in use is from a switch that gave way to another
+        # writer, which then made a generation of the same number. It says nothing now.
+        if Path(os.readlink(mirror / NEXT)).name == now:
+            (mirror / NEXT).unlink()
 
     def proceed(*made: Path) -> None:
         if abandon():
@@ -448,6 +488,9 @@ def switch(
             return None
     root.mkdir(parents=True, exist_ok=True)
     unmoved()
+    if now is None and (fault := unusable(mirror)):
+        # With no generation in use, every one that is there counts below as a leftover.
+        raise RuntimeError(f"{fault}. Nothing was changed")
     for leftover in root.iterdir():  # from a run that was stopped before its switch
         unused = leftover.name.isdigit() and int(leftover.name) > int(now or 0)
         if unused or leftover.name.startswith(".tmp-"):
@@ -469,13 +512,21 @@ def switch(
         os.symlink(os.path.join("..", "..", "..", upstream, "files"), build / upstream / "files")
     for where, _, _ in os.walk(build):
         _settle(Path(where))
+    # The pointer comes first, and names the generation from before it has its number
+    # until `current` takes the pointer's place. A generation with a number and no such
+    # pointer has therefore been switched to, which `published` goes by.
+    pointer = mirror / NEXT
+    pointer.unlink(missing_ok=True)
+    os.symlink(os.path.join(GENERATIONS, name), pointer)
+    _settle(mirror)
     _move(build, root / name)
     _settle(root)
-    pointer = mirror / f".{CURRENT}-next"
-    pointer.unlink(missing_ok=True)
-    proceed(root / name)
+    try:
+        proceed(root / name)
+    except Abandoned:
+        pointer.unlink(missing_ok=True)
+        raise
     unmoved()
-    os.symlink(os.path.join(GENERATIONS, name), pointer)
     _move(pointer, mirror / CURRENT)  # the switch: everything before this is invisible
     _settle(mirror)
     for stale in sorted(p for p in root.iterdir() if p.name.isdigit())[: -max(keep, 1)]:
