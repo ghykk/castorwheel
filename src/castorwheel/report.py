@@ -73,7 +73,7 @@ def _bytes(files: list[File]) -> int:
     return sum(f.size or 0 for f in files)
 
 
-MOVED = "Changed index, so withdrawn from the old one. Files stay at their addresses"
+MOVED = "Given to another index. Files stay at their addresses whatever the index lists"
 
 
 def plan_data(

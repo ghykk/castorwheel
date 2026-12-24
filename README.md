@@ -32,7 +32,7 @@ Removing files is a command of its own, because a lock file may hold a file's ad
     castorwheel prune              # list the files that no page of the index names any more
     castorwheel prune --delete     # remove them
 
-`prune` goes by the generation in use. What it finds are the files of a package that moved to another index, and files that a sync which did not switch left in place for the next one, which would then fetch them again. Run it when no client still needs those addresses. While a sync is writing, `--delete` ends with status 1 and removes nothing.
+`prune` goes by the generation in use. What it finds are the files of a package that moved to another index, and files that a sync which did not switch left in place for the next one, which would then fetch them again. Run it when no client still needs those addresses. While a sync is writing, `--delete` ends with status 1 and removes nothing. It also refuses when `verify` would find an index's pages damaged, since pages that are missing say nothing about what they listed.
 
 `verify` needs no network and no uv. It reads each index's list of projects and fails when a listed project lacks either of its pages, or a page names a file that is absent or of the wrong size. `--hashes` also reads every file and compares its hash. Run it on a copy of the mirror to see that the copy is whole.
 
@@ -64,7 +64,7 @@ New names deserve a look before they cross the airgap: old releases sometimes de
 
 Each `[upstream.*]` becomes its own directory and its own index. Names under `owns` are served from that index and never from the others. Everything else goes to the one upstream without an `owns` list.
 
-That holds for a mirror that already exists too. If you give a name to another index, say by adding a PyTorch index to a mirror that had torch from PyPI, the next sync takes the package's pages off the index that lost it, so no client is offered two different builds. `plan` lists such packages beforehand and `sync` lists them as it does it. The files themselves stay where they were, so a lock file that holds their addresses still installs. They are no longer listed, and only `castorwheel prune --delete` removes them.
+That holds for a mirror that already exists too. If you give a name to another index, say by adding a PyTorch index to a mirror that had torch from PyPI, the next sync takes the package's pages off the index that lost it, so no client is offered two different builds. `plan` lists such packages beforehand and `sync` lists them as it does it. The pages leave the old index only once an index that owns the name has the package to serve. Until then they stay, and both commands say so each time, because something still mirrored may need the package. The files themselves stay where they were, so a lock file that holds their addresses still installs. They are no longer listed, and only `castorwheel prune --delete` removes them.
 
 This keeps clients from choosing the wrong PyTorch. The PyPI mirror never contains torch, so `--extra-index-url` has only one place to find it.
 

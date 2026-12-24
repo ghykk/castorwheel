@@ -262,7 +262,7 @@ def test_plan_and_sync_say_which_packages_change_index(run):
     toml = TOML.format(packages='"six"') + PYTORCH
     said = "torch: leaves pypi, which no longer owns it, for pt"
     plan = run("plan", index=[main, build], toml=toml)
-    assert plan.exit_code == 0 and "Changed index, so withdrawn from the old one" in plan.stdout
+    assert plan.exit_code == 0 and "Given to another index" in plan.stdout
     assert said in plan.stdout
     as_json = run("plan", "--json", index=[main, build], toml=toml)
     assert json.loads(as_json.stdout)["moved"] == [said]
@@ -306,6 +306,19 @@ def test_prune_removes_what_no_page_lists_only_when_told_to(run):
         busy = run("prune", "--delete", toml=toml)
         assert busy.exit_code == 1 and "another sync is writing" in busy.stderr
         assert run("prune", toml=toml).exit_code == 0 and all(p.is_file() for p in old)
+
+    # pages that are damaged say nothing about what they list, so nothing is pruned by them
+    page = run.mirror / "current/pypi/simple/six/index.json"
+    kept_aside = page.read_bytes()
+    page.unlink()
+    for args in (("prune",), ("prune", "--delete")):
+        damaged = run(*args, toml=toml)
+        assert damaged.exit_code == 1 and "pages of pypi are damaged" in damaged.stderr
+        assert "pypi/simple/six/index.json is missing" in damaged.stderr
+    assert list((run.mirror / "pypi/files").rglob("six-1.0-*.whl")) and all(
+        p.is_file() for p in old
+    )
+    page.write_bytes(kept_aside)
 
     removed = run("prune", "--delete", toml=toml)
     assert removed.exit_code == 0 and "Removed 2 files" in removed.stdout

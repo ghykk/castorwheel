@@ -243,6 +243,43 @@ def test_a_package_given_to_another_index_is_withdrawn_from_the_one_that_had_it(
     assert not again.switched and again.moved == []
 
 
+def test_a_package_stays_where_it_was_until_an_index_that_owns_it_serves_it(tmp_path):
+    # `trainer` was mirrored with the torch it needs. It is then dropped from the
+    # configuration, where it stays served, and torch is given to an index nobody asks
+    # anything of. Taking torch off PyPI now would leave trainer with no torch anywhere.
+    main = Index("pypi.test")
+    main.add("trainer", wheel("trainer", "1.0", ["torch>=2"]))
+    main.add("torch", wheel("torch", "2.0"))
+    main.add("six", wheel("six", "1.0"))
+    sync(config(tmp_path, '"trainer"'), main)
+    build = Index("pt.test")
+    build.add("torch", wheel("torch", "2.0+cu1"))
+    owner = '[upstream.pt]\nurl = "https://pt.test/simple/"\nowns = ["torch"]\n'
+    cfg = config(tmp_path, '"six"', owner)
+    waits = "torch: stays on pypi until an index that owns it now serves it (pt)"
+
+    async def forecast():
+        async with Net(cfg.state / "cache", rate=1e6, transport=transport(main, build)) as net:
+            mirror = Mirror(cfg, net)
+            await mirror.explore()
+            return mirror.moved()
+
+    assert asyncio.run(forecast()) == [waits]
+    _, report = sync(cfg, main, build)
+    assert report.switched and report.moved == [waits]
+    assert set(listed(cfg, "torch")) == {"torch-2.0-py3-none-any.whl"} and unmet(cfg) == []
+    assert not (cfg.mirror / "current/pt/simple").exists()
+    _, again = sync(cfg, main, build)
+    assert not again.switched and again.moved == [waits]  # said each time, until it is so
+
+    cfg = config(tmp_path, '"six"', owner + 'packages = ["torch>=2"]\n')
+    _, report = sync(cfg, main, build)
+    assert report.moved == ["torch: leaves pypi, which no longer owns it, for pt"]
+    assert not (cfg.mirror / "current/pypi/simple/torch").exists()
+    assert set(listed(cfg, "torch", "pt")) == {"torch-2.0+cu1-py3-none-any.whl"}
+    assert sync(cfg, main, build)[1].moved == []
+
+
 def test_a_package_handed_back_to_the_default_index_leaves_the_index_that_owned_it(tmp_path):
     main = pypi()
     main.add("torch", wheel("torch", "3.0"))
@@ -904,6 +941,30 @@ def test_a_check_reads_one_generation_even_if_the_index_switches_meanwhile(tmp_p
     assert Store(cfg.mirror, "pypi").check(hashes=True) == (4, [])
     assert switched and generation(cfg.mirror) == "000002"
     assert Store(cfg.mirror, "pypi").check(hashes=True) == (5, [])
+
+
+def test_a_check_starts_again_when_the_generation_it_reads_is_cleared_away(tmp_path, monkeypatch):
+    def cfg(packages):
+        text = "keep-generations = 1\n" + TOML.format(packages=packages)
+        (tmp_path / "castorwheel.toml").write_text(text)
+        return load(tmp_path / "castorwheel.toml")
+
+    index = pypi()
+    sync(cfg('"app"'), index)
+    real, switched = Path.read_bytes, []
+
+    def switching(self):
+        data = real(self)
+        if self.parent.name == "simple" and self.name == "index.json" and not switched:
+            switched.append(True)  # a sync switches, and keeps no generation but its own
+            index.add("six", wheel("six", "1.0"))
+            sync(cfg('"app", "six"'), index)
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", switching)
+    store = Store(tmp_path / "mirror", "pypi")
+    assert store.check(hashes=True) == (5, [])
+    assert switched and not (tmp_path / "mirror/generations/000001").exists()
 
 
 def test_the_mirror_is_let_go_when_a_sync_ends_however_it_ends(tmp_path):

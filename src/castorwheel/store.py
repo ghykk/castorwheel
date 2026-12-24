@@ -33,7 +33,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import quote, unquote
 
 import aiofiles
@@ -75,6 +75,7 @@ async def aread(path: Path) -> bytes | None:
         return None
 
 
+T = TypeVar("T")
 CURRENT, GENERATIONS = "current", "generations"
 PAGES = ("index.json", "index.html")
 LOCK = ".lock"  # in the mirror directory, beside `current`, where no web server looks
@@ -118,6 +119,22 @@ class Store:
         return (
             self if self._at is not None else Store(self.mirror, self.upstream, self.live.resolve())
         )
+
+    def _settled(self, read: Callable[["Store"], tuple[T, list[str]]]) -> tuple[T, list[str]]:
+        """What `read` finds, with its problems, in a generation that stayed whole meanwhile.
+
+        A pinned generation is only a directory, and syncs that switch while it is read can
+        clear it away, at once with `keep-generations = 1`. A read that found faults while
+        `current` moved, or whose generation is gone, says nothing about the mirror, so it
+        is made again on the generation then in use.
+        """
+        for _ in range(3):
+            before = generation(self.mirror)
+            view = self.pinned()
+            result = read(view)
+            if generation(self.mirror) == before or (view.live.is_dir() and not result[1]):
+                break
+        return result
 
     def path(self, sha256: str, filename: str) -> Path:
         return self.files / sha256[:2] / sha256 / filename
@@ -188,7 +205,7 @@ class Store:
         pages at all, and that is not a fault.
         """
         if self._at is None:
-            return self.pinned().catalog()
+            return self._settled(Store.catalog)
         simple = self.live / "simple"
         if not simple.is_dir():
             return [], []
@@ -223,7 +240,7 @@ class Store:
         Returns (files, problems).
         """
         if self._at is None:
-            return self.pinned().check(hashes=hashes)
+            return self._settled(lambda view: view.check(hashes=hashes))
         count = 0
         projects, bad = self.catalog()
         for project in projects:
@@ -466,6 +483,13 @@ def unlisted(mirror: Path) -> dict[str, list[Path]]:
         if files.is_symlink() or not files.is_dir() or upstream in (CURRENT, GENERATIONS):
             continue
         store = Store(mirror, upstream).pinned()
+        # Pages that are damaged say nothing about what they listed. With a project's JSON
+        # page lost, its files would pass for unlisted and be removed for good.
+        if faults := store.catalog()[1]:
+            raise RuntimeError(
+                f"{faults[0]}. The pages of {upstream} are damaged, so what they list is not "
+                "known and nothing can be pruned. See `castorwheel verify`"
+            )
         named = {
             store.path(e["hashes"]["sha256"], e["filename"])
             for project in store.projects()

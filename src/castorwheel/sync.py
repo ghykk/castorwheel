@@ -52,6 +52,14 @@ class Report:
     generation: str | None = None  # the generation in use afterwards
 
 
+def _moves(project: str, index: str, owners: list[str], ready: bool) -> str:
+    """One line on a project that an index serves and no longer owns."""
+    now = ", ".join(owners)
+    if ready:
+        return f"{project}: leaves {index}, which no longer owns it, for {now}"
+    return f"{project}: stays on {index} until an index that owns it now serves it ({now})"
+
+
 class Mirror:
     def __init__(self, config: Config, net: Net) -> None:
         self.config, self.net = config, net
@@ -221,19 +229,29 @@ class Mirror:
         return out
 
     def moved(self) -> list[str]:
-        """Projects an index still serves though the configuration now gives them to another.
+        """Projects an index still serves though the configuration now gives them to another,
+        and what the next generation does with each. A forecast, for `plan`.
 
         A name is served by the indexes that own it and by no other, or a client with both
         indexes would be offered two different builds. So when ownership changes, the next
         generation leaves the project's pages out of the index that lost it. The files stay
         at their addresses, which lock files hold, and are no longer listed.
+
+        That waits until an owner has the project to serve. Something still mirrored may
+        need it, and an owner nobody asked anything of has nothing: taking the old pages
+        away then would leave the name on no index at all.
         """
         out = []
         for name, store in self.stores.items():
             for project in store.projects():
                 if not self.walk.serves(name, project):
-                    now = ", ".join(self.walk.route(project, name))
-                    out.append(f"{project}: leaves {name}, which no longer owns it, for {now}")
+                    owners = self.walk.route(project, name)
+                    ready = any(
+                        project in self.stores[o].projects()
+                        or ((p := self.walk.projects.get(Key(o, project))) and p.kept)
+                        for o in owners
+                    )
+                    out.append(_moves(project, name, owners, bool(ready)))
         return sorted(out)
 
     def new_projects(self) -> list[Key]:
@@ -278,7 +296,7 @@ class Mirror:
             return await self._publish(partial)
 
     async def _publish(self, partial: bool) -> Report:
-        report = Report([str(k) for k in self.new_projects()], moved=self.moved())
+        report = Report([str(k) for k in self.new_projects()])
         todo = [
             (p.key, f)
             for p in self.walk.projects.values()
@@ -337,6 +355,7 @@ class Mirror:
             report.written = sum(s.written for s in self.stores.values())
             return report
         withdrawn: set[str] = set()
+        moved: set[str] = set()
         before = [s.live for s in self.stores.values() if s.live.parent == self.config.mirror]
         gone = retired(self.config.mirror, self.stores)
         for name in gone:
@@ -347,7 +366,7 @@ class Mirror:
                 switch,
                 self.config.mirror,
                 [*self.stores, *gone],
-                lambda: self._generation(lost, withdrawn, gone),
+                lambda: self._generation(lost, withdrawn, gone, moved),
                 self.config.keep_generations,
                 stop.is_set,
             )
@@ -375,6 +394,7 @@ class Mirror:
             )
         report.generation = generation(self.config.mirror)
         report.withdrawn = sorted(withdrawn)
+        report.moved = sorted(moved)
         report.pages = sum(  # <upstream>/simple/<project>/index.json
             rel.endswith("/index.json") and rel.count("/") == 3 for rel in changed or []
         )
@@ -382,9 +402,17 @@ class Mirror:
         return report
 
     def _generation(
-        self, lost: set[tuple[Key, str]], withdrawn: set[str], gone: Iterable[str] = ()
+        self,
+        lost: set[tuple[Key, str]],
+        withdrawn: set[str],
+        gone: Iterable[str] = (),
+        moved: set[str] | None = None,
     ) -> Iterator[tuple[str, bytes]]:
-        """Every file of the next generation, as (path within it, content). Blocking."""
+        """Every file of the next generation, as (path within it, content). Blocking.
+
+        `withdrawn` and `moved` are filled in with what was found on the way, for the report.
+        """
+        moved = set() if moved is None else moved
         listed: dict[str, list[str]] = {name: [] for name in self.stores}
         for p in self.walk.projects.values():
             kept = [f for files in p.kept.values() for f in files]
@@ -399,16 +427,28 @@ class Mirror:
                 yield f"{where}/index.json", made[0]
                 yield f"{where}/index.html", made[1]
         unavailable = self.walk.unavailable()
+        # The mirror only grows: what an index served, and may still serve, stays.
+        misplaced = []
         for name, store in self.stores.items():
-            # The mirror only grows: what was served stays, except on an index that no
-            # longer owns the name. See `moved`.
             for project in store.projects():
-                if project in listed[name] or not self.walk.serves(name, project):
+                if project in listed[name]:
                     continue
-                if (old := store.page(project)) is not None:
+                if not self.walk.serves(name, project):
+                    misplaced.append((name, project))
+                elif (old := store.page(project)) is not None:
                     listed[name].append(project)
                     yield f"{name}/simple/{project}/index.json", old[0]
                     yield f"{name}/simple/{project}/index.html", old[1]
+        # What an index no longer owns leaves it, once an owner serves it. See `moved`.
+        for name, project in misplaced:
+            owners = self.walk.route(project, name)
+            ready = any(project in listed[o] for o in owners)
+            moved.add(_moves(project, name, owners, ready))
+            if not ready and (old := self.stores[name].page(project)) is not None:
+                listed[name].append(project)
+                yield f"{name}/simple/{project}/index.json", old[0]
+                yield f"{name}/simple/{project}/index.html", old[1]
+        for name in self.stores:
             if listed[name]:
                 root = pages.render_root(sorted(listed[name]))
                 yield f"{name}/simple/index.json", root[0]
