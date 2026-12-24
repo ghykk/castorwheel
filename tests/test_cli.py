@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -24,6 +25,7 @@ from castorwheel.net import Net
 from castorwheel.output import LOG, Out, setup_logging
 
 needs_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed")
+TARGETS = TOML.partition("[upstream.pypi]")[0]
 
 
 @pytest.fixture
@@ -37,10 +39,10 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "open_net", open_net)
     monkeypatch.delenv("JOURNAL_STREAM", raising=False)
 
-    def invoke(*args, packages='"app>=1"', index=None, where=True):
+    def invoke(*args, packages='"app>=1"', index=None, where=True, toml=None):
         if index is not None:
             served[:] = [index]
-        (tmp_path / "castorwheel.toml").write_text(TOML.format(packages=packages))
+        (tmp_path / "castorwheel.toml").write_text(toml or TOML.format(packages=packages))
         before = ["-c", str(tmp_path / "castorwheel.toml")] if where else []
         result = CliRunner().invoke(cli.app, [*before, *args])
         for text in (result.stdout, result.stderr):  # nothing here is an interactive terminal
@@ -87,6 +89,37 @@ def test_a_missing_or_wrong_configuration_is_one_line_and_status_1(run, tmp_path
     assert "Traceback" not in result.stderr and result.stdout == ""
     result = run("plan", packages='"app"]\nsdists = "sometimes"\n[x')
     assert result.exit_code == 1 and "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("section", "said"),
+    [
+        ('url = "https://pypi.test/simple/"\npackages = "flask"', "packages must be a list"),
+        ('url = "https://pypi.test/simple/"\npackages = ["flask", 3]', "packages must be a list"),
+        ('url = "https://pypi.test/simple/"\nowns = "torch"', "owns must be a list of strings"),
+        ('packages = ["flask"]', r"\[upstream.pypi\] needs url"),
+        ("url = 3", r"\[upstream.pypi\] needs url"),
+    ],
+)
+def test_a_mistyped_upstream_is_one_clear_error_before_anything_is_fetched(
+    run, tmp_path, section, said
+):
+    index = pypi()
+    for name in "flask":  # what a string read letter by letter would have asked for
+        index.add(name, wheel(name, "1"))
+    result = run("plan", "--json", index=index, toml=TARGETS + "[upstream.pypi]\n" + section)
+    assert result.exit_code == 1 and result.stdout == ""
+    assert len(result.stderr.strip().splitlines()) == 1 and re.search(said, result.stderr)
+    assert "such as" in result.stderr and index.log == []
+
+
+def test_a_list_of_packages_is_taken_whole_and_may_be_empty(run):
+    index = pypi()
+    index.add("flask", wheel("flask", "1"))
+    section = '[upstream.pypi]\nurl = "https://pypi.test/simple/"\npackages = '
+    result = run("plan", "--json", index=index, toml=TARGETS + section + '["flask"]')
+    assert result.exit_code == 0 and list(json.loads(result.stdout)["projects"]) == ["pypi/flask"]
+    assert run("plan", "--json", index=index, toml=TARGETS + section + "[]").exit_code == 0
 
 
 def test_plan_prints_json_alone_on_standard_output(run):
