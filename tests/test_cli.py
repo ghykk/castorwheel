@@ -57,7 +57,7 @@ def run(tmp_path, monkeypatch):
 def test_help_names_the_commands(run):
     result = run("--help", where=False)
     assert result.exit_code == 0
-    assert all(word in result.stdout for word in ("plan", "sync", "verify", "prune", "--config"))
+    assert all(word in result.stdout for word in ("plan", "sync", "verify", "--config"))
     assert "--every-version" in run("verify", "--help").stdout
 
 
@@ -273,61 +273,6 @@ def test_plan_and_sync_say_which_packages_change_index(run):
     assert (run.mirror / "current/pt/simple/torch/index.json").is_file()
     assert run("verify", "--hashes", toml=toml).exit_code == 0
     assert said not in run("plan", index=[main, build], toml=toml).stdout
-
-
-def test_prune_removes_what_no_page_lists_only_when_told_to(run):
-    main = Index("pypi.test")
-    main.add("torch", wheel("torch", "3.0"))
-    main.add("six", wheel("six", "1.0"))
-    refused = run("prune", "--delete", index=main)
-    assert refused.exit_code == 1 and "no generation in use yet" in refused.stderr
-    assert run("sync", packages='"torch", "six"', index=main).exit_code == 0
-    clean = run("prune", packages='"torch", "six"')
-    assert clean.exit_code == 0 and "pypi: 0 files that no page lists" in clean.stdout
-    assert "--delete" not in clean.stdout
-
-    build = Index("pt.test")
-    build.add("torch", wheel("torch", "2.0+cu1"))
-    toml = TOML.format(packages='"six"') + PYTORCH
-    assert run("sync", index=[main, build], toml=toml).exit_code == 0
-    old = sorted((run.mirror / "pypi/files").rglob("torch-3.0-*"))
-    assert [p.name for p in old] == [
-        "torch-3.0-py3-none-any.whl",
-        "torch-3.0-py3-none-any.whl.metadata",
-    ]  # a sync keeps them, for lock files that hold the address
-
-    listed = run("prune", toml=toml)
-    assert listed.exit_code == 0 and "pypi: 2 files that no page lists" in listed.stdout
-    assert "pt: 0 files that no page lists" in listed.stdout
-    assert str(old[0].relative_to(run.mirror)) in listed.stdout
-    assert "Nothing was removed" in listed.stdout and all(p.is_file() for p in old)
-
-    with writing(run.mirror):  # as while a sync is putting files in place
-        busy = run("prune", "--delete", toml=toml)
-        assert busy.exit_code == 1 and "another sync is writing" in busy.stderr
-        assert run("prune", toml=toml).exit_code == 0 and all(p.is_file() for p in old)
-
-    # pages that are damaged say nothing about what they list, so nothing is pruned by them
-    page = run.mirror / "current/pypi/simple/six/index.json"
-    kept_aside = page.read_bytes()
-    page.unlink()
-    for args in (("prune",), ("prune", "--delete")):
-        damaged = run(*args, toml=toml)
-        assert damaged.exit_code == 1 and "pages of pypi are damaged" in damaged.stderr
-        assert "pypi/simple/six/index.json is missing" in damaged.stderr
-    assert list((run.mirror / "pypi/files").rglob("six-1.0-*.whl")) and all(
-        p.is_file() for p in old
-    )
-    page.write_bytes(kept_aside)
-
-    removed = run("prune", "--delete", toml=toml)
-    assert removed.exit_code == 0 and "Removed 2 files" in removed.stdout
-    assert not any(p.exists() for p in old) and not old[0].parent.parent.exists()
-    kept = {p.name for p in (run.mirror).glob("*/files/*/*/*.whl")}
-    assert kept == {"six-1.0-py3-none-any.whl", "torch-2.0+cu1-py3-none-any.whl"}
-    assert run("verify", "--hashes", toml=toml).exit_code == 0
-    assert "Removed 0 files" in run("prune", "--delete", toml=toml).stdout
-    assert run("sync", index=[main, build], toml=toml).exit_code == 0
 
 
 BY_PYTHON = """ "lib<2; python_version < '3.13'", "lib>=2; python_version >= '3.13'" """
