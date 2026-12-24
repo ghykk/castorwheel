@@ -7,6 +7,8 @@
 Plain values in and out: nothing here touches a network or a disk.
 """
 
+import itertools
+import random
 from datetime import date
 
 import pytest
@@ -177,6 +179,40 @@ def test_a_client_has_one_of_the_indexes_that_own_the_same_names_and_all_of_the_
     assert builds([pypi, *chain], "a") == [("a", "c")]
     assert builds([pypi, *chain], "b") == [("b",)]
     assert builds([pypi, *chain], "pypi") == [("a", "c"), ("b",)]
+
+
+def test_the_ways_to_combine_indexes_are_every_maximal_set_and_found_without_trying_all():
+    def owner(name, *owns):
+        return Upstream(name, f"https://{name}/", owns=frozenset(owns))
+
+    pypi = Upstream("pypi", "https://p/")
+    # Sixty indexes that share nothing make one combination. Trying each subset of them
+    # would not end, so that this returns at all is the test.
+    apart = [owner(f"i{n:02}", f"p{n}") for n in range(60)]
+    assert builds([pypi, *apart], "pypi") == [tuple(u.name for u in apart)]
+    cuda = [owner(f"cu{n}", "torch") for n in range(3)]
+    assert builds([pypi, *apart, *cuda], "pypi") == [
+        tuple(sorted([*(u.name for u in apart), c.name])) for c in cuda
+    ]
+    # against the definition, on every way seven indexes can share four names
+    chooser = random.Random(7)
+    for _ in range(300):
+        some = [
+            owner(f"x{n}", *chooser.sample("abcd", chooser.randint(1, 3)))
+            for n in range(chooser.randint(1, 7))
+        ]
+        apart_sets = [
+            c
+            for size in range(len(some) + 1)
+            for c in itertools.combinations(some, size)
+            if all(not a.owns & b.owns for a, b in itertools.combinations(c, 2))
+        ]
+        maximal = [c for c in apart_sets if not any(set(c) < set(d) for d in apart_sets)]
+        assert builds([pypi, *some], "pypi") == sorted(tuple(u.name for u in c) for c in maximal)
+        asking = some[0]
+        assert builds([pypi, *some], asking.name) == sorted(
+            tuple(u.name for u in c) for c in maximal if asking in c
+        )
 
 
 BY_PYTHON = ["lib<2; python_version < '3.13'", "lib>=2; python_version >= '3.13'"]
