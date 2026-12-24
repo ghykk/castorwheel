@@ -487,6 +487,54 @@ def _called(name: str | None) -> str:
     return f"generation {name}" if name else "no generation"
 
 
+def unlisted(mirror: Path) -> dict[str, list[Path]]:
+    """Files in the mirror that no page of the generation in use names, by index.
+
+    A sync never removes a file, because a lock file may hold its address. So files gather
+    that no index lists any more: those of a package taken off an index that no longer owns
+    it, and those a sync that did not switch left in place for the next one. Each is given
+    with the metadata file beside it. Nothing is said about a mirror that has published
+    nothing yet, where every file would count.
+    """
+    if generation(mirror) is None:
+        raise RuntimeError(f"{mirror} has no generation in use yet, so nothing in it is listed")
+    if fault := unusable(mirror):  # no page can be read, and every file would count
+        raise RuntimeError(f"{fault}, so what the mirror lists is not known. Nothing was pruned")
+    out = {}
+    for files in sorted(mirror.glob("*/files")):
+        upstream = files.parent.name
+        if files.is_symlink() or not files.is_dir() or upstream in (CURRENT, GENERATIONS):
+            continue
+        store = Store(mirror, upstream).pinned()
+        # Pages that are damaged say nothing about what they listed. With a project's JSON
+        # page lost, its files would pass for unlisted and be removed for good.
+        if faults := store.catalog()[1]:
+            raise RuntimeError(
+                f"{faults[0]}. The pages of {upstream} are damaged, so what they list is not "
+                "known and nothing can be pruned. See `castorwheel verify`"
+            )
+        named = {
+            store.path(e["hashes"]["sha256"], e["filename"])
+            for project in store.projects()
+            for e in store.entries(project)
+        }
+        out[upstream] = [
+            path
+            for path in sorted(files.rglob("*"))
+            if path.is_file() and path.with_name(path.name.removesuffix(".metadata")) not in named
+        ]
+    return out
+
+
+def discard(paths: Iterable[Path]) -> None:
+    """Remove files from an index's `files` directory, and the directories that empties."""
+    for path in paths:
+        path.unlink()
+        for parent in path.parents[:2]:  # <sha256>, then its two-letter directory
+            with contextlib.suppress(OSError):
+                parent.rmdir()
+
+
 def digest(path: Path) -> str:
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()

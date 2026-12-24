@@ -24,7 +24,7 @@ from castorwheel.config import Config, ConfigError, load
 from castorwheel.net import FetchError, Net
 from castorwheel.output import LOG, SYSLOG_SOCKET, Out, setup_logging
 from castorwheel.pages import PageError
-from castorwheel.store import CURRENT, Store, locked
+from castorwheel.store import CURRENT, Store, discard, locked, unlisted, writing
 from castorwheel.sync import Mirror
 from castorwheel.verify import resolve
 
@@ -240,6 +240,47 @@ def verify(
         return 1 if problems else 0
 
     _run(ctx, work, lock=False)
+
+
+@app.command()
+def prune(
+    ctx: typer.Context,
+    delete: Annotated[
+        bool, typer.Option("--delete", help="Remove the files. Without this they are only listed.")
+    ] = False,
+    everything: All = False,
+) -> None:
+    """List the files that no index page names any more, and with --delete remove them.
+
+    A sync never removes a file, so that a lock file holding its address still installs.
+    This is the one command that does. It goes by the generation in use.
+    """
+
+    async def work(config: Config, out: Out) -> int:
+        return await pruning(config, out, delete, 10**9 if everything else report.SHORT)
+
+    _run(ctx, work, lock=False)
+
+
+async def pruning(config: Config, out: Out, delete: bool, limit: int) -> int:
+    def run() -> None:
+        # Removing is writing: a sync must not be putting files in place meanwhile, which
+        # are unlisted until it switches. The lock is taken and given back here, in the
+        # thread that removes. Stopping the command stops the wait for this thread and not
+        # the thread, so a lock around the wait would be gone while files still went.
+        with writing(config.mirror) if delete else contextlib.nullcontext():
+            found = unlisted(config.mirror)
+            for upstream, paths in found.items():
+                report.show_unlisted(out, config.mirror, upstream, paths, limit)
+            count = sum(map(len, found.values()))
+            if delete:
+                discard(path for paths in found.values() for path in paths)
+                out.line(f"Removed {count} files")
+            elif count:
+                out.line("Nothing was removed. Run this again with --delete to remove them")
+
+    await asyncio.to_thread(run)
+    return 0
 
 
 if __name__ == "__main__":
