@@ -339,3 +339,15 @@ def test_a_newer_glibc_is_checked_from_a_configuration_named_by_a_relative_path(
     assert not cfg.state.is_absolute()
     sync(cfg, index)
     assert by_platform(cfg, "radio")["debian-13-x86_64"] == "ok"
+
+
+@needs_uv
+def test_a_withdrawn_wheel_for_a_newer_glibc_does_not_hide_one_that_is_not(tmp_path):
+    index = Index("pypi.test")
+    old = wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_40_x86_64")
+    new = wheel("radio", "1.0", ["ghost"], tag="cp313-cp313-manylinux_2_41_x86_64")
+    index.add("radio", old, new)
+    index.yanked.add(new[0])
+    cfg = newer_glibc(tmp_path, '"radio"')
+    sync(cfg, index)
+    assert by_platform(cfg, "radio")["debian-13-x86_64"] == "ok"

@@ -229,22 +229,27 @@ def _view(
     return (root / "simple").as_uri()
 
 
-def _renames(platform: Platform, filenames: list[str]) -> dict[str, str | None]:
+def _renames(platform: Platform, files: list[dict[str, Any]]) -> dict[str, str | None]:
     """The files of one page that uv is to see under another name, or not at all (None).
 
     Two wheels of a release can come to the same name: one built for glibc 2.41 and one for
-    2.42, on a system with 2.43. A client installs one of them, the one the platform likes
-    best, and reads its requirements alone. That one gets the name, and the other is left out.
+    2.42, on a system with 2.43. A client installs one of them and reads its requirements
+    alone: the one the platform likes best, and one that is not withdrawn before one that
+    is. That one gets the name, and the other is left out.
     """
-    best: dict[str, str] = {}
-    for old in filenames:
-        new = platform.uv_filename(old)
-        if new not in best or platform.liking(old) < platform.liking(best[new]):
-            best[new] = old
+
+    def choice(f: dict[str, Any]) -> tuple[bool, int]:
+        return f["yanked"] is not False, platform.liking(f["filename"])
+
+    best: dict[str, dict[str, Any]] = {}
+    for f in files:
+        new = platform.uv_filename(f["filename"])
+        if new not in best or choice(f) < choice(best[new]):
+            best[new] = f
     out: dict[str, str | None] = {}
-    for old in filenames:
-        new = platform.uv_filename(old)
-        if best[new] != old:
+    for f in files:
+        old, new = f["filename"], platform.uv_filename(f["filename"])
+        if best[new] is not f:
             out[old] = None
         elif new != old:
             out[old] = new
@@ -272,7 +277,7 @@ def _views(
         for p in platforms:
             renames = {}
             for project, data in pages.items():
-                if changed := _renames(p, [f["filename"] for f in data["files"]]):
+                if changed := _renames(p, data["files"]):
                     renames[project] = changed
             if not renames:
                 continue
