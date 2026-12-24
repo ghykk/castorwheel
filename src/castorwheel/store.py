@@ -1,0 +1,338 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+"""The mirror directory, and the file helpers the rest of the tool uses.
+
+    <upstream>/files/<ab>/<sha256>/<filename>[.metadata]    written once, never changed
+    generations/<n>/<upstream>/simple/<project>/index.json, index.html
+    generations/<n>/<upstream>/simple/index.json, index.html
+    generations/<n>/<upstream>/unavailable.json             what upstream could not serve
+    generations/<n>/<upstream>/files -> the files above     a symbolic link
+    current -> generations/<n>                              a symbolic link, and what is served
+
+The index switches over atomically. A sync builds the pages of every upstream as one complete
+new generation next to the one in use, and only then moves `current` to it, in a single rename.
+A reader or a snapshot therefore sees the whole previous index or the whole new one, never a
+mixture, and never a page whose files are missing. Pages that did not change are hard links to
+the previous generation, so a new generation costs little, and a sync that changes nothing makes
+no generation at all.
+
+Everything on `Store` blocks, as does `switch`, so coroutines call them through
+`asyncio.to_thread`, or use `awrite` and `aread`.
+"""
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import threading
+from collections.abc import Callable, Iterable, Iterator
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, unquote
+
+import aiofiles
+
+
+def write(path: Path, data: bytes) -> bool:
+    """Replace a file in one step, and only when its content differs."""
+    try:
+        if path.read_bytes() == data:
+            return False
+    except FileNotFoundError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return True
+
+
+async def awrite(path: Path, data: bytes) -> bool:
+    """`write` for a coroutine: the whole step, with its sync to disk, runs off the event loop."""
+    return await asyncio.to_thread(write, path, data)
+
+
+async def aread(path: Path) -> bytes | None:
+    """A file's content without holding up the event loop, or None when there is no such file."""
+    try:
+        async with aiofiles.open(path, "rb") as f:
+            return await f.read()
+    except FileNotFoundError:
+        return None
+
+
+CURRENT, GENERATIONS = "current", "generations"
+
+
+class Store:
+    """One upstream's part of the mirror: its files, and its pages in the generation in use."""
+
+    def __init__(self, mirror: Path, upstream: str) -> None:
+        self.mirror, self.upstream = mirror, upstream
+        self.files = mirror / upstream / "files"
+        self.written = 0
+        self._counting = threading.Lock()  # files are placed from several threads at once
+
+    def _count(self, files: int) -> None:
+        with self._counting:
+            self.written += files
+
+    @property
+    def live(self) -> Path:
+        """Where this upstream's pages are read from: the generation `current` points to.
+
+        A mirror made before generations existed has its pages beside its files. They are read
+        from there until the first switch, so nothing that mirror served is forgotten.
+        """
+        before = self.mirror / self.upstream
+        if generation(self.mirror) is None and (before / "simple").is_dir():
+            return before
+        return self.mirror / CURRENT / self.upstream
+
+    def path(self, sha256: str, filename: str) -> Path:
+        return self.files / sha256[:2] / sha256 / filename
+
+    def url(self, sha256: str, filename: str) -> str:
+        return f"../../files/{sha256[:2]}/{sha256}/{quote(filename)}"
+
+    def has(self, sha256: str | None, filename: str) -> bool:
+        return bool(sha256) and self.path(sha256 or "", filename).is_file()
+
+    def adopt(self, source: Path, sha256: str, filename: str) -> Path:
+        """Move a finished, verified download into place, even from another file system."""
+        dest = self.path(sha256, filename)
+        if dest.is_file():
+            source.unlink(missing_ok=True)
+            return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(source, 0o644)
+        try:
+            os.replace(source, dest)
+        except OSError:
+            tmp = dest.with_name(f".tmp-{filename}")
+            with source.open("rb") as a, tmp.open("wb") as b:
+                shutil.copyfileobj(a, b, 1 << 20)
+                b.flush()
+                os.fsync(b.fileno())
+            os.replace(tmp, dest)
+            source.unlink()
+        self._count(1)
+        return dest
+
+    def put_metadata(self, sha256: str, filename: str, data: bytes) -> dict[str, str]:
+        self._count(write(self.path(sha256, filename + ".metadata"), data))
+        return {"sha256": hashlib.sha256(data).hexdigest()}
+
+    def entries(self, project: str) -> list[dict[str, Any]]:
+        try:
+            return list(
+                json.loads((self.live / "simple" / project / "index.json").read_bytes())["files"]
+            )
+        except FileNotFoundError:
+            return []
+
+    def page(self, project: str) -> tuple[bytes, bytes] | None:
+        """A project's pages as they are served now, JSON then HTML."""
+        where = self.live / "simple" / project
+        try:
+            return (where / "index.json").read_bytes(), (where / "index.html").read_bytes()
+        except FileNotFoundError:
+            return None
+
+    def unavailable(self) -> dict[str, list[str]]:
+        """What the last sync found upstream unable to serve: {requirement: [target, ...]}."""
+        try:
+            return dict(json.loads((self.live / "unavailable.json").read_bytes()))
+        except FileNotFoundError:
+            return {}
+
+    def projects(self) -> list[str]:
+        return sorted(p.parent.name for p in self.live.glob("simple/*/index.json"))
+
+    def check(self, *, hashes: bool = False) -> tuple[int, list[str]]:
+        """Every file a page names must exist, with the right size and metadata.
+
+        Returns (files, problems).
+        """
+        count, bad = 0, []
+        for project in self.projects():
+            for e in self.entries(project):
+                count += 1
+                path = (self.live / "simple" / project / unquote(e["url"])).resolve()
+                if not path.is_file():
+                    bad.append(f"{project}: {e['filename']} is missing")
+                elif path.stat().st_size != e["size"]:
+                    bad.append(f"{project}: {e['filename']} has the wrong size")
+                elif hashes and digest(path) != e["hashes"]["sha256"]:
+                    bad.append(f"{project}: {e['filename']} has the wrong hash")
+                if e["core-metadata"]:
+                    meta = path.with_name(path.name + ".metadata")
+                    if not meta.is_file() or digest(meta) != e["core-metadata"]["sha256"]:
+                        bad.append(f"{project}: {meta.name} is missing or wrong")
+        return count, bad
+
+
+def generation(mirror: Path) -> str | None:
+    """The name of the generation in use, or None before the first sync."""
+    try:
+        return Path(os.readlink(mirror / CURRENT)).name
+    except OSError:
+        return None
+
+
+def _put(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as out:
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def _link(source: Path, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(source, dest)
+    except OSError:  # a file system without hard links: an ordinary copy does
+        _put(dest, source.read_bytes())
+
+
+def _move(source: Path, dest: Path) -> None:
+    os.replace(source, dest)
+
+
+def _settle(directory: Path) -> None:
+    """Have a directory's own entries reach the disk, where the system allows asking for that."""
+    with contextlib.suppress(OSError):
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _same(path: Path, data: bytes) -> bool:
+    try:
+        return path.stat().st_size == len(data) and path.read_bytes() == data
+    except FileNotFoundError:
+        return False
+
+
+def _held(root: Path) -> set[str]:
+    """The pages of a generation, as paths relative to it. Its links to files are left out."""
+    return {
+        (Path(where) / name).relative_to(root).as_posix()
+        for where, _, names in os.walk(root)
+        for name in names
+        if not (Path(where) / name).is_symlink()
+    }
+
+
+class Abandoned(Exception):
+    """A switch was told to stop before it moved `current`. Nothing that is served changed."""
+
+
+def retired(mirror: Path, upstreams: Iterable[str]) -> list[str]:
+    """Indexes the generation in use serves that are not among `upstreams` any more."""
+    now = generation(mirror)
+    if now is None:
+        return []
+    known = set(upstreams)
+    return sorted(
+        p.name for p in (mirror / GENERATIONS / now).iterdir() if p.is_dir() and p.name not in known
+    )
+
+
+def carried(mirror: Path, upstream: str) -> Iterator[tuple[str, bytes]]:
+    """An index's pages in the generation in use, as `switch` takes them, to keep them as is."""
+    root = mirror / CURRENT
+    for rel in sorted(_held(root / upstream)):
+        yield f"{upstream}/{rel}", (root / upstream / rel).read_bytes()
+
+
+def switch(
+    mirror: Path,
+    upstreams: list[str],
+    render: Callable[[], Iterator[tuple[str, bytes]]],
+    keep: int = 2,
+    abandon: Callable[[], bool] = lambda: False,
+) -> list[str] | None:
+    """Publish a complete set of pages as a new generation, and move `current` to it.
+
+    `render` yields every file of the new generation as (path within it, content), and is run
+    twice: once to see whether anything differs from the generation in use, once to write.
+    Returns the paths that changed, or None when nothing differs and no generation was made.
+
+    This runs in a worker thread, which cannot be cancelled from outside. `abandon` is asked
+    as the work goes, and last of all just before `current` moves: once it says yes, what was
+    built is removed and `Abandoned` is raised.
+    """
+    root = mirror / GENERATIONS
+    now = generation(mirror)
+    old = root / now if now else None
+
+    def proceed(*made: Path) -> None:
+        if abandon():
+            for path in made:
+                shutil.rmtree(path, ignore_errors=True)
+            raise Abandoned
+
+    if old is not None:
+        seen: set[str] = set()
+        differs = False
+        for rel, data in render():
+            proceed()
+            seen.add(rel)
+            differs = differs or not _same(old / rel, data)
+        if not differs and seen == _held(old):
+            return None
+    root.mkdir(parents=True, exist_ok=True)
+    for leftover in root.iterdir():  # from a run that was stopped before its switch
+        unused = leftover.name.isdigit() and int(leftover.name) > int(now or 0)
+        if unused or leftover.name.startswith(".tmp-"):
+            shutil.rmtree(leftover)
+    numbers = [int(p.name) for p in root.iterdir() if p.name.isdigit()]
+    name = f"{max(numbers, default=0) + 1:06d}"
+    build = root / f".tmp-{name}"
+    changed = []
+    for rel, data in render():
+        proceed(build)
+        if old is not None and _same(old / rel, data):
+            _link(old / rel, build / rel)
+        else:
+            _put(build / rel, data)
+            changed.append(rel)
+    for upstream in upstreams:
+        (build / upstream).mkdir(parents=True, exist_ok=True)
+        (mirror / upstream / "files").mkdir(parents=True, exist_ok=True)
+        os.symlink(os.path.join("..", "..", "..", upstream, "files"), build / upstream / "files")
+    for where, _, _ in os.walk(build):
+        _settle(Path(where))
+    _move(build, root / name)
+    _settle(root)
+    pointer = mirror / f".{CURRENT}-next"
+    pointer.unlink(missing_ok=True)
+    proceed(root / name)
+    os.symlink(os.path.join(GENERATIONS, name), pointer)
+    _move(pointer, mirror / CURRENT)  # the switch: everything before this is invisible
+    _settle(mirror)
+    for stale in sorted(p for p in root.iterdir() if p.name.isdigit())[: -max(keep, 1)]:
+        shutil.rmtree(stale)
+    return changed
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()

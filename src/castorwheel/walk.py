@@ -1,0 +1,413 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+"""Decide what to mirror. No I/O: feed answers in, take questions out.
+
+The rule is one lowest version per package for the whole mirror. Every requirement met along the
+way, from any package on any index, that states a lower limit is turned into the oldest version
+it accepts. The package is mirrored from the lowest of those upwards, and the requirements of
+each version kept are followed in turn. There is no solver, so the result never depends on one
+set of versions happening to work together.
+
+A requirement without a lower limit ("numpy", "numpy<3") says nothing about how old is old
+enough. It is set aside until everything else is settled, and usually what is kept by then
+satisfies it. A package that only ever gets such requirements is first tried with its newest
+release, to learn what that asks of others, and is then mirrored in full.
+
+"Oldest" prefers versions some target can install without compiling. Otherwise a limit written
+long ago would bring in source releases that no current Python can build.
+
+A minimum in the configuration is a hard stop: nothing else can pull older versions back in.
+"""
+
+import re
+from collections import deque
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from functools import lru_cache
+
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.utils import (
+    InvalidSdistFilename,
+    InvalidWheelFilename,
+    canonicalize_name,
+    parse_sdist_filename,
+    parse_wheel_filename,
+)
+from packaging.version import InvalidVersion, Version
+
+from castorwheel.dists import Info
+from castorwheel.pages import File, Page
+from castorwheel.targets import Target
+
+EXTRA = re.compile(r"""extra\s*==\s*["']([^"']+)["']|["']([^"']+)["']\s*==\s*extra""")
+
+
+@dataclass(frozen=True)
+class Upstream:
+    name: str
+    url: str
+    packages: tuple[str, ...] = ()
+    owns: frozenset[str] = frozenset()  # names served from here and nowhere else
+
+
+@dataclass(frozen=True)
+class Key:
+    upstream: str
+    name: str
+
+    def __str__(self) -> str:
+        return f"{self.upstream}/{self.name}"
+
+
+@dataclass(frozen=True)
+class WantPage:
+    key: Key
+
+
+@dataclass(frozen=True)
+class WantInfo:
+    key: Key
+    filename: str
+
+
+@dataclass
+class Project:
+    key: Key
+    hard: SpecifierSet
+    extras: set[str] = field(default_factory=set)
+    all_extras: bool = False
+    named: bool = False
+    why: str = ""
+    page: Page | None = None
+    missing: bool = False
+    available: dict[Version, list[File]] = field(default_factory=dict)
+    kept: dict[Version, list[File]] = field(default_factory=dict)
+    specs: dict[SpecifierSet, str] = field(default_factory=dict)
+    floor: Version | None = None
+    floor_why: str = ""
+    provisional: bool = False  # the floor is only the newest release, nobody has stated a limit yet
+    declared: set[str] = field(default_factory=set)
+    requirements: dict[str, str] = field(
+        default_factory=dict
+    )  # requirement text -> file it came from
+
+
+@lru_cache(None)
+def _specifier(text: str) -> SpecifierSet | None:
+    try:
+        return SpecifierSet(text)
+    except InvalidSpecifier:
+        return None
+
+
+def file_version(f: File) -> Version | None:
+    try:
+        return (
+            parse_wheel_filename(f.filename)[1]
+            if f.is_wheel
+            else parse_sdist_filename(f.filename)[1]
+        )
+    except (InvalidWheelFilename, InvalidSdistFilename, InvalidVersion):
+        return None
+
+
+def wanted_on(r: Requirement, target: Target) -> bool:
+    """Whether a requirement's marker, if it has one, applies to this target."""
+    return r.marker is None or any(
+        r.marker.evaluate({**e, "extra": ""}) for e in target.environments
+    )
+
+
+def has_lower_limit(spec: SpecifierSet) -> bool:
+    return any(s.operator in (">=", ">", "==", "~=", "===") for s in spec)
+
+
+def fits(f: File, targets: list[Target]) -> frozenset[Target]:
+    """The targets that could install this file."""
+    spec = (
+        _specifier(f.requires_python) if f.requires_python else None
+    )  # an unreadable bound excludes nothing
+    able = [
+        t
+        for t in targets
+        if spec is None or any(spec.contains(f"{t.python}.{p}", prereleases=True) for p in (0, 99))
+    ]
+    if not f.is_wheel:
+        return frozenset(able)
+    tags = parse_wheel_filename(f.filename)[3]
+    return frozenset(t for t in able if not t.tags.isdisjoint(tags))
+
+
+def select(page: Page, targets: list[Target], sdists: str) -> dict[Version, list[File]]:
+    """Files worth having, by version.
+
+    `sdists` is "always", "never" or "missing": keep a source archive only when some target
+    that could use the version has no wheel for it.
+    """
+    groups: dict[Version, list[tuple[File, frozenset[Target]]]] = {}
+    for f in page.files:
+        version = file_version(f)
+        if version is not None and (match := fits(f, targets)):
+            groups.setdefault(version, []).append((f, match))
+    out = {}
+    for version, files in groups.items():
+        covered = frozenset[Target]().union(*(m for f, m in files if f.is_wheel))
+        keep = [
+            f
+            for f, m in files
+            if f.is_wheel or sdists == "always" or (sdists == "missing" and m - covered)
+        ]
+        if keep:
+            out[version] = sorted(keep, key=lambda f: f.filename)
+    return dict(sorted(out.items()))
+
+
+class Walk:
+    def __init__(
+        self,
+        targets: list[Target],
+        upstreams: list[Upstream],
+        *,
+        sdists: str = "missing",
+        build_tools: bool = True,
+        minimums: dict[str, str] | None = None,
+        skip_extras: frozenset[str] = frozenset(),
+    ) -> None:
+        self.targets, self.sdists, self.build_tools, self.skip_extras = (
+            targets,
+            sdists,
+            build_tools,
+            skip_extras,
+        )
+        self.upstreams = {u.name: u for u in upstreams}
+        plain = [u.name for u in upstreams if not u.owns]
+        if len(plain) != 1:
+            raise ValueError(
+                "exactly one upstream must have no `owns` list: "
+                "it serves every name the others do not"
+            )
+        self.default = plain[0]
+        self.owners: dict[str, list[str]] = {}
+        for u in upstreams:
+            for name in u.owns:
+                self.owners.setdefault(name, []).append(u.name)
+        self.minimums: dict[str, SpecifierSet] = {
+            canonicalize_name(n): SpecifierSet(f">={v}") for n, v in (minimums or {}).items()
+        }
+        self.projects: dict[Key, Project] = {}
+        self.unmet: dict[tuple[Key, str], str] = {}
+        self.incomplete: list[tuple[Key, str]] = []
+        self.unreadable: list[tuple[Key, str, str]] = []
+        self.invalid: dict[str, str] = {}
+        self._queue: deque[WantPage | WantInfo] = deque()
+        self._unanswered = 0
+        self._open_ended: list[tuple[Project, SpecifierSet]] = []
+        self._files: dict[tuple[Key, str], File] = {}
+        self._relevant_memo: dict[tuple[str, frozenset[str]], Requirement | None] = {}
+        self._envs = list(
+            {tuple(sorted(e.items())): e for t in targets for e in t.environments}.values()
+        )
+
+        named = [(u, Requirement(text)) for u in upstreams for text in u.packages]
+        for u, r in named:  # every hard minimum is known before anything is followed
+            name = canonicalize_name(r.name)
+            if self.route(name, u.name) != [u.name]:
+                raise ValueError(
+                    f"{name} is listed under {u.name} "
+                    f"but served by {', '.join(self.route(name, u.name))}"
+                )
+            self._project(Key(u.name, name), "named in the configuration").hard &= r.specifier
+        for u, r in named:
+            p = self.projects[Key(u.name, canonicalize_name(r.name))]
+            p.all_extras = p.named = True
+
+    # -------------------------------------------------------------- the caller's side
+    def questions(self) -> Iterator[WantPage | WantInfo]:
+        """What needs to be known next.
+
+        Ends when nothing more can be asked until an answer is fed in, or at all.
+        """
+        while self._queue or (not self._unanswered and self._settle()):
+            self._unanswered += 1
+            yield self._queue.popleft()
+
+    def file(self, q: WantInfo) -> File:
+        return self._files[q.key, q.filename]
+
+    def feed_page(self, key: Key, page: Page | None) -> None:
+        self._unanswered -= 1
+        p = self.projects[key]
+        if page is None:
+            p.missing = True
+            return
+        p.page = page
+        p.available = {
+            v: fs
+            for v, fs in select(page, self.targets, self.sdists).items()
+            if p.hard.contains(v, prereleases=True)
+        }
+        if p.named and p.available:
+            self._keep_from(p, next(iter(p.available)), "the configuration")
+        elif (
+            p.named
+        ):  # for instance a PyTorch build that has no torchaudio yet: say so, and carry on
+            self.unmet[key, str(p.hard)] = "the configuration"
+        for spec in list(p.specs):
+            self._consider(p, spec)
+
+    def feed_info(self, key: Key, filename: str, info: Info) -> None:
+        self._unanswered -= 1
+        p = self.projects[key]
+        new = {canonicalize_name(e) for e in info.extras} - p.declared - self.skip_extras
+        p.declared |= new
+        if not info.complete:
+            self.incomplete.append((key, filename))
+        fresh = [r for r in info.requires if r not in p.requirements]
+        for text in fresh:
+            p.requirements[text] = filename
+        # a newly declared extra can switch on requirements already seen
+        for text in list(p.requirements) if new and p.all_extras else fresh:
+            self._follow(p, text)
+        if self.build_tools:
+            for text in info.build:
+                if r := self._relevant(text, frozenset()):
+                    self._reach(key, r, f"{filename} (to build)")
+
+    def feed_unreadable(self, key: Key, filename: str, reason: str) -> None:
+        self._unanswered -= 1
+        self.unreadable.append((key, filename, reason))
+
+    # -------------------------------------------------------------- rules
+    def route(self, name: str, asking: str) -> list[str]:
+        owners = self.owners.get(name)
+        if owners is None:
+            return [self.default]
+        return [asking] if asking in owners else owners
+
+    def _project(self, key: Key, why: str) -> Project:
+        if key not in self.projects:
+            self.projects[key] = Project(key, self.minimums.get(key.name, SpecifierSet()), why=why)
+            self._queue.append(WantPage(key))
+        return self.projects[key]
+
+    def _reach(self, source: Key, r: Requirement, why: str) -> None:
+        name = canonicalize_name(r.name)
+        for upstream in self.route(name, source.upstream):
+            p = self._project(Key(upstream, name), why)
+            extras = {canonicalize_name(e) for e in r.extras}
+            if not extras <= p.extras:
+                p.extras |= extras
+                for text in list(p.requirements):
+                    self._follow(p, text)
+            self._require(p, r.specifier, why)
+
+    def _require(self, p: Project, spec: SpecifierSet, why: str) -> None:
+        if spec not in p.specs:
+            p.specs[spec] = why
+            if p.page is not None:
+                self._consider(p, spec)
+
+    def _consider(self, p: Project, spec: SpecifierSet) -> None:
+        if has_lower_limit(spec):
+            self._lower(p, spec)
+        else:
+            self._open_ended.append((p, spec))
+
+    def _settle(self) -> bool:
+        """Everything with a lower limit is dealt with, so turn to the open-ended requirements."""
+        waiting = sorted(self._open_ended, key=lambda w: (str(w[0].key), str(w[1])))
+        for p, _ in waiting:
+            if not p.kept and p.available:
+                usable = [
+                    v
+                    for v, fs in p.available.items()
+                    if not v.is_prerelease and any(f.is_wheel for f in fs)
+                ]
+                self._keep_from(p, (usable or list(p.available))[-1], p.why)
+                p.provisional = True
+        if self._queue:
+            return True
+        self._open_ended = []
+        for p, spec in waiting:
+            if p.provisional or not any(spec.contains(v, prereleases=True) for v in p.kept):
+                self._lower(p, spec)
+        return bool(self._queue)
+
+    def _lower(self, p: Project, spec: SpecifierSet) -> None:
+        """Bring the package's lowest version down to the oldest one this requirement accepts."""
+        accepted = [v for v in p.available if spec.contains(v, prereleases=True)]
+        if not accepted:
+            self.unmet[p.key, str(spec)] = p.specs[spec]
+            return
+        self._keep_from(
+            p,
+            next((v for v in accepted if any(f.is_wheel for f in p.available[v])), accepted[0]),
+            p.specs[spec],
+        )
+
+    def _keep_from(self, p: Project, low: Version, why: str) -> None:
+        p.provisional = False
+        if p.floor is not None and p.floor <= low:
+            return
+        p.floor, p.floor_why = low, why
+        for version, files in p.available.items():
+            if version < low or version in p.kept:
+                continue
+            p.kept[version] = files
+            for f in files:
+                self._files[p.key, f.filename] = f
+                self._queue.append(WantInfo(p.key, f.filename))
+
+    def _follow(self, p: Project, text: str) -> None:
+        extras = frozenset(p.declared | p.extras if p.all_extras else p.extras)
+        if r := self._relevant(text, extras):
+            self._reach(p.key, r, p.requirements[text])
+
+    def _relevant(self, text: str, extras: frozenset[str]) -> Requirement | None:
+        named = {canonicalize_name(a or b) for a, b in EXTRA.findall(text)}
+        memo = (text, frozenset(extras & named))
+        if memo not in self._relevant_memo:
+            result = None
+            try:
+                r = Requirement(text)
+                if r.marker is None or any(
+                    r.marker.evaluate({**e, "extra": x}) for e in self._envs for x in ("", *memo[1])
+                ):
+                    result = r
+            except InvalidRequirement as e:
+                self.invalid[text] = str(e).splitlines()[0]
+            self._relevant_memo[memo] = result
+        return self._relevant_memo[memo]
+
+    # -------------------------------------------------------------- results
+    def unavailable(self) -> dict[str, dict[str, list[str]]]:
+        """Configured requirements the upstream itself cannot serve, by upstream and target.
+
+        {upstream: {requirement as written: [target, ...]}}. A target is listed when no version
+        the requirement accepts has a file that target could install. This goes by everything
+        the upstream page offers: a version shut out by a configured limit is not upstream's
+        doing, and must not be excused as such.
+        """
+        out: dict[str, dict[str, list[str]]] = {name: {} for name in self.upstreams}
+        for u in self.upstreams.values():
+            for text in u.packages:
+                r = Requirement(text)
+                p = self.projects[Key(u.name, canonicalize_name(r.name))]
+                served: set[Target] = set()
+                offered = select(p.page, self.targets, self.sdists) if p.page else {}
+                for version, files in offered.items():
+                    if r.specifier.contains(version, prereleases=True):
+                        for f in files:
+                            served |= fits(f, self.targets)
+                lacking = [str(t) for t in self.targets if t not in served and wanted_on(r, t)]
+                if lacking:
+                    out[u.name][text] = lacking
+        return out
+
+    def gaps(self) -> list[tuple[Key, str, str]]:
+        """Requirements of mirrored versions that nothing in the mirror satisfies."""
+        out = [(key, spec, why) for (key, spec), why in self.unmet.items()]
+        return out + [(p.key, "", p.why) for p in self.projects.values() if p.missing]

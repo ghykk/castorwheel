@@ -1,0 +1,209 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+"""The command line as a person or a script meets it: options, exit status and output."""
+
+import io
+import json
+import logging
+import os
+import shutil
+import socket
+import subprocess
+import sys
+
+import pytest
+from fake import Index, transport, wheel
+from rich.logging import RichHandler
+from test_mirror import TOML, pypi
+from typer.testing import CliRunner
+
+from castorwheel import cli
+from castorwheel.net import Net
+from castorwheel.output import LOG, Out, setup_logging
+
+needs_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed")
+
+
+@pytest.fixture
+def run(tmp_path, monkeypatch):
+    """Run the command line against an in-memory index. Returns the click result."""
+    served: list[Index] = [pypi()]
+
+    def open_net(cfg):
+        return Net(cfg.state / "cache", rate=1e6, transport=transport(*served), backoff=0)
+
+    monkeypatch.setattr(cli, "open_net", open_net)
+    monkeypatch.delenv("JOURNAL_STREAM", raising=False)
+
+    def invoke(*args, packages='"app>=1"', index=None, where=True):
+        if index is not None:
+            served[:] = [index]
+        (tmp_path / "castorwheel.toml").write_text(TOML.format(packages=packages))
+        before = ["-c", str(tmp_path / "castorwheel.toml")] if where else []
+        result = CliRunner().invoke(cli.app, [*before, *args])
+        for text in (result.stdout, result.stderr):  # nothing here is an interactive terminal
+            assert "\x1b" not in text and "\r" not in text
+        return result
+
+    invoke.mirror = tmp_path / "mirror"
+    return invoke
+
+
+def test_help_names_the_commands(run):
+    result = run("--help", where=False)
+    assert result.exit_code == 0
+    assert all(word in result.stdout for word in ("plan", "sync", "verify", "--config"))
+    assert "--every-version" in run("verify", "--help").stdout
+
+
+@pytest.mark.parametrize("name", ["GITHUB_ACTIONS", "PY_COLORS"])
+def test_help_and_usage_errors_stay_plain_where_typer_would_force_styling(name):
+    """typer reads these when it is imported, so this needs a process of its own."""
+    for args in (["--help"], ["sync", "--nonsense"]):
+        result = subprocess.run(
+            [sys.executable, "-c", "from castorwheel.cli import app; app()", *args],
+            env={**{k: v for k, v in os.environ.items() if k != "FORCE_COLOR"}, name: "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == (0 if args == ["--help"] else 2)
+        assert "Usage" in result.stdout + result.stderr
+        assert "\x1b" not in result.stdout + result.stderr
+
+
+def test_mistakes_on_the_command_line_are_status_2(run):
+    assert run("sync", "--no-such-option").exit_code == 2
+    assert run("launch").exit_code == 2
+    # the configuration file is a setting of the whole program, so it goes before the command
+    assert run("plan", "-c", "elsewhere.toml", where=False).exit_code == 2
+
+
+def test_a_missing_or_wrong_configuration_is_one_line_and_status_1(run, tmp_path):
+    result = CliRunner().invoke(cli.app, ["-c", str(tmp_path / "absent.toml"), "plan"])
+    assert result.exit_code == 1 and "absent.toml" in result.stderr
+    assert "Traceback" not in result.stderr and result.stdout == ""
+    result = run("plan", packages='"app"]\nsdists = "sometimes"\n[x')
+    assert result.exit_code == 1 and "Traceback" not in result.stderr
+
+
+def test_plan_prints_json_alone_on_standard_output(run):
+    result = run("plan", "--json")
+    assert result.exit_code == 0
+    data = json.loads(result.stdout)
+    assert data["new"] == ["pypi/app", "pypi/lib"] and data["download-files"] == 4
+    assert "Reading indexes" in result.stderr and "Reading indexes" not in result.stdout
+    assert "Reading indexes" not in run("-q", "plan").stderr
+
+
+def test_plan_in_words_and_sync_report_what_they_did(run):
+    planned = run("plan")
+    assert planned.exit_code == 0 and "New projects (2):" in planned.stdout
+    synced = run("sync")
+    assert synced.exit_code == 0 and "Downloaded 4 files" in synced.stdout
+    again = run("sync")
+    assert again.exit_code == 0 and "Downloaded 0 files" in again.stdout
+    assert "0 files written in the mirror" in again.stdout
+
+
+def test_sync_is_status_1_when_a_download_fails(run):
+    index = pypi()
+    index.corrupt.add("lib-3.0-py3-none-any.whl")
+    result = run("sync", index=index)
+    assert result.exit_code == 1 and "FAILED (1):" in result.stdout
+    assert "1 files could not be fetched" in result.stderr
+    assert "Not switched" in result.stdout and "Nothing was switched" in result.stderr
+    assert not (run.mirror / "current").exists()
+    partial = run("sync", "--partial", index=index)
+    assert partial.exit_code == 1 and "Switched to generation 000001" in partial.stdout
+    assert (run.mirror / "current" / "pypi" / "simple" / "lib" / "index.json").is_file()
+
+
+def test_verify_fails_on_a_mirror_that_has_not_been_synced(run):
+    result = run("verify", "--hashes", "--resolve")
+    assert result.exit_code == 1
+    assert "pypi: app>=1 for python 3.12 on windows-amd64" in result.stdout
+    assert "nothing in the mirror satisfies it" in result.stdout
+
+
+@needs_uv
+def test_verify_passes_after_a_sync_and_fails_once_the_requirement_asks_for_more(run):
+    assert run("sync").exit_code == 0
+    passed = run("verify", "--hashes", "--resolve")
+    assert passed.exit_code == 0 and "4 checks, 0 failed, 0 skipped" in passed.stdout
+    failed = run("verify", "--resolve", packages='"app>=99"')
+    assert failed.exit_code == 1 and "4 checks, 4 failed" in failed.stdout
+    assert "app>=99" in failed.stdout
+
+
+@needs_uv
+def test_strict_counts_what_upstream_could_not_serve(run):
+    index = Index("pypi.test")
+    index.add("nix", wheel("nix", "1.0", tag="py3-none-manylinux_2_28_x86_64"))
+    assert run("sync", packages='"nix"', index=index).exit_code == 0
+    lenient = run("verify", "--resolve", packages='"nix"')
+    assert lenient.exit_code == 0 and "2 checks, 0 failed, 2 skipped" in lenient.stdout
+    assert "Skipped (1):" in lenient.stdout and "windows-amd64" in lenient.stdout
+    assert run("verify", "--resolve", "--strict", packages='"nix"').exit_code == 1
+
+
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def test_the_log_is_styled_only_for_a_person_at_a_terminal(monkeypatch):
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.delenv("JOURNAL_STREAM", raising=False)
+    assert isinstance(setup_logging(stream=Terminal()), RichHandler)
+    assert not isinstance(setup_logging(stream=Terminal(), plain=True), RichHandler)
+    monkeypatch.setenv("TERM", "dumb")
+    assert not isinstance(setup_logging(stream=Terminal()), RichHandler)
+
+    piped = io.StringIO()
+    setup_logging(stream=piped)
+    LOG.info("500 of 2054 files in place")
+    LOG.debug("not shown unless asked for")
+    line = piped.getvalue()
+    assert line.endswith(" INFO 500 of 2054 files in place\n") and line.count("\n") == 1
+    assert "\x1b" not in line and "\r" not in line
+
+    monkeypatch.setenv("JOURNAL_STREAM", "8:12345")  # journald adds the time itself
+    journal = io.StringIO()
+    setup_logging(stream=journal, verbose=True)
+    LOG.debug("detail")
+    assert journal.getvalue() == "DEBUG detail\n"
+
+
+def test_results_are_plain_text_when_piped():
+    piped = io.StringIO()
+    Out(stream=piped).line("FAILED (1):", "bold red")
+    assert piped.getvalue() == "FAILED (1):\n"
+    shown = Terminal()
+    Out(stream=shown).line("x" * 300)
+    assert shown.getvalue().count("\n") == 1  # a long line is left for the terminal to wrap
+
+
+def test_the_system_log_gets_plain_lines(tmp_path):
+    address = str(tmp_path / "log")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
+        listener.bind(address)
+        listener.settimeout(5)
+        handler = setup_logging(syslog=address)
+        LOG.warning("pypi.org asked for a pause of 30 seconds")
+        got = listener.recv(4096).decode()
+        handler.close()
+    assert got.startswith("<12>castorwheel[") and "\x1b" not in got
+    assert got.rstrip("\x00").endswith("]: pypi.org asked for a pause of 30 seconds")
+    with pytest.raises(RuntimeError, match="cannot reach the system log"):
+        setup_logging(syslog=str(tmp_path / "absent"))
+
+
+@pytest.fixture(autouse=True)
+def quiet_afterwards():
+    yield
+    for handler in LOG.handlers:
+        handler.close()
+    LOG.handlers[:] = [logging.NullHandler()]

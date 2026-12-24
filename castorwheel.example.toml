@@ -1,0 +1,75 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+# Paths are relative to this file. Snapshot `mirror`; keep `state` (downloads in progress and caches) out of it.
+mirror = "mirror"
+state = "state"
+# Each sync that changes something makes a new generation of pages and switches `mirror/current`
+# to it in one step. This many generations are kept; older ones are deleted.
+keep-generations = 2
+
+# Source archives: "missing" keeps one only when some target has no wheel for that version.
+sdists = "missing"
+# Also mirror what those archives need in order to be built.
+build-tools = true
+# Extras of named packages to leave out, for example ["dev", "test", "docs"].
+skip-extras = []
+
+[targets]
+# "supported" means every released Python that has not reached end of life: today 3.11 to 3.15.
+# 3.11 drops out in November 2027. A new Python is added by updating the tool. Or give a list: ["3.12", "3.13"].
+python = "supported"
+platforms = [
+    "windows-amd64",
+    "debian-13-x86_64",
+    "ubuntu-24.04-x86_64",
+    "ubuntu-26.04-x86_64",
+    "ubuntu-26.10-x86_64",
+    "ubuntu-24.04-aarch64",
+]
+
+# Hard lower limits for packages that are not named below. `plan` shows which requirement set each
+# package's lowest version, and how much each package costs, so this is where to cut a large mirror down.
+# They matter most for a PyTorch mirror, where numpy, scipy and cmake alone come to 29 GB.
+[minimums]
+# numpy = "2.0"
+# scipy = "1.13"
+# matplotlib = "3.9"
+# pandas = "2.2"
+# pillow = "11"
+# networkx = "3.3"
+# cmake = "3.28"
+# cython = "3.0"
+# nvidia-cublas = "13.2"
+
+# PyPI does not enforce a limit, but asks clients to identify themselves, to reuse what they have,
+# and not to send thousands of requests within minutes. It may block clients that do.
+[network]
+requests-per-second = 4     # for each host, counting every request including downloads
+downloads = 4               # files fetched at the same time
+contact = ""                # optional, sent in the User-Agent so the index can reach you, e.g. an email address
+
+[upstream.pypi]
+url = "https://pypi.org/simple/"
+packages = [
+    "flask>=3",
+    "httpx>=0.27",
+]
+
+# PyTorch, one index for each CUDA version listed: pytorch-cu134, pytorch-cu135, and so on.
+# In December 2026 the newest release, 2.16.0, is built for CUDA 13.2, 13.4 and 13.5. PyPI's own torch
+# is the 13.2 build, which is left out here. Add "13.2" to the list to mirror it as well.
+#
+# torch, torchvision and torchaudio are served from these indexes only, never from the PyPI mirror, so a
+# client can never pick up a different build by mistake. Everything else torch needs, including triton
+# and the NVIDIA libraries, comes from PyPI.
+[pytorch]
+cuda = ["13.4", "13.5"]
+packages = ["torch>=2.16", "torchvision>=0.29.2", "torchaudio>=2.11.1"]     # versions that belong together
+
+# Any other index, including PyTorch's CPU builds, is written out in full:
+# [upstream.pytorch-cpu]
+# url = "https://download.pytorch.org/whl/cpu/"
+# packages = ["torch>=2.16"]
+# owns = ["torch", "torchvision", "torchaudio"]

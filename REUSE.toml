@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+version = 1
+
+[[annotations]]
+path = "uv.lock"
+SPDX-FileCopyrightText = "2026 ghykk"
+SPDX-License-Identifier = "MIT"

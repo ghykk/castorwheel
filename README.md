@@ -1,0 +1,172 @@
+<!--
+SPDX-FileCopyrightText: 2026 ghykk
+
+SPDX-License-Identifier: MIT
+-->
+
+# castorwheel
+
+Mirrors the Python packages you name, and everything they need, into a plain directory. Snapshot the directory, carry the difference across the airgap, and serve it with any web server.
+
+## Design goals
+
+1. **Mirror what is named, and everything it needs.** Not all of PyPI: the packages you name, their dependencies, their optional dependencies and their build tools, from the lowest version anything asks for upward, for the Python versions and platforms you list.
+2. **Serve only what is held.** Every page is rewritten to list exactly the files in the mirror, so a client can never resolve to something that is not there.
+3. **Switch over atomically.** A sync builds the complete index of every upstream off to the side, then puts it in service in one step. Readers and snapshots see the whole previous index or the whole new one, never a mixture. An interrupted or failed sync changes nothing that is served. See [Atomic switch-over](#atomic-switch-over).
+4. **Stay a plain directory.** Files are written once and never change, and the mirror only grows, so a snapshot is consistent and the difference between two snapshots is the new files and a few small pages.
+5. **One index per upstream.** PyPI and each PyTorch build keep their own index, as pip and uv expect.
+
+## Use
+
+    uv tool install .            # or: pip install .
+    cp castorwheel.example.toml castorwheel.toml
+
+    castorwheel plan               # what would be added, why, and how large it is
+    castorwheel sync               # download, then switch the whole index over in one step
+    castorwheel verify --resolve   # check the files, then have uv resolve every requirement on every target
+
+To add a package, add a line to the configuration and run `sync` again. Files already mirrored are never removed, even if they disappear upstream. `sync` lists those.
+
+`verify --resolve` checks every requirement in the configuration, as written, on every target, and each extra on the newest version that target can install. It fails when the mirror cannot satisfy one, and names the requirement and the target. A requirement that the upstream index itself could not serve at the last sync, such as a Linux-only package on Windows, is listed as skipped. `--strict` turns those into failures, and `--every-version` also checks each mirrored version.
+
+`plan` does not touch the mirror. It does download source archives into `state`, because their build requirements are only written inside them, and `sync` then reuses them.
+
+### Output and exit status
+
+Results go to standard output, and the log goes to standard error. Give `-c FILE` and the other general options before the command: `castorwheel -c mirror.toml sync`.
+
+- On a terminal the log is styled with rich. Through a pipe, in a file, under cron or journald, it is plain lines with no escape sequences and nothing redrawn. `--plain` forces that on a terminal too.
+- `--syslog` sends the log to the system log instead. `-q` logs only warnings and errors, and `-v` logs more.
+- `plan --json` prints the plan as JSON, alone on standard output.
+- Exit status 0 means success. 1 means a failed download, a failed check or a problem with the configuration. 2 means the command line was wrong.
+
+## What gets mirrored
+
+- **One lowest version per package, for the whole mirror.** Each requirement found accepts some oldest version. The lowest of those is where the package starts, and every later version is mirrored too. The requirements of every version kept are then followed in the same way.
+- **A minimum you set is final.** With `flask>=3`, nothing can bring Flask 2 back. If something does ask for it, `plan` reports the gap. Use `[minimums]` to do the same for packages you did not name.
+- **Extras:** all of them for packages you name, and only the ones asked for further down.
+- **Files:** only wheels that one of your targets can install. A source archive is kept when some target has no wheel for that version, along with the tools to build it.
+- **Metadata:** pages list only files the mirror holds. Wheel metadata, sizes and Python limits are filled in when an index leaves them out, as PyTorch's does.
+
+New names deserve a look before they cross the airgap: old releases sometimes depend on misspelled or abandoned names that anyone could register.
+
+## Several indexes
+
+Each `[upstream.*]` becomes its own directory and its own index. Names under `owns` are served from that index and never from the others. Everything else goes to the one upstream without an `owns` list.
+
+This keeps clients from choosing the wrong PyTorch. The PyPI mirror never contains torch, so `--extra-index-url` has only one place to find it.
+
+### PyTorch
+
+List the CUDA versions to mirror. Each becomes its own index, `pytorch-cu134`, `pytorch-cu135` and so on, read from `download.pytorch.org`:
+
+    [pytorch]
+    cuda = ["13.4", "13.5"]
+    packages = ["torch>=2.16", "torchvision>=0.29.2", "torchaudio>=2.11.1"]
+
+- `torch`, `torchvision` and `torchaudio` are owned by these indexes, so the PyPI mirror never holds them. PyPI's own torch is one particular CUDA build (13.2 for torch 2.16.0 on Linux, and CPU-only on Windows). To have that build, add its version to `cuda`.
+- Other packages are not owned. PyTorch's indexes also carry copies of some, such as triton, but not for every platform, and PyPI has them all.
+- Name versions that belong together. torchvision 0.29.0 needs torch 2.14, so `torchvision>=0.29` next to `torch>=2.16` leaves a requirement nothing can satisfy, and `plan` says so.
+- A package that a build does not have yet is reported by `plan` and skipped. CUDA 13.5 had no torchaudio 2.11.1 in December 2026.
+- For CPU builds or another index, write an `[upstream.NAME]` entry with `url`, `packages` and `owns`.
+
+Measured in December 2026 for torch 2.16.0:
+
+| What | Size |
+| --- | --- |
+| CUDA 13.5, Python 3.13, Ubuntu 24.04 x86_64, with five minimums set | 60 projects, 16.5 GB |
+| CUDA 13.4 and 13.5, five Pythons, six platforms | 96 projects, 119.7 GB |
+| CUDA 13.2, 13.4 and 13.5, five Pythons, six platforms | 101 projects, 139.1 GB |
+
+Most of that is not PyTorch. The NVIDIA libraries on PyPI are about 400 MB per version and platform, and every version from the lowest one needed is kept: nvidia-cublas alone is 32 GB. `[minimums]` is the way to bring it down.
+
+## Serve
+
+Serve `mirror/current`, the link that always points at the generation in use. `nginx.conf` is a complete example. Any static web server that follows symbolic links works, but one that ignores the `Accept` header serves HTML only, and uv's `exclude-newer` needs the JSON pages. Keep the address stable, because uv writes full file addresses into lock files.
+
+With uv:
+
+    [[tool.uv.index]]
+    name = "pypi"
+    url = "http://mirror.example/pypi/simple/"
+    default = true
+
+    [[tool.uv.index]]
+    name = "pytorch"
+    url = "http://mirror.example/pytorch-cu135/simple/"
+    explicit = true
+
+    [tool.uv.sources]
+    torch = { index = "pytorch" }
+    torchvision = { index = "pytorch" }
+
+With pip, name one PyTorch index at a time:
+
+    pip install --index-url http://mirror.example/pypi/simple/ \
+        --extra-index-url http://mirror.example/pytorch-cu135/simple/ torch
+
+## Atomic switch-over
+
+The mirror directory looks like this:
+
+    mirror/
+      current -> generations/000042         what is served: a symbolic link
+      generations/000042/pypi/simple/...    the pages of every index, as of one sync
+      generations/000042/pypi/files -> ../../../pypi/files
+      generations/000041/...                the generation before, kept for readers still on it
+      pypi/files/<ab>/<sha256>/<file>       the files themselves, written once and never changed
+      pytorch-cu135/files/...
+
+A sync works in three steps.
+
+1. It downloads the files that are missing. Nothing that is served changes.
+2. It writes the pages of every index into a new generation, beside the one in use. Pages that did not change are hard links to the previous generation, so this is small.
+3. It replaces `current` with a link to the new generation. That is a single rename, and it is the only step a reader can see.
+
+What follows from that:
+
+- At every moment, `current` is one complete index: the one from before the sync or the one after it. This holds across every index in the mirror, so a new torch and the PyPI packages it needs appear together.
+- A sync that is interrupted, at any point, changes nothing that is served. The next run clears what it left behind.
+- An index you take out of the configuration keeps its pages and files in every later generation. Lock files hold its addresses, so nothing that was served goes away.
+- A sync with a failed download does not switch. It exits 1 and the mirror keeps serving the previous generation. Run it again, or pass `--partial` to switch without the files that failed.
+- A sync that finds nothing new makes no generation and writes nothing.
+- Any snapshot of the directory is a consistent index. To be sure it also holds everything you configured, take it after `castorwheel sync` exits 0 and `castorwheel verify --resolve` passes.
+
+`keep-generations` sets how many generations stay on disk, 2 unless you say otherwise. A generation is only pages, a few megabytes even for a large mirror.
+
+Two things to know. The directory needs a file system with symbolic links, and copies of it must keep them, as `zfs send` and `rsync -a` do. And the switch is atomic on disk, but a client that is in the middle of an install makes several requests, and those that arrive after the switch get the new pages. Nothing it is told about will be missing, because files are never removed. A client that must see one generation from start to finish can use `http://mirror.example/generations/000042/pypi/simple/` if you serve the whole directory.
+
+## Layout of the code
+
+- `walk.py`, `pages.py`, `dists.py`, `targets.py`: the rules. No network and, apart from opening a downloaded archive, no disk.
+- `net.py`, `store.py`, `sync.py`: asyncio HTTP, the directory with its generations and the switch, and the steps of a sync. Disk work stays off the event loop: aiofiles for reading and for writing downloads, and a worker thread for each write that must be synced and renamed into place.
+- `verify.py`, `config.py`: checking and settings.
+- `cli.py`, `report.py`, `output.py`: the typer command line, how outcomes are worded, and where text goes.
+
+## Development
+
+    uv sync                                   # the tool and its development tools
+    uv run pytest                             # in-memory index, no network. A few tests need uv on the PATH
+    uv run ruff check && uv run ruff format --check
+    uv run mypy src
+    uv run reuse lint                         # every file carries its licence
+
+The code is licensed under MIT. See `LICENSES/MIT.txt`.
+
+## Limits
+
+- CPython only, without free-threaded builds. Windows, manylinux x86_64 and aarch64; no macOS or musl.
+- Some old source-only releases reveal their dependencies only when their build script runs. The tool never runs it, and lists them instead.
+- A first sync takes a while, because of the request limit below.
+
+## Being a good client
+
+PyPI enforces no rate limit today, but its [API guide](https://docs.pypi.org/api/) asks clients to identify themselves, to use ETags, and not to send thousands of requests within minutes. It may block those that do.
+
+- Every request to a host waits its turn: 4 per second by default, set by `requests-per-second`. Downloads count too.
+- When a host answers "slow down" (429 or 503 with `Retry-After`), all requests to that host pause until the time it names.
+- A project page is asked for at most once in ten minutes, and then with its ETag, so an unchanged page costs one small request.
+- Metadata and package files never change, so each is fetched once, ever. A repeat sync asks only for the pages.
+- The `User-Agent` is `castorwheel/<version>`, plus your `contact` setting if you give one.
+
+The first sync needs about two requests for every file mirrored. At the default that is 2,000 files in roughly 17 minutes.

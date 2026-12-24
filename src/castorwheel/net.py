@@ -1,0 +1,248 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+"""HTTP: paced per host, cached on disk, retried, resumable."""
+
+import asyncio
+import hashlib
+import json
+import os
+import ssl
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Self
+from urllib.parse import urlsplit
+
+import aiofiles
+import httpx
+
+from castorwheel.output import LOG
+from castorwheel.store import aread, awrite
+
+RETRY = {408, 425, 429, 500, 502, 503, 504}
+FRESH = 600  # seconds a cached page is used without asking again; PyPI and PyTorch both allow 600
+
+
+def retry_after(value: str, now: float) -> float | None:
+    """Seconds to wait, from either form of the Retry-After header: a number or a date."""
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        return max(0.0, parsedate_to_datetime(value).timestamp() - now)
+    except (TypeError, ValueError):
+        return None
+
+
+class FetchError(RuntimeError):
+    pass
+
+
+@dataclass
+class Reply:
+    status: int
+    content_type: str
+    url: str
+    body: bytes
+
+
+class Net:
+    def __init__(
+        self,
+        cache: Path,
+        rate: float = 4,
+        downloads: int = 4,
+        transport: httpx.AsyncBaseTransport | None = None,
+        backoff: float = 1,
+        contact: str = "",
+    ) -> None:
+        self.cache, self.gap, self.backoff = cache, 1 / rate, backoff
+        self._next: dict[str, float] = defaultdict(float)
+        self._small, self._large = asyncio.Semaphore(16), asyncio.Semaphore(downloads)
+        self._hold: dict[str, float] = defaultdict(
+            float
+        )  # a host that said "slow down" is left alone until then
+        self.requests = 0
+        self.client = httpx.AsyncClient(
+            http2=transport is None,
+            transport=transport,
+            verify=ssl.create_default_context(),
+            follow_redirects=True,
+            timeout=httpx.Timeout(60, pool=None),
+            headers={
+                "User-Agent": f"castorwheel/0.1 ({contact})" if contact else "castorwheel/0.1",
+                "Accept-Encoding": "gzip",
+            },
+        )
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.client.aclose()
+
+    async def _turn(self, url: str) -> None:
+        """Wait for this request's turn at its host, and for any pause the host asked for."""
+        host, now = urlsplit(url).netloc, time.monotonic()
+        at = max(now, self._next[host])
+        self._next[host] = at + self.gap
+        self.requests += 1
+        await asyncio.sleep(at - now)
+        while (wait := self._hold[host] - time.monotonic()) > 0:
+            await asyncio.sleep(wait)
+            # leaving the pause one at a time, at the usual spacing
+            now = time.monotonic()
+            at = max(now, self._next[host])
+            self._next[host] = at + self.gap
+            await asyncio.sleep(at - now)
+
+    def _pause(self, url: str, seconds: float) -> None:
+        """The host said when to come back: every request to it waits until then."""
+        host, seconds = urlsplit(url).netloc, min(seconds, 300)
+        if self._hold[host] <= time.monotonic():
+            LOG.warning("%s asked for a pause of %.0f seconds", host, seconds)
+        self._hold[host] = time.monotonic() + seconds
+
+    async def _request(
+        self, method: str, url: str, headers: dict[str, str] | None = None
+    ) -> httpx.Response:
+        problem = ""
+        async with self._small:
+            for attempt in range(6):
+                await self._turn(url)
+                try:
+                    r = await self.client.request(method, url, headers=headers)
+                except httpx.TransportError as e:
+                    problem = repr(e)
+                else:
+                    if r.status_code not in RETRY:
+                        return r
+                    problem = f"HTTP {r.status_code}"
+                    if (
+                        wait := retry_after(r.headers.get("retry-after", ""), time.time())
+                    ) is not None:
+                        self._pause(url, wait)
+                        continue
+                await asyncio.sleep(self.backoff * 2**attempt)
+        raise FetchError(f"{url}: {problem}")
+
+    def _slot(self, kind: str, url: str) -> Path:
+        name = hashlib.sha256(url.encode()).hexdigest()
+        return self.cache / kind / name[:2] / name
+
+    async def page(self, url: str, accept: str) -> Reply:
+        """A project page: reused while fresh, then revalidated with its ETag."""
+        slot = self._slot("pages", url)
+        head: dict[str, str | int | None] = {}
+        body = b""
+        if (cached := await aread(slot)) is not None:
+            first, _, body = cached.partition(b"\n")
+            head = json.loads(first)
+            if time.time() - slot.stat().st_mtime < FRESH:
+                return Reply(int(head["status"] or 0), str(head["type"]), str(head["url"]), body)
+        headers = {"Accept": accept} | (
+            {"If-None-Match": str(head["etag"])} if head.get("etag") else {}
+        )
+        r = await self._request("GET", url, headers)
+        if r.status_code == 304:
+            slot.touch()
+            return Reply(int(head["status"] or 0), str(head["type"]), str(head["url"]), body)
+        if r.status_code not in (200, 404, 403, 410):
+            raise FetchError(f"{url}: HTTP {r.status_code}")
+        head = {
+            "status": r.status_code,
+            "type": r.headers.get("content-type", ""),
+            "url": str(r.url),
+            "etag": r.headers.get("etag"),
+        }
+        await awrite(slot, json.dumps(head).encode() + b"\n" + r.content)
+        slot.touch()
+        return Reply(r.status_code, str(head["type"]), str(r.url), r.content)
+
+    async def constant(self, url: str, sha256: str | None = None) -> bytes | None:
+        """Something that never changes at its address, such as a metadata file.
+
+        None when absent or not as advertised.
+        """
+        slot = self._slot("constant", url)
+        if (cached := await aread(slot)) is not None:
+            return cached
+        r = await self._request("GET", url)
+        if r.status_code != 200 or (sha256 and hashlib.sha256(r.content).hexdigest() != sha256):
+            return None
+        await awrite(slot, r.content)
+        return r.content
+
+    async def size(self, url: str) -> int | None:
+        slot = self._slot("size", url)
+        if (cached := await aread(slot)) is not None:
+            return int(cached)
+        r = await self._request("HEAD", url, {"Accept-Encoding": "identity"})
+        if r.status_code != 200 or "content-length" not in r.headers:
+            return None
+        await awrite(slot, r.headers["content-length"].encode())
+        return int(r.headers["content-length"])
+
+    async def span(self, url: str, start: int, stop: int) -> bytes:
+        r = await self._request(
+            "GET", url, {"Range": f"bytes={start}-{stop - 1}", "Accept-Encoding": "identity"}
+        )
+        if r.status_code != 206:
+            raise FetchError(f"{url}: no byte ranges (HTTP {r.status_code})")
+        return r.content
+
+    async def download(self, url: str, sha256: str | None) -> tuple[Path, str, int]:
+        """Fetch a file into the cache, continuing where a dropped connection stopped.
+
+        Returns (path, sha256, size). An advertised hash must match.
+        """
+        dest = self._slot("incoming", url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part = dest.with_suffix(".part")
+        async with self._large:
+            part.unlink(missing_ok=True)
+            digest, done, failures = hashlib.sha256(), 0, 0
+            async with aiofiles.open(part, "wb") as out:
+                while True:
+                    await self._turn(url)
+                    headers = {"Accept-Encoding": "identity"} | (
+                        {"Range": f"bytes={done}-"} if done else {}
+                    )
+                    problem, before = "", done
+                    try:
+                        async with self.client.stream("GET", url, headers=headers) as r:
+                            if done and r.status_code == 200:  # no resuming here: start over
+                                await out.seek(0)
+                                await out.truncate()
+                                digest, done = hashlib.sha256(), 0
+                            if r.status_code in (200, 206):
+                                async for chunk in r.aiter_bytes(1 << 20):
+                                    await out.write(chunk)
+                                    digest.update(chunk)
+                                    done += len(chunk)
+                                # on disk before any page can name it
+                                await out.flush()
+                                await asyncio.to_thread(os.fsync, out.fileno())
+                                break
+                            problem = f"HTTP {r.status_code}"
+                            if r.status_code not in RETRY:
+                                raise FetchError(f"{url}: {problem}")
+                            if (
+                                wait := retry_after(r.headers.get("retry-after", ""), time.time())
+                            ) is not None:
+                                self._pause(url, wait)
+                    except httpx.TransportError as e:
+                        problem = repr(e)
+                    failures = 1 if done > before else failures + 1
+                    if failures > 5:
+                        raise FetchError(f"{url}: {problem}")
+                    await asyncio.sleep(self.backoff * 2**failures)
+        if sha256 and digest.hexdigest() != sha256:
+            part.unlink()
+            raise FetchError(f"{url}: the content does not match its advertised hash")
+        part.replace(dest)
+        return dest, digest.hexdigest(), done

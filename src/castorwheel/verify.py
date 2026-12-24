@@ -1,0 +1,172 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+"""Check a finished mirror from a client's point of view, using uv against the directory itself.
+
+Every configured requirement is checked on every target, exactly as written. A requirement the
+mirror cannot satisfy for a target is a failure, named by requirement and target. The one
+exception is a requirement the upstream index itself could not serve at the last sync, such as
+a Linux-only package on Windows: that is reported as skipped.
+"""
+
+import asyncio
+import os
+import shutil
+from dataclasses import dataclass
+
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+from packaging.version import Version
+
+from castorwheel.config import Config
+from castorwheel.dists import parse_metadata
+from castorwheel.pages import File
+from castorwheel.store import Store
+from castorwheel.targets import Target
+from castorwheel.walk import file_version, fits, wanted_on
+
+NOTHING = "nothing in the mirror satisfies it for this target"
+UPSTREAM = "the upstream index had nothing for this target at the last sync"
+
+
+@dataclass
+class Case:
+    upstream: str
+    requirement: str
+    target: Target
+    problem: str | None = None
+    skipped: str | None = None
+
+
+def _mirrored(store: Store, name: str) -> dict[Version, list[tuple[File, str]]]:
+    """Files of a project the mirror serves, by version, each with its hash."""
+    out: dict[Version, list[tuple[File, str]]] = {}
+    for e in store.entries(name):
+        f = File(
+            e["filename"],
+            e["url"],
+            e["hashes"],
+            e["size"],
+            e.get("requires-python"),
+            e["yanked"],
+            e["core-metadata"],
+        )
+        if (version := file_version(f)) and not f.yanked:
+            out.setdefault(version, []).append((f, e["hashes"]["sha256"]))
+    return out
+
+
+def _extras(store: Store, files: list[tuple[File, str]], skip: frozenset[str]) -> list[str]:
+    """The extras these wheels declare, together: wheels of one release can differ."""
+    declared: set[str] = set()
+    for f, sha in files:
+        if f.is_wheel:
+            data = store.path(sha, f.filename + ".metadata").read_bytes()
+            declared |= set(parse_metadata(data).extras)
+    return sorted(e for e in declared if canonicalize_name(e) not in skip)
+
+
+def _unmarked(requirement: str) -> str:
+    """A requirement without its marker, for uv.
+
+    `cases` has already decided that the requirement applies to the target. uv would decide
+    again for the first patch release of that Python alone, and resolve nothing for a marker
+    such as `python_full_version >= "3.12.1"`.
+    """
+    r = Requirement(requirement)
+    r.marker = None
+    return str(r)
+
+
+def cases(config: Config, versions: bool = False) -> list[Case]:
+    """What to check: each configured requirement on each target, then each extra.
+
+    The requirement itself is handed to uv as written, so uv picks the version a client would.
+    Extras are checked on the newest version the target can install. With `versions`, every
+    mirrored version the requirement accepts is checked too, on each target that can install it.
+    """
+    out = []
+    for u in config.upstreams:
+        store = Store(config.mirror, u.name)
+        unavailable = store.unavailable()
+        for text in u.packages:
+            r = Requirement(text)
+            name = canonicalize_name(r.name)
+            accepted = {
+                version: files
+                for version, files in _mirrored(store, name).items()
+                if r.specifier.contains(version, prereleases=True)
+            }
+            for t in config.targets:
+                if not wanted_on(r, t):
+                    continue
+                usable = sorted(
+                    version
+                    for version, files in accepted.items()
+                    if any(fits(f, [t]) for f, _ in files)
+                )
+                if not usable and str(t) in unavailable.get(text, []):
+                    out.append(Case(u.name, text, t, skipped=UPSTREAM))
+                    continue
+                if not usable:
+                    out.append(Case(u.name, text, t, problem=NOTHING))
+                    continue
+                out.append(Case(u.name, text, t))
+                finals = [v for v in usable if not v.is_prerelease] or usable
+                for version in usable if versions else finals[-1:]:
+                    installable = [x for x in accepted[version] if fits(x[0], [t])]
+                    extras = _extras(store, installable, config.skip_extras)
+                    pins = [f"{name}=={version}"] if versions else []
+                    pins += [f"{name}[{x}]=={version}" for x in extras]
+                    out += [Case(u.name, pin, t) for pin in pins]
+    return out
+
+
+async def resolve(config: Config, *, versions: bool = False, jobs: int = 4) -> list[Case]:
+    """Run every case through uv, with the mirror directory as its only index."""
+    todo = cases(config, versions)
+    if not any(c.problem is None and c.skipped is None for c in todo):
+        return todo
+    uv = shutil.which("uv")
+    if uv is None:
+        raise RuntimeError("`verify --resolve` needs uv on the PATH")
+    default = next(u.name for u in config.upstreams if not u.owns)
+    url = {
+        u.name: (Store(config.mirror, u.name).live / "simple").resolve().as_uri()
+        for u in config.upstreams
+    }
+    env = {k: v for k, v in os.environ.items() if not k.startswith("UV_")}
+    env["UV_CACHE_DIR"] = str((config.state / "uv").resolve())
+    gate = asyncio.Semaphore(jobs)
+
+    async def run(case: Case) -> None:
+        indexes = ["--default-index", url[default]]
+        if case.upstream != default:
+            indexes += ["--index", url[case.upstream]]
+        async with gate:
+            process = await asyncio.create_subprocess_exec(
+                uv,
+                "pip",
+                "compile",
+                "-",
+                "-q",
+                "--no-config",
+                "--no-header",
+                "--no-python-downloads",
+                "--python-version",
+                case.target.python,
+                "--python-platform",
+                case.target.platform.uv_name,
+                *indexes,
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, err = await process.communicate(_unmarked(case.requirement).encode())
+        if process.returncode:
+            case.problem = " ".join(err.decode("utf-8", "replace").split())
+
+    await asyncio.gather(*(run(c) for c in todo if c.problem is None and c.skipped is None))
+    return todo

@@ -1,0 +1,234 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+"""The command line: options in, one command run, an exit status out.
+
+What a command does lives in `sync` and `verify`, and how its outcome reads lives in `report`.
+"""
+
+import asyncio
+import contextlib
+import json
+import tomllib
+from collections.abc import Callable, Coroutine, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, Any
+
+import typer
+from typer import rich_utils
+
+from castorwheel import report
+from castorwheel.config import Config, ConfigError, load
+from castorwheel.net import FetchError, Net
+from castorwheel.output import LOG, SYSLOG_SOCKET, Out, setup_logging
+from castorwheel.pages import PageError
+from castorwheel.store import Store
+from castorwheel.sync import Mirror
+from castorwheel.verify import resolve
+
+EXPECTED = (
+    ConfigError,
+    FetchError,
+    PageError,
+    FileNotFoundError,
+    tomllib.TOMLDecodeError,
+    ValueError,
+    RuntimeError,
+)
+STOPPED = (
+    "stopped. The index switches over only at the very end, so the mirror serves what it "
+    "served before. Finished downloads are kept for the next run"
+)
+
+# typer styles its help and usage errors as for a terminal whenever GITHUB_ACTIONS or PY_COLORS
+# is set. This tool styles only what a person at a terminal will read, so that choice goes back
+# to rich, which looks at the stream. Setting FORCE_COLOR still asks rich for styling anywhere.
+rich_utils.FORCE_TERMINAL = None
+
+app = typer.Typer(
+    name="castorwheel",
+    help="Mirror chosen Python packages, and everything they need, into a plain directory.",
+    add_completion=False,
+    no_args_is_help=True,
+    pretty_exceptions_enable=False,
+)
+
+All = Annotated[bool, typer.Option("--all", help="Do not shorten lists.")]
+
+
+@dataclass
+class Session:
+    config: Path
+    out: Out
+
+
+@contextlib.contextmanager
+def only_run(state: Path) -> Iterator[None]:
+    """Two runs sharing one state directory would write over each other's downloads."""
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "lock").open("w") as handle:
+        try:
+            import fcntl
+        except ImportError:  # Windows: rely on the person
+            yield
+            return
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ConfigError(f"another plan or sync is using {state}") from None
+        yield
+
+
+def open_net(config: Config) -> Net:
+    return Net(config.state / "cache", config.rate, config.downloads, contact=config.contact)
+
+
+def _run(
+    ctx: typer.Context, work: Callable[[Config, Out], Coroutine[Any, Any, int]], *, lock: bool
+) -> None:
+    """Load the configuration, run one command, and leave with its exit status."""
+    session: Session = ctx.obj
+    try:
+        config = load(session.config)
+        with only_run(config.state) if lock else contextlib.nullcontext():
+            status = asyncio.run(work(config, session.out))
+    except EXPECTED as e:
+        LOG.error("%s", e)
+        raise typer.Exit(1) from None
+    except KeyboardInterrupt:
+        LOG.error(STOPPED)
+        raise typer.Exit(130) from None
+    raise typer.Exit(status)
+
+
+@app.callback()
+def main(
+    ctx: typer.Context,
+    config: Annotated[Path, typer.Option("--config", "-c", help="The configuration file.")] = Path(
+        "castorwheel.toml"
+    ),
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Log more.")] = False,
+    quiet: Annotated[
+        bool, typer.Option("--quiet", "-q", help="Log only warnings and errors.")
+    ] = False,
+    plain: Annotated[
+        bool, typer.Option("--plain", help="No colour or styling, even on a terminal.")
+    ] = False,
+    syslog: Annotated[
+        bool, typer.Option("--syslog", help="Send the log to the system log, not the terminal.")
+    ] = False,
+) -> None:
+    try:
+        setup_logging(
+            verbose=verbose, quiet=quiet, plain=plain, syslog=SYSLOG_SOCKET if syslog else None
+        )
+    except RuntimeError as e:
+        typer.echo(f"castorwheel: {e}", err=True)
+        raise typer.Exit(1) from None
+    ctx.obj = Session(config, Out(plain=plain))
+
+
+@app.command()
+def plan(
+    ctx: typer.Context,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the plan as JSON.")] = False,
+    everything: All = False,
+) -> None:
+    """Show what a sync would add, and why. The mirror is not touched."""
+
+    async def work(config: Config, out: Out) -> int:
+        async with open_net(config) as net:
+            mirror = Mirror(config, net)
+            LOG.info("Reading indexes and metadata")
+            walk = await mirror.explore()
+            pending = await mirror.pending()
+            new = mirror.new_projects()
+            requests = net.requests
+        if as_json:
+            out.stream.write(json.dumps(report.plan_data(walk, pending, new), indent=1) + "\n")
+        else:
+            limit = 10**9 if everything else report.SHORT
+            report.show_plan(out, walk, pending, new, requests, limit)
+        return 0
+
+    _run(ctx, work, lock=True)
+
+
+@app.command()
+def sync(
+    ctx: typer.Context,
+    partial: Annotated[
+        bool,
+        typer.Option(
+            "--partial", help="Switch even if some files could not be fetched, without them."
+        ),
+    ] = False,
+    everything: All = False,
+) -> None:
+    """Download what is missing, then switch the whole index over in one step."""
+
+    async def work(config: Config, out: Out) -> int:
+        async with open_net(config) as net:
+            mirror = Mirror(config, net)
+            LOG.info("Reading indexes and metadata")
+            walk = await mirror.explore()
+            LOG.info("Fetching files for %d projects", len(walk.projects))
+            outcome = await mirror.publish(partial=partial)
+        report.show_sync(out, walk, outcome, 10**9 if everything else report.SHORT)
+        if outcome.failed:
+            LOG.error("%d files could not be fetched", len(outcome.failed))
+            if not outcome.switched:
+                LOG.error(
+                    "Nothing was switched: the mirror still serves %s. Run sync again, or use "
+                    "--partial to switch without those files",
+                    f"generation {outcome.generation}" if outcome.generation else "nothing",
+                )
+        return 1 if outcome.failed else 0
+
+    _run(ctx, work, lock=True)
+
+
+@app.command()
+def verify(
+    ctx: typer.Context,
+    hashes: Annotated[
+        bool, typer.Option("--hashes", help="Read every file and check its hash.")
+    ] = False,
+    with_uv: Annotated[
+        bool,
+        typer.Option(
+            "--resolve", help="Have uv resolve every configured requirement on every target."
+        ),
+    ] = False,
+    every_version: Annotated[
+        bool,
+        typer.Option("--every-version", help="With --resolve: each mirrored version as well."),
+    ] = False,
+    strict: Annotated[
+        bool, typer.Option("--strict", help="With --resolve: count what was skipped as failed.")
+    ] = False,
+    everything: All = False,
+) -> None:
+    """Check the mirror: its files, and with --resolve what a client can install from it."""
+
+    async def work(config: Config, out: Out) -> int:
+        limit = 10**9 if everything else report.SHORT
+        problems = 0
+        for u in config.upstreams:
+            store = Store(config.mirror, u.name)
+            count, bad = await asyncio.to_thread(store.check, hashes=hashes)
+            report.show_files(out, u.name, count, bad, limit)
+            problems += len(bad)
+        if with_uv:
+            results = await resolve(config, versions=every_version)
+            report.show_resolution(out, results, limit)
+            problems += sum(1 for c in results if c.problem or (strict and c.skipped))
+        return 1 if problems else 0
+
+    _run(ctx, work, lock=False)
+
+
+if __name__ == "__main__":
+    app()

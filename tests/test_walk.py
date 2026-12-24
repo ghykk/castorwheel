@@ -1,0 +1,362 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+"""The rules for what gets mirrored.
+
+Plain values in and out: nothing here touches a network or a disk.
+"""
+
+from datetime import date
+
+import pytest
+
+from castorwheel.dists import Info
+from castorwheel.pages import File, Page
+from castorwheel.targets import build, supported
+from castorwheel.walk import Key, Upstream, Walk, WantPage, fits
+
+LINUX = build(["3.12", "3.13"], ["ubuntu-24.04-x86_64"])
+
+
+def run(packages, index, targets=LINUX, extra_upstreams=(), flip=False, **options):
+    """index: {upstream: {project: {version or filename: Info}}}.
+
+    A bare version means a pure Python wheel.
+    """
+    index = index if "pypi" in index else {"pypi": index}
+
+    def files(project, versions):
+        return {
+            (
+                v
+                if v.endswith((".whl", ".tar.gz"))
+                else f"{project.replace('-', '_')}-{v}-py3-none-any.whl"
+            ): i
+            for v, i in versions.items()
+        }
+
+    walk = Walk(
+        targets, [Upstream("pypi", "https://p/", tuple(packages)), *extra_upstreams], **options
+    )
+    while questions := list(walk.questions()):
+        for q in reversed(questions) if flip else questions:
+            known = index[q.key.upstream].get(q.key.name)
+            if isinstance(q, WantPage):
+                walk.feed_page(
+                    q.key,
+                    Page(q.key.name, [File(n, f"https://f/{n}") for n in files(q.key.name, known)])
+                    if known
+                    else None,
+                )
+            else:
+                walk.feed_info(q.key, q.filename, files(q.key.name, known)[q.filename])
+    return walk
+
+
+def kept(walk, name, upstream="pypi"):
+    p = walk.projects.get(Key(upstream, name))
+    return [str(v) for v in sorted(p.kept)] if p else None
+
+
+def test_dependency_is_mirrored_from_the_oldest_version_anyone_accepts_upwards():
+    walk = run(
+        ["a", "b"],
+        {
+            "a": {"1": Info(["lib>=3"])},
+            "b": {"1": Info(["lib>=2,<4"])},
+            "lib": {"1": Info(), "2": Info(), "3": Info(), "4": Info()},
+        },
+    )
+    assert kept(walk, "lib") == ["2", "3", "4"]
+
+
+def test_lowest_version_drops_when_a_later_find_needs_older():
+    walk = run(
+        ["a"],
+        {
+            "a": {"1": Info(["lib>=3", "deep"])},
+            "deep": {"1": Info(["lib==1"])},
+            "lib": {"1": Info(["old-only"]), "2": Info(), "3": Info()},
+            "old-only": {"5": Info()},
+        },
+    )
+    assert kept(walk, "lib") == ["1", "2", "3"]
+    assert kept(walk, "old-only") == ["5"]
+
+
+def test_a_requirement_without_a_lower_limit_settles_for_what_others_need():
+    index = {
+        "a": {"1": Info(["lib", "lib!=4"])},
+        "b": {"1": Info(["c"])},
+        "c": {"1": Info(["lib>=3"])},
+        "lib": {str(v): Info() for v in range(1, 6)},
+    }
+    assert kept(run(["a", "b"], index), "lib") == ["3", "4", "5"]
+    assert kept(run(["a"], index), "lib") == ["1", "2", "3", "4", "5"]  # nobody states a limit
+
+
+def test_an_upper_limit_that_nothing_kept_satisfies_still_counts():
+    walk = run(
+        ["a"], {"a": {"1": Info(["lib>=3", "lib<2"])}, "lib": {str(v): Info() for v in range(1, 5)}}
+    )
+    assert kept(walk, "lib") == ["1", "2", "3", "4"] and not walk.gaps()
+
+
+def test_releases_that_would_have_to_be_compiled_are_passed_over_unless_needed():
+    lib = {"lib-1.tar.gz": Info(), "lib-2-py3-none-any.whl": Info(), "lib-3.tar.gz": Info()}
+    index = {"a": {"1": Info(["lib>=0"])}, "b": {"1": Info(["lib==1"])}, "lib": lib}
+    assert kept(run(["a"], index, build_tools=False), "lib") == ["2", "3"]
+    assert kept(run(["a", "b"], index, build_tools=False), "lib") == ["1", "2", "3"]
+    assert kept(run(["lib"], index, build_tools=False), "lib") == [
+        "1",
+        "2",
+        "3",
+    ]  # named: from the very first
+
+
+def test_the_result_does_not_depend_on_the_order_of_answers():
+    index = {
+        "a": {"1": Info(["b", "c<9", "d>=2"]), "2": Info(["c>=5"])},
+        "b": {str(v): Info([f"d>={v}", "c"]) for v in range(1, 9)},
+        "c": {str(v): Info(["d"]) for v in range(1, 9)},
+        "d": {str(v): Info(["b>=4"]) for v in range(1, 9)},
+    }
+    seen = set()
+    for flip in (False, True):
+        walk = run(["a"], index, flip=flip)
+        seen.add(str({str(k): kept(walk, k.name) for k in sorted(walk.projects, key=str)}))
+    assert len(seen) == 1
+
+
+def test_old_versions_of_named_packages_are_neither_kept_nor_followed():
+    walk = run(
+        ["a>=2"],
+        {
+            "a": {"1": Info(["relic"]), "2": Info(["lib"])},
+            "lib": {"1": Info()},
+            "relic": {"1": Info()},
+        },
+    )
+    assert kept(walk, "a") == ["2"]
+    assert kept(walk, "relic") is None
+
+
+def test_a_minimum_is_never_lowered_by_a_dependency_and_the_gap_is_reported():
+    walk = run(
+        ["torch>=2", "old"], {"torch": {"1": Info(), "2": Info()}, "old": {"1": Info(["torch<2"])}}
+    )
+    assert kept(walk, "torch") == ["2"]
+    assert [(str(k), spec) for k, spec, _ in walk.gaps()] == [("pypi/torch", "<2")]
+
+
+def test_a_named_package_the_index_does_not_have_yet_is_reported_and_the_rest_goes_on():
+    walk = run(["torch>=2", "audio>=2"], {"torch": {"2": Info()}, "audio": {"1": Info()}})
+    assert kept(walk, "torch") == ["2"] and not kept(walk, "audio")
+    assert [(str(k), spec, why) for k, spec, why in walk.gaps()] == [
+        ("pypi/audio", ">=2", "the configuration")
+    ]
+
+
+def test_minimums_apply_to_packages_that_are_not_named():
+    walk = run(
+        ["a"],
+        {
+            "a": {"1": Info(["lib"])},
+            "lib": {"1": Info(["relic"]), "2": Info()},
+            "relic": {"1": Info()},
+        },
+        minimums={"Lib": "2"},
+    )
+    assert kept(walk, "lib") == ["2"] and kept(walk, "relic") is None
+
+
+def test_named_packages_bring_every_extra_but_dependencies_only_the_ones_asked_for():
+    walk = run(
+        ["a"],
+        {
+            "a": {"1": Info(["fast; extra == 'speed'", "lib[x]"], ["speed"])},
+            "fast": {"1": Info()},
+            "lib": {"1": Info(["wanted; extra == 'x'", "unwanted; extra == 'y'"], ["x", "y"])},
+            "wanted": {"1": Info()},
+            "unwanted": {"1": Info()},
+        },
+    )
+    assert (
+        kept(walk, "fast") == ["1"]
+        and kept(walk, "wanted") == ["1"]
+        and kept(walk, "unwanted") is None
+    )
+
+
+def test_an_extra_asked_for_later_reopens_requirements_already_seen():
+    walk = run(
+        ["a"],
+        {
+            "a": {"1": Info(["lib", "late"])},
+            "late": {"1": Info(["later"])},
+            "later": {"1": Info(["lib[x]"])},
+            "lib": {"1": Info(["wanted; extra == 'x'"], ["x"])},
+            "wanted": {"1": Info()},
+        },
+    )
+    assert kept(walk, "wanted") == ["1"]
+
+
+def test_an_extra_spelled_differently_still_matches():
+    walk = run(
+        ["a[Fast_Io]"],
+        {"a": {"1": Info(["lib; extra == 'fast-io'"], ["fast_io"])}, "lib": {"1": Info()}},
+    )
+    assert kept(walk, "lib") == ["1"]
+
+
+def test_skipped_extras_are_not_followed():
+    walk = run(
+        ["a"],
+        {"a": {"1": Info(["pytest; extra == 'test'"], ["test"])}, "pytest": {"1": Info()}},
+        skip_extras=frozenset({"test"}),
+    )
+    assert kept(walk, "pytest") is None
+
+
+@pytest.mark.parametrize(
+    "marker, wanted",
+    [
+        ("sys_platform == 'win32'", True),
+        ("sys_platform == 'darwin'", False),
+        ("platform_machine == 'aarch64'", True),
+        ("python_version < '3.12'", False),
+        ("python_full_version <= '3.12.2'", True),
+        ("python_full_version >= '3.12.5'", True),
+        ("implementation_name == 'pypy'", False),
+    ],
+)
+def test_markers_are_judged_against_every_target(marker, wanted):
+    targets = build(["3.12"], ["windows-amd64", "ubuntu-24.04-x86_64", "ubuntu-24.04-aarch64"])
+    walk = run(["a"], {"a": {"1": Info([f"lib; {marker}"])}, "lib": {"1": Info()}}, targets)
+    assert (kept(walk, "lib") is not None) is wanted
+
+
+def test_source_archive_is_kept_only_when_a_target_has_no_wheel():
+    both = {
+        "lib-1-cp312-cp312-manylinux_2_28_x86_64.whl": Info(),
+        "lib-1.tar.gz": Info(build=["hatchling"]),
+    }
+    full = both | {"lib-1-cp313-cp313-manylinux_2_28_x86_64.whl": Info()}
+    index = {"hatchling": {"1": Info()}}
+    partial, complete = run(["lib"], {**index, "lib": both}), run(["lib"], {**index, "lib": full})
+    assert kept(partial, "hatchling") == ["1"]
+    assert kept(complete, "hatchling") is None
+    assert kept(run(["lib"], {**index, "lib": both}, build_tools=False), "hatchling") is None
+
+
+def test_names_owned_by_an_index_are_only_ever_served_from_it():
+    """This stops pip's --extra-index-url from picking PyPI's torch: PyPI's mirror has none."""
+    cu1, cu2 = (
+        Upstream(n, f"https://{n}/", ("torch>=2",), frozenset({"torch", "triton"}))
+        for n in ("cu1", "cu2")
+    )
+    pt = {
+        "torch": {"torch-2-py3-none-any.whl": Info(["triton==1", "numpy"])},
+        "triton": {"1": Info()},
+        "numpy": {"9": Info()},
+    }
+    walk = run(
+        ["trainer"],
+        {
+            "pypi": {
+                "trainer": {"1": Info(["torch"])},
+                "numpy": {"1": Info()},
+                "torch": {"3": Info()},
+            },
+            "cu1": pt,
+            "cu2": pt,
+        },
+        extra_upstreams=(cu1, cu2),
+    )
+    assert {str(k) for k, p in walk.projects.items() if p.kept} == {
+        "pypi/trainer",
+        "pypi/numpy",
+        "cu1/torch",
+        "cu2/torch",
+        "cu1/triton",
+        "cu2/triton",
+    }
+
+
+def test_naming_an_owned_package_under_the_wrong_index_is_an_error():
+    with pytest.raises(ValueError, match="torch is listed under pypi"):
+        run(
+            ["torch"],
+            {"pypi": {}},
+            extra_upstreams=(Upstream("cu1", "https://c/", (), frozenset({"torch"})),),
+        )
+
+
+def test_missing_projects_and_unparsable_requirements_are_reported_not_fatal():
+    walk = run(
+        ["a"], {"a": {"1": Info(["requestes>=0.0.1", "lib (>=1.0", "ok"])}, "ok": {"1": Info()}}
+    )
+    assert [str(k) for k, *_ in walk.gaps()] == ["pypi/requestes"]
+    assert list(walk.invalid) == ["lib (>=1.0"] and kept(walk, "ok") == ["1"]
+
+
+def test_circular_dependencies_end():
+    walk = run(["a"], {"a": {"1": Info(["b"])}, "b": {"1": Info(["a", "b[x]"])}})
+    assert kept(walk, "a") == ["1"] and kept(walk, "b") == ["1"]
+
+
+@pytest.mark.parametrize(
+    "name, platforms",
+    [
+        (
+            "x-1-py3-none-any.whl",
+            {"windows-amd64", "ubuntu-24.04-x86_64", "debian-13-x86_64", "ubuntu-24.04-aarch64"},
+        ),
+        ("x-1-cp38-abi3-win_amd64.whl", {"windows-amd64"}),
+        ("x-1-cp313-cp313-manylinux_2_41_x86_64.whl", {"debian-13-x86_64"}),
+        (
+            "x-1-cp313-cp313-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+            {"ubuntu-24.04-aarch64"},
+        ),
+        ("x-1-cp313-cp313t-manylinux_2_28_x86_64.whl", set()),
+        ("x-1-cp313-cp313-macosx_11_0_arm64.whl", set()),
+        ("x-1-cp312-cp312-win_amd64.whl", set()),
+        ("x-1-cp313-cp313-musllinux_1_2_x86_64.whl", set()),
+        ("x-1-1-cp313-cp313-win_amd64.whl", {"windows-amd64"}),
+    ],
+)
+def test_wheels_are_matched_by_exact_tags(name, platforms):
+    targets = build(
+        ["3.13"],
+        ["windows-amd64", "debian-13-x86_64", "ubuntu-24.04-x86_64", "ubuntu-24.04-aarch64"],
+    )
+    assert {t.platform.name for t in fits(File(name, ""), targets)} == platforms
+
+
+def test_files_for_retired_pythons_are_left_out():
+    assert not fits(File("x-1-py3-none-any.whl", "", requires_python="<3.11"), LINUX)
+    assert fits(File("x-1-py3-none-any.whl", "", requires_python=">=3.13.4"), LINUX)
+    assert fits(File("x-1-py3-none-any.whl", "", requires_python="not a version"), LINUX)
+
+
+def test_platforms_have_names_uv_knows():
+    names = [
+        t.platform.uv_name
+        for t in build(["3.13"], ["windows-amd64", "ubuntu-24.04-aarch64", "ubuntu-26.10-x86_64"])
+    ]
+    assert names == ["x86_64-pc-windows-msvc", "aarch64-manylinux_2_39", "x86_64-manylinux_2_40"]
+
+
+def test_supported_pythons_follow_the_calendar():
+    assert supported(date(2026, 12, 24)) == ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    assert supported(date(2027, 11, 1)) == ["3.12", "3.13", "3.14", "3.15"]
+    assert [t.python for t in build("supported", ["windows-amd64"], date(2026, 10, 1))] == [
+        "3.11",
+        "3.12",
+        "3.13",
+        "3.14",
+    ]
+    with pytest.raises(ValueError, match="supported"):
+        build("3.13", ["windows-amd64"])

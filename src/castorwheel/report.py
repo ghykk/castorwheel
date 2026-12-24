@@ -1,0 +1,159 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+"""Turn the outcome of a command into text or JSON. Nothing here decides or fetches anything."""
+
+from typing import Any
+
+from castorwheel.output import Out
+from castorwheel.pages import File
+from castorwheel.sync import Report
+from castorwheel.verify import Case
+from castorwheel.walk import Key, Walk, WantInfo, file_version
+
+SHORT = 25  # entries of a list shown unless everything is asked for
+
+
+def size(n: int) -> str:
+    return f"{n / 1e9:.2f} GB" if n >= 1e8 else f"{n / 1e6:.1f} MB"
+
+
+def _section(out: Out, title: str, lines: list[str], limit: int, style: str = "bold") -> None:
+    if lines:
+        out.line()
+        out.line(f"{title} ({len(lines)}):", style)
+        for line in lines[:limit]:
+            out.line(f"  {line}")
+        if len(lines) > limit:
+            out.line(f"  ... and {len(lines) - limit} more, listed in full by --all")
+
+
+def notes(walk: Walk) -> dict[str, list[str]]:
+    """Things a person should look at, by heading."""
+    # A source archive's silence only matters when no wheel of the same version speaks for it.
+    silent: dict[str, list[str]] = {}
+    for key, filename in walk.incomplete:
+        p = walk.projects[key]
+        version = file_version(walk.file(WantInfo(key, filename)))
+        if version is not None and not any(f.is_wheel for f in p.kept.get(version, [])):
+            versions = silent.setdefault(str(key), [])
+            if str(version) not in versions:
+                versions.append(str(version))
+    return {
+        "Requirements nothing in the mirror can satisfy": [
+            f"{k}{spec}, needed by {why}" for k, spec, why in walk.gaps()
+        ],
+        "Files whose dependencies could not be read": [
+            f"{k}: {f}: {why}" for k, f, why in walk.unreadable
+        ],
+        "Source-only releases that may need more than they declare": [
+            f"{k}: {', '.join(vs)}" for k, vs in sorted(silent.items())
+        ],
+        "Dependencies written in a form that cannot be parsed": [
+            f"{t}: {e}" for t, e in walk.invalid.items()
+        ],
+    }
+
+
+def _bytes(files: list[File]) -> int:
+    return sum(f.size or 0 for f in files)
+
+
+def plan_data(walk: Walk, pending: dict[Key, list[File]], new: list[Key]) -> dict[str, Any]:
+    """The plan as plain data, for `plan --json`."""
+    projects = {}
+    for p in sorted(walk.projects.values(), key=lambda p: str(p.key)):
+        projects[str(p.key)] = {
+            "why": p.why,
+            "lowest": str(p.floor) if p.floor else None,
+            "lowest-why": p.floor_why,
+            "versions": len(p.kept),
+            "files": sum(map(len, p.kept.values())),
+            "download": _bytes(pending.get(p.key, [])),
+        }
+    return {
+        "projects": projects,
+        "new": [str(k) for k in new],
+        "download-files": sum(map(len, pending.values())),
+        "download-bytes": sum(map(_bytes, pending.values())),
+        "notes": notes(walk),
+    }
+
+
+def show_plan(
+    out: Out, walk: Walk, pending: dict[Key, list[File]], new: list[Key], requests: int, limit: int
+) -> None:
+    rows = []
+    for k in new:
+        p = walk.projects[k]
+        rows.append(
+            (
+                _bytes(pending.get(k, [])),
+                f"{k}  from {p.floor}, set by {p.floor_why} ({len(p.kept)} versions)",
+            )
+        )
+    listed = [f"{size(n):>9}  {text}" for n, text in sorted(rows, reverse=True)]
+    _section(out, "New projects", listed, limit)
+    for title, lines in notes(walk).items():
+        _section(out, title, lines, limit)
+    wanted = sum(len(files) for p in walk.projects.values() for files in p.kept.values())
+    out.line()
+    out.line(
+        f"{len(walk.projects)} projects, {wanted} files wanted. To download: "
+        f"{sum(map(len, pending.values()))} files, {size(sum(map(_bytes, pending.values())))}"
+    )
+    per = {
+        u: sum(_bytes(fs) for k, fs in pending.items() if k.upstream == u) for u in walk.upstreams
+    }
+    if len(per) > 1:
+        out.line("By index: " + ", ".join(f"{u} {size(n)}" for u, n in per.items()))
+    out.line(f"{requests} requests made while planning")
+
+
+def show_sync(out: Out, walk: Walk, report: Report, limit: int) -> None:
+    _section(out, "New projects", report.new_projects, limit)
+    _section(out, "Kept, though no longer upstream", report.withdrawn, limit)
+    for title, lines in notes(walk).items():
+        _section(out, title, lines, limit)
+    _section(out, "FAILED", report.failed, limit, "bold red")
+    out.line()
+    out.line(
+        f"Downloaded {report.downloaded} files, {size(report.bytes)}. "
+        f"Changed {report.pages} project pages. {report.written} files written in the mirror"
+    )
+    if report.switched:
+        out.line(f"Switched to generation {report.generation}")
+    elif report.failed:
+        out.line("Not switched", "bold red")
+    else:
+        out.line(f"Nothing changed: still generation {report.generation}")
+
+
+def show_files(out: Out, upstream: str, count: int, bad: list[str], limit: int) -> None:
+    out.line(f"{upstream}: {count} files checked, {len(bad)} problems")
+    for line in bad[:limit]:
+        out.line(f"  {line}")
+    if len(bad) > limit:
+        out.line(f"  ... and {len(bad) - limit} more, listed in full by --all")
+
+
+def _grouped(cases: list[tuple[Case, str]]) -> list[str]:
+    """One line per requirement and reason, naming the targets it applies to."""
+    groups: dict[tuple[str, str, str], list[str]] = {}
+    for c, why in cases:
+        groups.setdefault((c.upstream, c.requirement, why), []).append(str(c.target))
+    return [
+        f"{upstream}: {requirement} for {', '.join(targets)}: {why}"
+        for (upstream, requirement, why), targets in groups.items()
+    ]
+
+
+def show_resolution(out: Out, results: list[Case], limit: int) -> None:
+    failed = [(c, c.problem) for c in results if c.problem]
+    skipped = [(c, c.skipped) for c in results if c.skipped]
+    out.line(
+        f"uv: {len(results) - len(skipped)} checks, {len(failed)} failed, {len(skipped)} skipped"
+    )
+    _section(out, "Skipped", _grouped(skipped), limit)
+    _section(out, "FAILED", _grouped(failed), limit, "bold red")

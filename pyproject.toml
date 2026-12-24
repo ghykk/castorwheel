@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+[project]
+name = "castorwheel"
+version = "0.1.0"
+description = "Mirror chosen Python packages and all they need into a plain directory"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSES/MIT.txt"]
+dependencies = [
+    "aiofiles>=24.1",
+    "httpx[http2]>=0.27",
+    "packaging>=24.2",
+    "rich>=13.7",
+    "typer>=0.15",
+]
+
+[project.scripts]
+castorwheel = "castorwheel.cli:app"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.14",
+    "pytest>=8",
+    "reuse>=6",
+    "ruff>=0.9",
+    "types-aiofiles>=24.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "TID"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
