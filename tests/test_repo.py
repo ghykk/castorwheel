@@ -4,11 +4,21 @@
 
 """The repository's own automation: what CI runs must not change unless a commit changes it."""
 
+import os
 import re
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
+import pytest
+from fake import wheel
 from packaging.specifiers import SpecifierSet
+from test_mirror import config, pypi, sync
+from typer.testing import CliRunner
+
+from castorwheel import cli
+from castorwheel.store import Busy, generation
 
 ROOT = Path(__file__).parent.parent
 CI = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -35,3 +45,120 @@ def test_every_job_installs_the_same_uv_and_says_which():
 def test_the_workflow_can_only_read_the_repository():
     assert re.findall(r"^permissions:\n((?:  .+\n)+)", CI, re.M) == ["  contents: read\n"]
     assert "persist-credentials: false" in CI and "pull_request_target" not in CI
+
+
+GUIDE = (ROOT / "docs/air-gap-transfer.md").read_text()
+TOOLS = ("bash", "rsync", "flock", "sha256sum", "cmp")
+needs_tools = pytest.mark.skipif(
+    any(shutil.which(tool) is None for tool in TOOLS), reason=f"needs {', '.join(TOOLS)}"
+)
+
+
+@pytest.fixture
+def site(tmp_path):
+    """Both sides of an air gap in one directory, with the guide's own `manifest` function."""
+    function = re.search(r"```sh\n(manifest\(\) \{.*?\n\})\n```", GUIDE, re.S).group(1)
+
+    def sh(script):
+        done = subprocess.run(
+            ["bash", "-c", f"{function}\n{script}"], cwd=tmp_path, capture_output=True, text=True
+        )
+        return done.returncode, done.stdout + done.stderr
+
+    def verify(staged):
+        toml = (tmp_path / "castorwheel.toml").read_text()
+        (tmp_path / "import.toml").write_text(f'mirror = "{staged}"\n' + toml)
+        return CliRunner().invoke(
+            cli.app, ["-c", str(tmp_path / "import.toml"), "verify", "--hashes"]
+        )
+
+    sh.verify = verify
+    return sh
+
+
+def export(cfg, index):
+    for page in (cfg.state / "cache" / "pages").rglob("*"):
+        os.utime(page, (0, 0))
+    sync(cfg, index)
+    return generation(cfg.mirror)
+
+
+@needs_tools
+def test_the_transfer_guide_works_as_written(tmp_path, site):
+    for command in ("flock /srv/mirror/.lock rsync -a --delete", "cp -al ", "| cmp - mirror-"):
+        assert command in GUIDE  # what is run below is what the guide tells an operator to run
+    cfg, index = config(tmp_path), pypi()
+
+    # a first import
+    assert export(cfg, index) == "000001"
+    carry = "flock mirror/.lock rsync -a --delete mirror/ transfer/"
+    assert site(f"{carry} && manifest transfer none > first.manifest") == (0, "")
+    assert site("head -n 3 first.manifest")[1].splitlines() == [
+        "generation 000001",
+        "base none",
+        "link ./current -> generations/000001",
+    ]
+    assert ".lock" not in (tmp_path / "first.manifest").read_text()
+    assert site("mkdir imports && rsync -a transfer/ imports/000001/")[0] == 0
+    assert site("manifest imports/000001 none | cmp - first.manifest") == (0, "")
+    assert site.verify(tmp_path / "imports/000001").exit_code == 0
+
+    # an update, staged from hard links to the import in use, which must not change
+    index.add("lib", wheel("lib", "4.0"))
+    assert export(cfg, index) == "000002"
+    assert site(f"{carry} && manifest transfer 000001 > second.manifest") == (0, "")
+    assert site("head -n 2 second.manifest")[1] == "generation 000002\nbase 000001\n"
+    stage = "cp -al imports/000001 imports/000002 && rsync -a --delete transfer/ imports/000002/"
+    assert site(stage)[0] == 0
+    assert site("manifest imports/000002 000001 | cmp - second.manifest") == (0, "")
+    assert site.verify(tmp_path / "imports/000002").exit_code == 0
+    assert site("manifest imports/000001 none | cmp - first.manifest") == (0, "")
+
+
+@needs_tools
+@pytest.mark.parametrize("damage", ["pages lost", "file changed", "file added"])
+def test_the_checks_in_the_transfer_guide_catch_a_copy_that_is_not_what_was_signed(
+    tmp_path, site, damage
+):
+    cfg = config(tmp_path)
+    export(cfg, pypi())
+    site("rsync -a mirror/ transfer/ && manifest transfer none > signed.manifest")
+    staged = tmp_path / "staged"
+    assert site("rsync -a transfer/ staged/")[0] == 0
+    if damage == "pages lost":
+        shutil.rmtree(staged / "generations/000001/pypi/simple/lib")
+    elif damage == "file changed":
+        wheel_file = next((staged / "pypi/files").rglob("lib-3.0-*.whl"))
+        wheel_file.write_bytes(wheel_file.read_bytes()[:-1] + b"?")
+    else:
+        (staged / "pypi/files/extra.whl").write_bytes(b"not part of what was approved")
+    status, said = site("manifest staged none | cmp - signed.manifest")
+    assert status == 1 and "signed.manifest" in said
+    result = site.verify(staged)
+    if damage == "pages lost":
+        assert result.exit_code == 1 and "the index lists lib" in result.stdout
+    elif damage == "file changed":
+        assert result.exit_code == 1 and "has the wrong hash" in result.stdout
+    else:  # a file no page names is no fault of the index: only the manifest can know
+        assert result.exit_code == 0
+
+
+@needs_tools
+def test_a_copy_made_under_the_lock_keeps_a_sync_out(tmp_path):
+    cfg = config(tmp_path)
+    sync(cfg, pypi())
+    lock = str(cfg.mirror / ".lock")
+    held = subprocess.Popen(
+        ["flock", lock, "sh", "-c", "echo held; read wait"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert held.stdout.readline() == "held\n"
+        with pytest.raises(Busy, match="another sync is writing"):
+            sync(cfg, pypi())
+    finally:
+        held.communicate("\n", timeout=20)
+    assert subprocess.run(["flock", "-n", lock, "true"]).returncode == 0
+    sync(cfg, pypi())

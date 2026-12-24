@@ -140,6 +140,8 @@ What follows from that:
 - A sync that finds nothing new makes no generation and writes nothing.
 - Any snapshot of the directory is a consistent index. To be sure it also holds everything you configured, take it after `castorwheel sync` exits 0 and `castorwheel verify --resolve` passes.
 
+To carry the mirror across an air gap and know that what arrived is the generation someone approved, see [docs/air-gap-transfer.md](docs/air-gap-transfer.md). It is an optional recipe that signs a list of the mirror's contents with your own signing tool and checks it, with `verify --hashes`, before the receiving side switches.
+
 `keep-generations` sets how many generations stay on disk, 2 unless you say otherwise. A generation is only pages, a few megabytes even for a large mirror.
 
 Two things to know. The directory needs a file system with symbolic links, and copies of it must keep them, as `zfs send` and `rsync -a` do. And the switch is atomic on disk, but a client that is in the middle of an install makes several requests, and those that arrive after the switch get the new pages. Nothing it is told about will be missing, because files are never removed. A client that must see one generation from start to finish can use `http://mirror.example/generations/000042/pypi/simple/` if you serve the whole directory.
