@@ -26,6 +26,61 @@ def outcome(cfg, **options):
     }
 
 
+def two_builds(tmp_path, a, b, needs="torch>=2"):
+    """`trainer` on PyPI needs torch, which two builds own. Each build serves what it is given."""
+    main = Index("pypi.test")
+    main.add("trainer", wheel("trainer", "1", [needs]))
+    indexes = [main]
+    more = ""
+    for name, torch in (("a", a), ("b", b)):
+        more += f'[upstream.{name}]\nurl = "https://{name}.test/simple/"\n'
+        more += 'packages = ["torch"]\nowns = ["torch"]\n'
+        indexes.append(Index(f"{name}.test"))
+        indexes[-1].add("torch", *torch)
+    cfg = config(tmp_path, '"trainer"', more)
+    sync(cfg, *indexes)
+    return cfg
+
+
+@needs_uv
+def test_a_dependency_is_looked_for_on_the_index_that_owns_it(tmp_path):
+    cfg = two_builds(tmp_path, [wheel("torch", "2")], [wheel("torch", "2"), wheel("torch", "3")])
+    results = asyncio.run(resolve(cfg))  # trainer, and torch on each build, on four targets
+    assert len(results) == 12 and not any(c.problem or c.skipped for c in results)
+
+
+@needs_uv
+def test_a_build_that_cannot_meet_the_dependency_is_named(tmp_path):
+    cfg = two_builds(tmp_path, [wheel("torch", "2")], [wheel("torch", "1")])
+    failed = [c for c in asyncio.run(resolve(cfg)) if c.problem]
+    assert [(c.upstream, c.requirement) for c in failed] == [("pypi", "trainer")] * 4
+    for c in failed:  # with `a` it resolves, and that build is not blamed
+        assert c.problem.startswith("with b: ") and "torch" in c.problem
+
+
+@needs_uv
+def test_one_build_is_never_helped_out_by_another(tmp_path):
+    linux = wheel("torch", "2", tag="py3-none-manylinux_2_28_x86_64")
+    windows = wheel("torch", "2", tag="py3-none-win_amd64")
+    cfg = two_builds(tmp_path, [linux], [windows])
+    failed = {
+        (c.requirement, c.target.platform.name, c.problem.partition(":")[0])
+        for c in asyncio.run(resolve(cfg))
+        if c.problem
+    }
+    assert failed == {
+        ("trainer", "windows-amd64", "with a"),
+        ("trainer", "ubuntu-24.04-x86_64", "with b"),
+    }
+
+
+@needs_uv
+def test_a_failure_that_no_build_can_help_is_said_once(tmp_path):
+    cfg = two_builds(tmp_path, [wheel("torch", "2")], [wheel("torch", "2")], needs="absent")
+    failed = [c for c in asyncio.run(resolve(cfg)) if c.problem]
+    assert len(failed) == 4 and all(c.problem.startswith("with a, b: ") for c in failed)
+
+
 def test_an_empty_mirror_fails_for_every_requirement_and_target(tmp_path):
     results = asyncio.run(resolve(config(tmp_path, '"app>=1"')))
     assert len(results) == 4 and all(c.problem == NOTHING for c in results)

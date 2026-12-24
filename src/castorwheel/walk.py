@@ -26,9 +26,10 @@ for old versions on one Python and new ones on the other, and the files of both 
 requirements that apply to the same target must both hold there.
 """
 
+import itertools
 import re
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -129,6 +130,26 @@ def wanted_on(r: Requirement, target: Target) -> bool:
     return r.marker is None or any(
         r.marker.evaluate({**e, "extra": ""}) for e in target.environments
     )
+
+
+def builds(upstreams: Iterable[Upstream], asking: str) -> list[tuple[str, ...]]:
+    """The owning indexes a client of `asking` has beside the default one, in each way it can.
+
+    This is `Walk.route` seen from the client. Indexes that own some of the same names are
+    alternatives, such as two CUDA builds: a client has one of them, and a requirement met on
+    one build is sent to that build alone. Indexes that share no names are used together.
+    The answer is one tuple for each set of indexes that belong together.
+    """
+    groups: list[list[Upstream]] = []
+    for u in upstreams:
+        if u.owns:
+            near = [g for g in groups if any(u.owns & other.owns for other in g)]
+            groups = [g for g in groups if g not in near] + [[u, *itertools.chain(*near)]]
+    choices = [
+        [asking] if asking in names else names
+        for names in sorted(sorted(u.name for u in g) for g in groups)
+    ]
+    return list(itertools.product(*choices))
 
 
 def has_lower_limit(spec: SpecifierSet) -> bool:

@@ -15,7 +15,7 @@ from packaging.version import Version
 from castorwheel.dists import Info
 from castorwheel.pages import File, Page
 from castorwheel.targets import build, supported
-from castorwheel.walk import Key, Upstream, Walk, WantPage, fits
+from castorwheel.walk import Key, Upstream, Walk, WantPage, builds, fits
 
 LINUX = build(["3.12", "3.13"], ["ubuntu-24.04-x86_64"])
 
@@ -157,6 +157,21 @@ def test_a_named_package_the_index_does_not_have_yet_is_reported_and_the_rest_go
     assert [(str(k), spec, why) for k, spec, why in walk.gaps()] == [
         ("pypi/audio", ">=2", "the configuration")
     ]
+
+
+def test_a_client_has_one_of_the_indexes_that_own_the_same_names_and_all_of_the_others():
+    def owner(name, *owns):
+        return Upstream(name, f"https://{name}/", owns=frozenset(owns))
+
+    pypi = Upstream("pypi", "https://p/")
+    assert builds([pypi], "pypi") == [()]
+    cuda = [owner("cu1", "torch", "vision"), owner("cu2", "torch", "vision")]
+    assert builds([pypi, *cuda], "pypi") == [("cu1",), ("cu2",)]
+    assert builds([pypi, *cuda], "cu2") == [("cu2",)]
+    other = owner("corp", "internal")
+    assert builds([pypi, *cuda, other], "pypi") == [("corp", "cu1"), ("corp", "cu2")]
+    assert builds([pypi, *cuda, other], "cu1") == [("corp", "cu1")]
+    assert builds([pypi, *cuda, other], "corp") == [("corp", "cu1"), ("corp", "cu2")]
 
 
 BY_PYTHON = ["lib<2; python_version < '3.13'", "lib>=2; python_version >= '3.13'"]

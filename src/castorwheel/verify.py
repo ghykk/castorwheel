@@ -8,6 +8,10 @@ Every configured requirement is checked on every target, exactly as written. A r
 mirror cannot satisfy for a target is a failure, named by requirement and target. The one
 exception is a requirement the upstream index itself could not serve at the last sync, such as
 a Linux-only package on Windows: that is reported as skipped.
+
+uv is given the indexes a client would have: the default one, and the indexes that own names,
+which come first so that an owned name is taken from its owner. Where several indexes own the
+same names, as CUDA builds do, a client has one of them, so each is checked on its own.
 """
 
 import asyncio
@@ -24,7 +28,7 @@ from castorwheel.dists import parse_metadata
 from castorwheel.pages import File
 from castorwheel.store import Store
 from castorwheel.targets import Target
-from castorwheel.walk import file_version, fits, wanted_on
+from castorwheel.walk import builds, file_version, fits, wanted_on
 
 NOTHING = "nothing in the mirror satisfies it for this target"
 UPSTREAM = "the upstream index had nothing for this target at the last sync"
@@ -140,10 +144,11 @@ async def resolve(config: Config, *, versions: bool = False, jobs: int = 4) -> l
     env["UV_CACHE_DIR"] = str((config.state / "uv").resolve())
     gate = asyncio.Semaphore(jobs)
 
-    async def run(case: Case) -> None:
+    async def attempt(case: Case, owners: tuple[str, ...]) -> str | None:
+        """What uv says is wrong with this case, given these indexes beside the default one."""
         indexes = ["--default-index", url[default]]
-        if case.upstream != default:
-            indexes += ["--index", url[case.upstream]]
+        for name in owners:
+            indexes += ["--index", url[name]]
         async with gate:
             process = await asyncio.create_subprocess_exec(
                 uv,
@@ -165,8 +170,26 @@ async def resolve(config: Config, *, versions: bool = False, jobs: int = 4) -> l
                 stderr=asyncio.subprocess.PIPE,
             )
             _, err = await process.communicate(_unmarked(case.requirement).encode())
-        if process.returncode:
-            case.problem = " ".join(err.decode("utf-8", "replace").split())
+        return " ".join(err.decode("utf-8", "replace").split()) if process.returncode else None
+
+    async def run(case: Case) -> None:
+        # A package on the default index that needs nothing owned resolves from that index
+        # alone, and then does so whichever build a client has. Only when it does not is it
+        # tried with each build in turn. Owned names are served by their owners alone.
+        if case.upstream == default and await attempt(case, ()) is None:
+            return
+        failed: dict[str, list[str]] = {}
+        for owners in builds(config.upstreams, case.upstream):
+            if problem := await attempt(case, owners):
+                beside = [name for name in owners if name != case.upstream]
+                failed.setdefault(problem, []).append(" and ".join(beside))
+        case.problem = (
+            "; ".join(
+                f"with {', '.join(which)}: {problem}" if any(which) else problem
+                for problem, which in failed.items()
+            )
+            or None
+        )
 
     await asyncio.gather(*(run(c) for c in todo if c.problem is None and c.skipped is None))
     return todo
