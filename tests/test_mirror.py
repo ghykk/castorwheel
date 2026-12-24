@@ -5,12 +5,14 @@
 """Whole syncs against an in-memory index."""
 
 import asyncio
+import contextlib
 import itertools
 import json
 import os
 import shutil
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -26,7 +28,7 @@ from castorwheel.cli import only_run
 from castorwheel.config import ConfigError, load
 from castorwheel.net import Net, retry_after
 from castorwheel.pages import File
-from castorwheel.store import Store
+from castorwheel.store import Busy, Store, generation, writing
 from castorwheel.sync import Mirror
 from castorwheel.verify import NOTHING
 from castorwheel.verify import cases as verify_cases
@@ -170,7 +172,7 @@ def test_one_switch_covers_every_index(tmp_path):
     one = cfg.mirror / "generations" / "000001"
     assert before == {k: (one / k).read_bytes() for k in before}  # the old one is untouched
     assert os.readlink(cfg.mirror / "current") == "generations/000002"
-    assert [p.name for p in cfg.mirror.iterdir() if p.name.startswith(".")] == []
+    assert [p.name for p in cfg.mirror.iterdir() if p.name.startswith(".")] == [".lock"]
 
 
 def test_two_indexes_that_name_the_same_address_each_get_the_file(tmp_path):
@@ -657,10 +659,111 @@ def test_pages_are_valid_for_both_kinds_of_client(tmp_path):
     ]
 
 
+def three():
+    index = Index("pypi.test")
+    for name in ("original", "first", "second"):
+        index.add(name, wheel(name, "1.0"))
+    return index
+
+
+def into_one_mirror(tmp_path, who, package):
+    """A configuration with a state directory of its own, writing to the mirror all share."""
+    (tmp_path / who).mkdir()
+    (tmp_path / who / "castorwheel.toml").write_text(
+        f'mirror = "{tmp_path}/mirror"\nstate = "{tmp_path}/{who}/state"\n'
+        + TOML.format(packages=f'"{package}"')
+    )
+    return load(tmp_path / who / "castorwheel.toml")
+
+
+def root_page(cfg):
+    """The projects a client is shown. Fails if `current` points at nothing."""
+    page = json.loads((cfg.mirror / "current" / "pypi" / "simple" / "index.json").read_bytes())
+    return [p["name"] for p in page["projects"]]
+
+
+def held_at_its_first_render(monkeypatch, cfg):
+    """Stop the sync of `cfg` once it has read the generation in use, until it is let go."""
+    reached, go, real = threading.Event(), threading.Event(), Mirror._generation
+
+    def paused(self, *args, **kwargs):
+        if self.config.state == cfg.state and not reached.is_set():
+            reached.set()
+            assert go.wait(20)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Mirror, "_generation", paused)
+    return reached, go
+
+
+def in_its_own_thread(cfg):
+    def run():
+        with only_run(cfg.state):
+            return sync(cfg, three())[1]
+
+    return ThreadPoolExecutor(1).submit(run)
+
+
+def test_a_second_sync_into_the_same_mirror_ends_before_it_changes_anything(tmp_path, monkeypatch):
+    sync(into_one_mirror(tmp_path, "0", "original"), three())
+    a, b = into_one_mirror(tmp_path, "a", "first"), into_one_mirror(tmp_path, "b", "second")
+    reached, go = held_at_its_first_render(monkeypatch, a)
+    first = in_its_own_thread(a)
+    assert reached.wait(20)
+    before = served(a)
+    with only_run(b.state), pytest.raises(Busy, match="another sync is writing to"):
+        sync(b, three())
+    assert served(a) == before and generation(a.mirror) == "000001"
+    assert not list((b.mirror / "pypi" / "files").rglob("second-*"))
+    go.set()
+    assert first.result(20).generation == "000002" and root_page(a) == ["first", "original"]
+    with only_run(b.state):
+        assert sync(b, three())[1].generation == "000003"
+    assert root_page(a) == ["first", "original", "second"]
+    assert Store(a.mirror, "pypi").check(hashes=True)[1] == []
+
+
+def test_a_switch_gives_way_when_the_mirror_was_switched_under_it(tmp_path, monkeypatch):
+    # As where no lock can be had: the writer that finds `current` moved must not switch,
+    # nor clear away the generation the other one made.
+    monkeypatch.setattr("castorwheel.sync.writing", lambda mirror: contextlib.nullcontext())
+    sync(into_one_mirror(tmp_path, "0", "original"), three())
+    a, b = into_one_mirror(tmp_path, "a", "first"), into_one_mirror(tmp_path, "b", "second")
+    reached, go = held_at_its_first_render(monkeypatch, a)
+    first = in_its_own_thread(a)
+    assert reached.wait(20)
+    assert sync(b, three())[1].generation == "000002"
+    go.set()
+    with pytest.raises(Busy, match="went from generation 000001 to generation 000002"):
+        first.result(20)
+    assert generation(a.mirror) == "000002" and root_page(a) == ["original", "second"]
+    assert sorted(p.name for p in (a.mirror / "generations").iterdir()) == ["000001", "000002"]
+    assert sync(a, three())[1].generation == "000003"
+    assert root_page(a) == ["first", "original", "second"]
+    assert Store(a.mirror, "pypi").check(hashes=True)[1] == []
+
+
+def test_the_mirror_is_let_go_when_a_sync_ends_however_it_ends(tmp_path):
+    cfg, index = config(tmp_path), pypi()
+    index.corrupt.add("lib-3.0-py3-none-any.whl")
+    assert sync(cfg, index)[1].failed
+    with writing(cfg.mirror):
+        pass
+    with writing(cfg.mirror), pytest.raises(Busy):
+        sync(cfg, pypi())
+
+
+def test_an_index_cannot_take_a_name_the_mirror_directory_uses_itself(tmp_path):
+    for name in (".lock", "current", "a/b"):
+        more = f'[upstream."{name}"]\nurl = "https://x.test/"\nowns = ["x"]\n'
+        with pytest.raises(ConfigError, match="an index cannot be called"):
+            config(tmp_path, more=more)
+
+
 def test_two_runs_cannot_share_one_state_directory(tmp_path):
     with (
         only_run(tmp_path / "state"),
-        pytest.raises(ConfigError, match="another plan or sync"),
+        pytest.raises(Busy, match="another plan or sync"),
         only_run(tmp_path / "state"),
     ):
         pass

@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import json
 import tomllib
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
@@ -24,7 +24,7 @@ from castorwheel.config import Config, ConfigError, load
 from castorwheel.net import FetchError, Net
 from castorwheel.output import LOG, SYSLOG_SOCKET, Out, setup_logging
 from castorwheel.pages import PageError
-from castorwheel.store import Store
+from castorwheel.store import Store, locked
 from castorwheel.sync import Mirror
 from castorwheel.verify import resolve
 
@@ -64,21 +64,9 @@ class Session:
     out: Out
 
 
-@contextlib.contextmanager
-def only_run(state: Path) -> Iterator[None]:
+def only_run(state: Path) -> contextlib.AbstractContextManager[None]:
     """Two runs sharing one state directory would write over each other's downloads."""
-    state.mkdir(parents=True, exist_ok=True)
-    with (state / "lock").open("w") as handle:
-        try:
-            import fcntl
-        except ImportError:  # Windows: rely on the person
-            yield
-            return
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ConfigError(f"another plan or sync is using {state}") from None
-        yield
+    return locked(state / "lock", f"another plan or sync is using {state}")
 
 
 def open_net(config: Config) -> Net:
@@ -170,12 +158,15 @@ def sync(
     """Download what is missing, then switch the whole index over in one step."""
 
     async def work(config: Config, out: Out) -> int:
+        # The mirror is claimed before anything is asked of the network, so that a second
+        # sync into the same directory ends at once, whatever state directory it uses.
         async with open_net(config) as net:
             mirror = Mirror(config, net)
-            LOG.info("Reading indexes and metadata")
-            walk = await mirror.explore()
-            LOG.info("Fetching files for %d projects", len(walk.projects))
-            outcome = await mirror.publish(partial=partial)
+            with mirror.writer():
+                LOG.info("Reading indexes and metadata")
+                walk = await mirror.explore()
+                LOG.info("Fetching files for %d projects", len(walk.projects))
+                outcome = await mirror.publish(partial=partial)
         report.show_sync(out, walk, outcome, 10**9 if everything else report.SHORT)
         if outcome.failed:
             LOG.error("%d files could not be fetched", len(outcome.failed))

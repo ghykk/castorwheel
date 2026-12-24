@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 from castorwheel import cli
 from castorwheel.net import Net
 from castorwheel.output import LOG, Out, setup_logging
+from castorwheel.store import writing
 
 needs_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed")
 TARGETS = TOML.partition("[upstream.pypi]")[0]
@@ -220,6 +221,20 @@ def test_verify_passes_an_index_that_nothing_was_published_to(run):
     assert (run.mirror / "current" / "pypi").is_dir()
     result = run("verify", "--hashes", toml=empty)
     assert result.exit_code == 0 and "pypi: 0 files checked, 0 problems" in result.stdout
+
+
+def test_a_sync_refuses_a_mirror_another_is_writing_to_and_plan_only_reads(run):
+    index = pypi()
+    assert run("plan", index=index).exit_code == 0
+    assert not run.mirror.exists()  # a plan leaves the mirror directory alone
+    asked = len(index.log)
+    with writing(run.mirror):
+        result = run("sync", index=index)
+        assert result.exit_code == 1 and "another sync is writing to" in result.stderr
+        assert len(index.log) == asked and not (run.mirror / "current").exists()
+        assert run("plan", index=index).exit_code == 0
+        assert run("verify").exit_code == 0
+    assert run("sync", index=index).exit_code == 0
 
 
 class Terminal(io.StringIO):

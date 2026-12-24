@@ -118,6 +118,7 @@ The mirror directory looks like this:
       generations/000041/...                the generation before, kept for readers still on it
       pypi/files/<ab>/<sha256>/<file>       the files themselves, written once and never changed
       pytorch-cu135/files/...
+      .lock                                 held by the one sync that is writing
 
 A sync works in three steps.
 
@@ -129,6 +130,7 @@ What follows from that:
 
 - At every moment, `current` is one complete index: the one from before the sync or the one after it. This holds across every index in the mirror, so a new torch and the PyPI packages it needs appear together.
 - A sync that is interrupted, at any point, changes nothing that is served. The next run clears what it left behind.
+- One sync writes to a mirror directory at a time, whatever state directory each works from. A second one ends at once with status 1 and changes nothing. Where the system has no file locks, a sync that finds `current` moved by another one stops before its own switch. `plan` and `verify` only read, and run at any time.
 - An index you take out of the configuration keeps its pages and files in every later generation. Lock files hold its addresses, so nothing that was served goes away.
 - A sync with a failed download does not switch. It exits 1 and the mirror keeps serving the previous generation. Run it again, or pass `--partial` to switch without the files that failed.
 - A sync that finds nothing new makes no generation and writes nothing.

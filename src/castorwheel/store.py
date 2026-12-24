@@ -77,6 +77,7 @@ async def aread(path: Path) -> bytes | None:
 
 CURRENT, GENERATIONS = "current", "generations"
 PAGES = ("index.json", "index.html")
+LOCK = ".lock"  # in the mirror directory, beside `current`, where no web server looks
 
 
 class Store:
@@ -283,6 +284,43 @@ class Abandoned(Exception):
     """A switch was told to stop before it moved `current`. Nothing that is served changed."""
 
 
+class Busy(RuntimeError):
+    """Another process is using what this one needs. Nothing was changed."""
+
+
+@contextlib.contextmanager
+def locked(path: Path, busy: str) -> Iterator[None]:
+    """Hold a lock file for as long as the block runs, or raise `Busy` at once if it is held.
+
+    The lock belongs to the open file, so it goes when the process does, however it ends.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        try:
+            import fcntl
+        except ImportError:  # Windows: rely on the person, and on the check in `switch`
+            yield
+            return
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Busy(busy) from None
+        yield
+
+
+def writing(mirror: Path) -> contextlib.AbstractContextManager[None]:
+    """One writer for each mirror directory, whichever state directory it works from.
+
+    A writer decides what the next generation holds from the one in use, and afterwards
+    removes what it takes for leftovers. Two at once would each leave out what the other
+    published, and delete it. Reading needs no lock: `plan` and `verify` take none.
+    """
+    return locked(
+        mirror / LOCK,
+        f"another sync is writing to {mirror}. Nothing was changed: run this again once it ends",
+    )
+
+
 def retired(mirror: Path, upstreams: Iterable[str]) -> list[str]:
     """Indexes the generation in use serves that are not among `upstreams` any more."""
     now = generation(mirror)
@@ -328,6 +366,18 @@ def switch(
                 shutil.rmtree(path, ignore_errors=True)
             raise Abandoned
 
+    def unmoved(*made: Path) -> None:
+        """Everything here was worked out from generation `now`, and anything newer is taken
+        for a leftover and removed. Neither holds once another writer has switched."""
+        if (live := generation(mirror)) != now:
+            for path in made:
+                shutil.rmtree(path, ignore_errors=True)
+            raise Busy(
+                f"{mirror} went from {_called(now)} to {_called(live)} while this sync worked "
+                "on it, so another sync is writing to it. Nothing was switched here: run "
+                "this again once the other ends"
+            )
+
     if old is not None:
         seen: set[str] = set()
         differs = False
@@ -338,6 +388,7 @@ def switch(
         if not differs and seen == _held(old):
             return None
     root.mkdir(parents=True, exist_ok=True)
+    unmoved()
     for leftover in root.iterdir():  # from a run that was stopped before its switch
         unused = leftover.name.isdigit() and int(leftover.name) > int(now or 0)
         if unused or leftover.name.startswith(".tmp-"):
@@ -364,12 +415,17 @@ def switch(
     pointer = mirror / f".{CURRENT}-next"
     pointer.unlink(missing_ok=True)
     proceed(root / name)
+    unmoved(root / name)
     os.symlink(os.path.join(GENERATIONS, name), pointer)
     _move(pointer, mirror / CURRENT)  # the switch: everything before this is invisible
     _settle(mirror)
     for stale in sorted(p for p in root.iterdir() if p.name.isdigit())[: -max(keep, 1)]:
         shutil.rmtree(stale)
     return changed
+
+
+def _called(name: str | None) -> str:
+    return f"generation {name}" if name else "no generation"
 
 
 def digest(path: Path) -> str:

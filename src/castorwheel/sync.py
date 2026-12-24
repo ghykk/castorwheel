@@ -9,6 +9,7 @@ must reach the disk before the next step run in a worker thread.
 """
 
 import asyncio
+import contextlib
 import json
 import threading
 from collections.abc import Iterable, Iterator
@@ -30,6 +31,7 @@ from castorwheel.store import (
     generation,
     retired,
     switch,
+    writing,
 )
 from castorwheel.walk import Key, Walk, WantInfo, WantPage, file_version
 
@@ -55,6 +57,7 @@ class Mirror:
         self.stores = {u.name: Store(config.mirror, u.name) for u in config.upstreams}
         self._listed: dict[Key, dict[str, str]] = {}  # what a project's page already serves
         self._busy: dict[str, asyncio.Lock] = {}  # one worker per file address
+        self._writer = False
         self.walk = Walk(
             config.targets,
             config.upstreams,
@@ -208,12 +211,36 @@ class Mirror:
         )
 
     # ---------------------------------------------------------------- downloading and publishing
+    @contextlib.contextmanager
+    def writer(self) -> Iterator[None]:
+        """Claim the mirror directory for writing, or raise `Busy` if another sync has it.
+
+        `publish` claims it for itself. Claiming it earlier, around `explore` too, lets a
+        second sync end before it has asked the network for anything.
+        """
+        if self._writer:
+            yield
+            return
+        with writing(self.config.mirror):
+            self._writer = True
+            try:
+                yield
+            finally:
+                self._writer = False
+
     async def publish(self, *, partial: bool = False) -> Report:
         """Fetch what is missing, then switch the whole index to the new state in one step.
 
         When a file cannot be fetched nothing is switched, and the mirror keeps showing its
         previous state, unless `partial` allows publishing without the missing files.
+
+        The mirror directory is held from the first file written until the old generations
+        are removed, so that no other sync writes to it in between.
         """
+        with self.writer():
+            return await self._publish(partial)
+
+    async def _publish(self, partial: bool) -> Report:
         report = Report([str(k) for k in self.new_projects()])
         todo = [
             (p.key, f)

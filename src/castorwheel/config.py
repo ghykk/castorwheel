@@ -173,6 +173,12 @@ def load(path: Path) -> Config:
         raise ConfigError("keep-generations must be a whole number, 1 or more")
     if reserved := {u.name for u in upstreams} & {"current", "generations"}:
         raise ConfigError(f"an index cannot be called {', '.join(sorted(reserved))}")
+    for u in upstreams:  # each is a directory beside the mirror's own, which start with a dot
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", u.name):
+            raise ConfigError(
+                f"an index cannot be called {u.name!r}: use letters, digits, '-', '_' and '.', "
+                "and start with a letter or a digit"
+            )
     if not targets or not upstreams:
         raise ConfigError("at least one target and one upstream are needed")
     return Config(
