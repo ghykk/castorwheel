@@ -172,6 +172,11 @@ def test_a_client_has_one_of_the_indexes_that_own_the_same_names_and_all_of_the_
     assert builds([pypi, *cuda, other], "pypi") == [("corp", "cu1"), ("corp", "cu2")]
     assert builds([pypi, *cuda, other], "cu1") == [("corp", "cu1")]
     assert builds([pypi, *cuda, other], "corp") == [("corp", "cu1"), ("corp", "cu2")]
+    # b shares a name with a and another with c, which does not make a and c alternatives
+    chain = [owner("a", "alpha"), owner("b", "alpha", "beta"), owner("c", "beta")]
+    assert builds([pypi, *chain], "a") == [("a", "c")]
+    assert builds([pypi, *chain], "b") == [("b",)]
+    assert builds([pypi, *chain], "pypi") == [("a", "c"), ("b",)]
 
 
 BY_PYTHON = ["lib<2; python_version < '3.13'", "lib>=2; python_version >= '3.13'"]

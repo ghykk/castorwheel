@@ -858,6 +858,54 @@ def test_a_switch_gives_way_when_the_mirror_was_switched_under_it(tmp_path, monk
     assert Store(a.mirror, "pypi").check(hashes=True)[1] == []
 
 
+def test_a_writer_that_gives_way_leaves_the_generation_in_use_alone(tmp_path, monkeypatch):
+    # Two writers with no lock between them. The first has its generation 000002 ready and
+    # stops just short of switching. The second takes that for a leftover, clears it away,
+    # makes its own 000002 and switches. The first must then give way without touching it.
+    cfg = config(tmp_path)
+    sync(cfg, pypi())
+    root = cfg.mirror / "generations"
+    ready, go, real = threading.Event(), threading.Event(), store_module._move
+
+    def held(source, dest):
+        real(source, dest)
+        if dest == root / "000002" and not ready.is_set():
+            ready.set()
+            assert go.wait(20)
+
+    monkeypatch.setattr(store_module, "_move", held)
+
+    def pages(text):
+        return lambda: iter([("pypi/simple/index.json", text)])
+
+    first = ThreadPoolExecutor(1).submit(store_module.switch, cfg.mirror, ["pypi"], pages(b"1"))
+    assert ready.wait(20)
+    assert store_module.switch(cfg.mirror, ["pypi"], pages(b"2")) is not None
+    go.set()
+    with pytest.raises(Busy, match="went from generation 000001 to generation 000002"):
+        first.result(20)
+    assert (cfg.mirror / "current/pypi/simple/index.json").read_bytes() == b"2"
+
+
+def test_a_check_reads_one_generation_even_if_the_index_switches_meanwhile(tmp_path, monkeypatch):
+    cfg, index = config(tmp_path), pypi()
+    sync(cfg, index)
+    real, switched = Path.read_bytes, []
+
+    def switching(self):
+        data = real(self)
+        if self.parent.name == "simple" and self.name == "index.json" and not switched:
+            switched.append(True)  # between the two root pages, a sync adds a project
+            index.add("six", wheel("six", "1.0"))
+            sync(config(tmp_path, '"app", "six"'), index)
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", switching)
+    assert Store(cfg.mirror, "pypi").check(hashes=True) == (4, [])
+    assert switched and generation(cfg.mirror) == "000002"
+    assert Store(cfg.mirror, "pypi").check(hashes=True) == (5, [])
+
+
 def test_the_mirror_is_let_go_when_a_sync_ends_however_it_ends(tmp_path):
     cfg, index = config(tmp_path), pypi()
     index.corrupt.add("lib-3.0-py3-none-any.whl")

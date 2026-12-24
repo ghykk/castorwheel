@@ -83,8 +83,9 @@ LOCK = ".lock"  # in the mirror directory, beside `current`, where no web server
 class Store:
     """One upstream's part of the mirror: its files, and its pages in the generation in use."""
 
-    def __init__(self, mirror: Path, upstream: str) -> None:
+    def __init__(self, mirror: Path, upstream: str, at: Path | None = None) -> None:
         self.mirror, self.upstream = mirror, upstream
+        self._at = at  # read pages from here, whatever `current` points to: see `pinned`
         self.files = mirror / upstream / "files"
         self.written = 0
         self._counting = threading.Lock()  # files are placed from several threads at once
@@ -100,10 +101,23 @@ class Store:
         A mirror made before generations existed has its pages beside its files. They are read
         from there until the first switch, so nothing that mirror served is forgotten.
         """
+        if self._at is not None:
+            return self._at
         before = self.mirror / self.upstream
         if generation(self.mirror) is None and (before / "simple").is_dir():
             return before
         return self.mirror / CURRENT / self.upstream
+
+    def pinned(self) -> "Store":
+        """This store reading the generation in use now, wherever `current` goes afterwards.
+
+        Each look at `live` follows `current` afresh. Something that reads several pages and
+        compares them would, across a switch, set a page of one generation against a page of
+        the next and find a fault in a mirror that has none.
+        """
+        return (
+            self if self._at is not None else Store(self.mirror, self.upstream, self.live.resolve())
+        )
 
     def path(self, sha256: str, filename: str) -> Path:
         return self.files / sha256[:2] / sha256 / filename
@@ -173,6 +187,8 @@ class Store:
         pass a copy that lost some on the way. An index nothing was published to has no
         pages at all, and that is not a fault.
         """
+        if self._at is None:
+            return self.pinned().catalog()
         simple = self.live / "simple"
         if not simple.is_dir():
             return [], []
@@ -206,6 +222,8 @@ class Store:
 
         Returns (files, problems).
         """
+        if self._at is None:
+            return self.pinned().check(hashes=hashes)
         count = 0
         projects, bad = self.catalog()
         for project in projects:
@@ -366,12 +384,15 @@ def switch(
                 shutil.rmtree(path, ignore_errors=True)
             raise Abandoned
 
-    def unmoved(*made: Path) -> None:
+    def unmoved() -> None:
         """Everything here was worked out from generation `now`, and anything newer is taken
-        for a leftover and removed. Neither holds once another writer has switched."""
+        for a leftover and removed. Neither holds once another writer has switched.
+
+        Nothing is cleared away on giving way. By then the other writer may have removed
+        what this one built and made a generation of the same number, the one now in use.
+        Whatever is left is for the next run to judge, from the generation it finds.
+        """
         if (live := generation(mirror)) != now:
-            for path in made:
-                shutil.rmtree(path, ignore_errors=True)
             raise Busy(
                 f"{mirror} went from {_called(now)} to {_called(live)} while this sync worked "
                 "on it, so another sync is writing to it. Nothing was switched here: run "
@@ -415,7 +436,7 @@ def switch(
     pointer = mirror / f".{CURRENT}-next"
     pointer.unlink(missing_ok=True)
     proceed(root / name)
-    unmoved(root / name)
+    unmoved()
     os.symlink(os.path.join(GENERATIONS, name), pointer)
     _move(pointer, mirror / CURRENT)  # the switch: everything before this is invisible
     _settle(mirror)
@@ -444,7 +465,7 @@ def unlisted(mirror: Path) -> dict[str, list[Path]]:
         upstream = files.parent.name
         if files.is_symlink() or not files.is_dir() or upstream in (CURRENT, GENERATIONS):
             continue
-        store = Store(mirror, upstream)
+        store = Store(mirror, upstream).pinned()
         named = {
             store.path(e["hashes"]["sha256"], e["filename"])
             for project in store.projects()

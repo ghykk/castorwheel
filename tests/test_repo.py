@@ -92,7 +92,12 @@ def test_the_transfer_guide_works_as_written(tmp_path, site):
     # a first import
     assert export(cfg, index) == "000001"
     carry = "flock mirror/.lock rsync -a --delete mirror/ transfer/"
-    assert site(f"{carry} && manifest transfer none > first.manifest") == (0, "")
+    assert site(carry) == (0, "")
+    # the copy is frozen first, and it is the copy that is checked and then signed
+    assert GUIDE.index("**Freeze the copy") < GUIDE.index("**Check the frozen copy**")
+    assert GUIDE.index("**Check the frozen copy**") < GUIDE.index("**Write the manifest")
+    assert site.verify(tmp_path / "transfer").exit_code == 0
+    assert site("manifest transfer none > first.manifest") == (0, "")
     assert site("head -n 3 first.manifest")[1].splitlines() == [
         "generation 000001",
         "base none",

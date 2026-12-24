@@ -92,7 +92,7 @@ def cases(config: Config, versions: bool = False) -> list[Case]:
     """
     out = []
     for u in config.upstreams:
-        store = Store(config.mirror, u.name)
+        store = Store(config.mirror, u.name).pinned()
         unavailable = store.unavailable()
         for text in u.packages:
             r = Requirement(text)

@@ -35,27 +35,28 @@ manifest() {    # manifest DIRECTORY BASE
 
 1. **Review what changed.** `castorwheel plan` before a sync, or the output of `castorwheel sync` after it, lists the new projects, any package that changed index, and the requirements nothing in the mirror can satisfy. Read those before going on.
 
-2. **Check the result.**
-
-   ```sh
-   castorwheel verify --hashes --resolve
-   ```
-
-   This must exit 0. Read the list of skipped checks too: each is a requirement the upstream index could not serve for one target. Add `--strict` if a skip should stop the export.
-
-3. **Freeze the copy that will travel.** A sync must not switch generations between the check and the copy. A ZFS snapshot does that:
+2. **Freeze the copy that will travel.** Everything after this step looks at the frozen copy, so a sync that runs meanwhile cannot change what gets checked and signed. A ZFS snapshot does that:
 
    ```sh
    zfs snapshot tank/mirror@000042
    ```
 
-   Without snapshots, hold the lock that `sync` takes while you copy. A sync started meanwhile ends at once and changes nothing:
+   Without snapshots, copy while holding the lock that `sync` takes. A sync started during the copy ends at once and changes nothing:
 
    ```sh
    flock /srv/mirror/.lock rsync -a --delete /srv/mirror/ /media/transfer/mirror/
    ```
 
-4. **Write the manifest from the frozen copy and sign it.** The signature is the approval, so it comes after steps 1 and 2 and is made by the person who did them.
+3. **Check the frozen copy**, not the mirror it was taken from:
+
+   ```sh
+   sed 's|^mirror = .*|mirror = "/media/transfer/mirror"|' castorwheel.toml > frozen.toml
+   castorwheel -c frozen.toml verify --hashes --resolve
+   ```
+
+   With a snapshot, the directory is `/tank/mirror/.zfs/snapshot/000042`. This must exit 0. Read the list of skipped checks too: each is a requirement the upstream index could not serve for one target. Add `--strict` if a skip should stop the export.
+
+4. **Write the manifest from the frozen copy and sign it.** The signature is the approval, so it comes after steps 1 and 3 and is made by the person who did them.
 
    ```sh
    manifest /media/transfer/mirror 000041 > mirror-000042.manifest
@@ -129,10 +130,10 @@ The three examples below were run as written, on a mirror of two small projects,
 The export side holds generation `000001` with two projects, `app` and `lib`:
 
 ```console
-$ castorwheel verify --hashes --resolve
+$ flock export/.lock rsync -a --delete export/ transfer/mirror/
+$ castorwheel -c frozen.toml verify --hashes --resolve
 pypi: 2 files checked, 0 problems
 uv: 4 checks, 0 failed, 0 skipped
-$ flock export/.lock rsync -a --delete export/ transfer/mirror/
 $ manifest transfer/mirror none > mirror-000001.manifest
 $ head -n 3 mirror-000001.manifest
 generation 000001
@@ -159,6 +160,9 @@ A later sync added a release of `lib` and switched the export side to generation
 
 ```console
 $ flock export/.lock rsync -a --delete export/ transfer/mirror/
+$ castorwheel -c frozen.toml verify --hashes --resolve
+pypi: 3 files checked, 0 problems
+uv: 4 checks, 0 failed, 0 skipped
 $ manifest transfer/mirror 000001 > mirror-000002.manifest
 $ gpg --detach-sign mirror-000002.manifest
 ```

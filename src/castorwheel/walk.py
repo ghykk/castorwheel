@@ -26,7 +26,6 @@ for old versions on one Python and new ones on the other, and the files of both 
 requirements that apply to the same target must both hold there.
 """
 
-import itertools
 import re
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -135,21 +134,32 @@ def wanted_on(r: Requirement, target: Target) -> bool:
 def builds(upstreams: Iterable[Upstream], asking: str) -> list[tuple[str, ...]]:
     """The owning indexes a client of `asking` has beside the default one, in each way it can.
 
-    This is `Walk.route` seen from the client. Indexes that own some of the same names are
-    alternatives, such as two CUDA builds: a client has one of them, and a requirement met on
-    one build is sent to that build alone. Indexes that share no names are used together.
-    The answer is one tuple for each set of indexes that belong together.
+    This is `Walk.route` seen from the client. Two indexes that own some of the same names
+    are alternatives, such as two CUDA builds: a client has one of them, and a requirement
+    met on one build is sent to that build alone. Indexes that share no names are used
+    together. The answer is every set of indexes, no two of which share a name, that no
+    further index could join. Each holds `asking` when that is itself an owning index.
     """
-    groups: list[list[Upstream]] = []
-    for u in upstreams:
-        if u.owns:
-            near = [g for g in groups if any(u.owns & other.owns for other in g)]
-            groups = [g for g in groups if g not in near] + [[u, *itertools.chain(*near)]]
-    choices = [
-        [asking] if asking in names else names
-        for names in sorted(sorted(u.name for u in g) for g in groups)
-    ]
-    return list(itertools.product(*choices))
+    owners = sorted((u for u in upstreams if u.owns), key=lambda u: u.name)
+
+    def together(a: Upstream, b: Upstream) -> bool:
+        return not a.owns & b.owns
+
+    def grow(
+        chosen: list[Upstream], open_: list[Upstream], closed: list[Upstream]
+    ) -> Iterator[tuple[str, ...]]:
+        # `open_` can still join `chosen`. `closed` could too, but every set with one of
+        # them has been given already, so a set they could join is not a new one.
+        if not open_ and not closed:
+            yield tuple(sorted(u.name for u in chosen))
+        for i, u in enumerate(open_):
+            later = [o for o in open_[i + 1 :] if together(o, u)]
+            yield from grow([*chosen, u], later, [c for c in closed if together(c, u)])
+            closed = [*closed, u]
+
+    first = [u for u in owners if u.name == asking]
+    rest = [u for u in owners if all(together(u, f) for f in first)]
+    return sorted(grow(first, rest, []))
 
 
 def has_lower_limit(spec: SpecifierSet) -> bool:
