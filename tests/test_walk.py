@@ -481,6 +481,12 @@ def test_a_wheel_for_a_glibc_uv_cannot_name_is_renamed_only_where_the_platform_i
     assert newest.uv_filename(both) == "x-1-cp313-cp313-manylinux_2_40_x86_64.whl"
 
 
+def test_a_platform_likes_the_wheel_for_the_newest_glibc_it_has_best():
+    newest = Platform.parse("ubuntu-26.04-x86_64")  # glibc 2.43
+    names = [f"x-1-cp313-cp313-manylinux_2_{minor}_x86_64.whl" for minor in (28, 41, 42, 44)]
+    assert sorted(names, key=newest.liking) == [names[2], names[1], names[0], names[3]]
+
+
 def test_supported_pythons_follow_the_calendar():
     assert supported(date(2026, 12, 24)) == ["3.11", "3.12", "3.13", "3.14", "3.15"]
     assert supported(date(2027, 11, 1)) == ["3.12", "3.13", "3.14", "3.15"]

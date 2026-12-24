@@ -6,6 +6,7 @@
 
 import asyncio
 import shutil
+from pathlib import Path
 
 import pytest
 from fake import Index, wheel
@@ -294,3 +295,47 @@ def test_the_check_for_a_newer_glibc_leaves_the_mirror_and_the_state_as_they_wer
     assert by_platform(cfg, "radio")["debian-13-x86_64"] == "ok"
     assert tree(cfg.mirror) == before
     assert not list(cfg.state.glob("verify-*"))
+
+
+@needs_uv
+def test_of_two_wheels_for_newer_glibcs_uv_reads_the_one_the_target_would_install(tmp_path):
+    """Wheels of one release can need different things, and a client reads only the one it
+    prefers: the wheel for the newest glibc it has."""
+    index = Index("pypi.test")
+    index.add(
+        "radio",
+        wheel("radio", "1.0", ["ghost"], tag="cp313-cp313-manylinux_2_41_x86_64"),
+        wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_42_x86_64"),
+    )
+    cfg = newer_glibc(tmp_path, '"radio"')
+    sync(cfg, index)
+    found = by_platform(cfg, "radio")
+    assert found["debian-13-x86_64"] == "failed"  # its wheel needs `ghost`, which nothing has
+    assert found["ubuntu-26.04-x86_64"] == "ok"  # glibc 2.43 takes the wheel for 2.42
+
+
+@needs_uv
+def test_a_wheel_for_a_newer_glibc_is_read_before_one_for_the_newest_uv_can_name(tmp_path):
+    index = Index("pypi.test")
+    index.add(
+        "radio",
+        wheel("radio", "1.0", ["ghost"], tag="cp313-cp313-manylinux_2_40_x86_64"),
+        wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_41_x86_64"),
+    )
+    cfg = newer_glibc(tmp_path, '"radio"')
+    sync(cfg, index)
+    assert by_platform(cfg, "radio")["debian-13-x86_64"] == "ok"
+
+
+@needs_uv
+def test_a_newer_glibc_is_checked_from_a_configuration_named_by_a_relative_path(
+    tmp_path, monkeypatch
+):
+    index = Index("pypi.test")
+    index.add("radio", wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_41_x86_64"))
+    newer_glibc(tmp_path, '"radio"')
+    monkeypatch.chdir(tmp_path)
+    cfg = load(Path("castorwheel.toml"))  # as `castorwheel verify` reads it by default
+    assert not cfg.state.is_absolute()
+    sync(cfg, index)
+    assert by_platform(cfg, "radio")["debian-13-x86_64"] == "ok"

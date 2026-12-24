@@ -191,12 +191,13 @@ def _view(
     store: Store,
     root: Path,
     pages: dict[str, dict[str, Any]],
-    renames: dict[str, dict[str, str]],
+    renames: dict[str, dict[str, str | None]],
 ) -> str:
     """Write one index as uv is to see it, and give its address.
 
     A project with nothing renamed is a link to its pages in the mirror. The others get pages
-    of their own, which name each renamed wheel through a link to the file in the mirror.
+    of their own, which name each renamed wheel through a link to the file in the mirror, and
+    leave out each wheel that has no name here.
     """
     (root / "simple").mkdir(parents=True)
     (root / "files").symlink_to(store.files.resolve(), target_is_directory=True)
@@ -207,7 +208,10 @@ def _view(
             continue
         entries = []
         for e in pages[project]["files"]:
-            if alias := renames[project].get(e["filename"]):
+            alias = renames[project].get(e["filename"], e["filename"])
+            if alias is None:
+                continue
+            if alias != e["filename"]:
                 sha = e["hashes"]["sha256"]
                 held = root / "renamed" / sha
                 held.mkdir(parents=True, exist_ok=True)
@@ -223,6 +227,28 @@ def _view(
         for name, body in zip(PAGES, made, strict=True):
             (root / "simple" / project / name).write_bytes(body)
     return (root / "simple").as_uri()
+
+
+def _renames(platform: Platform, filenames: list[str]) -> dict[str, str | None]:
+    """The files of one page that uv is to see under another name, or not at all (None).
+
+    Two wheels of a release can come to the same name: one built for glibc 2.41 and one for
+    2.42, on a system with 2.43. A client installs one of them, the one the platform likes
+    best, and reads its requirements alone. That one gets the name, and the other is left out.
+    """
+    best: dict[str, str] = {}
+    for old in filenames:
+        new = platform.uv_filename(old)
+        if new not in best or platform.liking(old) < platform.liking(best[new]):
+            best[new] = old
+    out: dict[str, str | None] = {}
+    for old in filenames:
+        new = platform.uv_filename(old)
+        if best[new] != old:
+            out[old] = None
+        elif new != old:
+            out[old] = new
+    return out
 
 
 def _views(
@@ -242,12 +268,11 @@ def _views(
             raw = (store.live / "simple" / project / PAGES[0]).read_bytes()
             if any((int(a), int(b)) > UV_GLIBC for a, b in _NEWER.findall(raw)):
                 pages[project] = json.loads(raw)
-        made: dict[frozenset[tuple[str, str]], str] = {}  # platforms often share their renames
+        made: dict[frozenset[tuple[str, str | None]], str] = {}  # platforms often share a view
         for p in platforms:
             renames = {}
             for project, data in pages.items():
-                names = {f["filename"]: p.uv_filename(f["filename"]) for f in data["files"]}
-                if changed := {old: new for old, new in names.items() if old != new}:
+                if changed := _renames(p, [f["filename"] for f in data["files"]]):
                     renames[project] = changed
             if not renames:
                 continue
@@ -338,6 +363,9 @@ async def resolve(config: Config, *, versions: bool = False, jobs: int = 4) -> l
             scratch = stack.enter_context(
                 tempfile.TemporaryDirectory(dir=config.state, prefix="verify-")
             )
-            renamed.update(await asyncio.to_thread(_views, config, Path(scratch), beyond))
+            # absolute, as a file address has to be: before Python 3.12 the name it gives is
+            # relative when the state directory is
+            there = Path(scratch).resolve()
+            renamed.update(await asyncio.to_thread(_views, config, there, beyond))
         await asyncio.gather(*(run(c) for c in pending))
     return todo
