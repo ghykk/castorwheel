@@ -24,7 +24,7 @@ from castorwheel.config import Config, ConfigError, load
 from castorwheel.net import FetchError, Net
 from castorwheel.output import LOG, SYSLOG_SOCKET, Out, setup_logging
 from castorwheel.pages import PageError
-from castorwheel.store import CURRENT, Store, locked
+from castorwheel.store import CURRENT, Store, locked, unusable
 from castorwheel.sync import Mirror
 from castorwheel.verify import resolve
 
@@ -224,7 +224,7 @@ def verify(
             raise FileNotFoundError(f"{config.mirror} is not a directory, so there is no mirror")
         out.line(f"Checking {config.mirror.resolve()}")
         link = config.mirror / CURRENT
-        if not link.is_symlink() and not link.exists():
+        if not link.is_symlink() and not link.exists() and not unusable(config.mirror):
             # Each index would pass below, as one that nothing was published to.
             out.line(f"{link} is missing, so nothing is published from this directory")
             problems += 1

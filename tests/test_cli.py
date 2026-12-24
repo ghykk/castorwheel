@@ -21,6 +21,7 @@ from test_mirror import PYTORCH, TOML, pypi
 from typer.testing import CliRunner
 
 from castorwheel import cli
+from castorwheel import store as store_module
 from castorwheel.net import Net
 from castorwheel.output import LOG, Out, setup_logging
 from castorwheel.store import writing
@@ -377,8 +378,64 @@ def test_verify_fails_on_a_copy_that_lost_its_current_link(run):
     assert run("sync").exit_code == 0 and run("verify", "--hashes").exit_code == 0
     (run.mirror / "current").unlink()  # as `rsync -r` without `-l` leaves a copy
     result = run("verify", "--hashes")
-    assert result.exit_code == 1 and "pypi: 0 files checked, 0 problems" in result.stdout
-    assert "current is missing, so nothing is published from this directory" in result.stdout
+    assert result.exit_code == 1 and "pypi: 0 files checked, 1 problems" in result.stdout
+    assert "current is missing, though generation 000001 is there" in result.stdout
+    assert f"ln -s generations/000001 {run.mirror}/current" in result.stdout
+
+
+def catalogs(mirror):
+    """Every page of every generation, by path."""
+    return {
+        str(p.relative_to(mirror)): p.read_bytes()
+        for p in sorted((mirror / "generations").rglob("index.*"))
+        if "files" not in p.relative_to(mirror).parts
+    }
+
+
+def test_a_sync_keeps_the_generations_of_a_mirror_that_lost_its_current_link(run, tmp_path):
+    index = pypi()
+    index.add("six", wheel("six", "1.0"))
+    assert run("sync", index=index).exit_code == 0  # app, and lib which it needs
+    assert run("sync", packages='"six"').exit_code == 0  # generation 2 lists six as well
+    assert sorted(p.name for p in (run.mirror / "generations").iterdir()) == ["000001", "000002"]
+    before = catalogs(run.mirror)
+    assert any("000001/pypi/simple/lib" in p for p in before)
+    assert any("000002/pypi/simple/six" in p for p in before)
+    (run.mirror / "current").rename(tmp_path / "current")  # the link alone goes
+
+    checked = run("verify", "--hashes", packages='"six"')
+    assert checked.exit_code == 1 and "current is missing" in checked.stdout
+    result = run("sync", packages='"six"')
+    assert result.exit_code == 1 and "Nothing was changed" in result.stderr
+    assert "current is missing, though generations 000001 and 000002 are there" in result.stderr
+    assert f"ln -s generations/000002 {run.mirror}/current" in result.stderr
+    assert catalogs(run.mirror) == before and not (run.mirror / "current").is_symlink()
+
+    # the recovery the message gives
+    os.symlink("generations/000002", run.mirror / "current")
+    assert run("verify", "--hashes", packages='"six"').exit_code == 0
+    assert run("sync", packages='"six"').exit_code == 0 and catalogs(run.mirror) == before
+
+
+def test_a_first_sync_that_stopped_just_before_its_switch_is_taken_up_again(run, monkeypatch):
+    real = store_module._move
+
+    def stop_at_the_switch(source, target):
+        if target.name == "current":
+            raise KeyboardInterrupt
+        return real(source, target)
+
+    monkeypatch.setattr(store_module, "_move", stop_at_the_switch)
+    assert run("sync").exit_code == 130
+    # the generation is whole and was never switched to, which its pointer says
+    assert [p.name for p in (run.mirror / "generations").iterdir()] == ["000001"]
+    assert not (run.mirror / "current").is_symlink()
+    assert os.readlink(run.mirror / ".current-next") == "generations/000001"
+    monkeypatch.setattr(store_module, "_move", real)
+    assert run("sync").exit_code == 0
+    assert os.readlink(run.mirror / "current") == "generations/000001"
+    assert not (run.mirror / ".current-next").is_symlink()
+    assert run("verify", "--hashes").exit_code == 0
 
 
 def test_the_mirror_option_names_the_directory_that_is_checked(run, tmp_path):
