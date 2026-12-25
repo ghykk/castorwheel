@@ -13,7 +13,7 @@ Mirrors the Python packages you name, and everything they need, into a plain dir
 1. **Mirror what is named, and everything it needs.** Not all of PyPI: the packages you name, their dependencies, their optional dependencies and their build tools, from the lowest version anything asks for upward, for the Python versions and platforms you list.
 2. **Serve only what is held.** Every page is rewritten to list exactly the files in the mirror, so a client can never resolve to something that is not there.
 3. **Switch over atomically.** A sync builds the complete index of every upstream off to the side, then puts it in service in one step. Readers and snapshots see the whole previous index or the whole new one, never a mixture. An interrupted or failed sync changes nothing that is served. See [Atomic switch-over](#atomic-switch-over).
-4. **Stay a plain directory.** Files are written once and never change, and the mirror only grows, so a snapshot is consistent and the difference between two snapshots is the new files and a few small pages.
+4. **Stay a plain directory.** Files are written once and never change, and a sync only adds to the mirror, so a snapshot is consistent and the difference between two snapshots is the new files and a few small pages. Only `prune --delete` removes anything, and it too leaves a consistent directory at every moment.
 5. **One index per upstream.** PyPI and each PyTorch build keep their own index, as pip and uv expect.
 
 ## Use
@@ -25,7 +25,20 @@ Mirrors the Python packages you name, and everything they need, into a plain dir
     castorwheel sync               # download, then switch the whole index over in one step
     castorwheel verify --resolve   # check the files, then have uv resolve every requirement on every target
 
-To add a package, add a line to the configuration and run `sync` again. Files already mirrored are never removed, even if they disappear upstream. `sync` lists those.
+To add a package, add a line to the configuration and run `sync` again. Files already mirrored are never removed by a sync, even if they disappear upstream. `sync` lists those.
+
+A sync only ever adds: it never takes a file off a page and never removes one, so that what resolved yesterday resolves today and a lock file that holds a file's address still installs. Making the mirror smaller is a command of its own:
+
+    castorwheel prune              # list what the configuration no longer asks for, and its size
+    castorwheel prune --delete     # remove it
+
+Its main use is a Python version that reached its end of life. Take the version out of `[targets]`, or leave `python = "supported"` to do so by itself, and `prune` finds every file that no configured target can install any more: the wheels built for that version, and whole releases that require it. Wheels that later versions can use too, such as `abi3` and pure Python ones, stay. The same holds for a platform taken out of the targets. No request is made: the decision comes from the configuration and the mirror's own pages, and since no target that is left could ever be given such a file, nothing they resolve to changes.
+
+`prune` also finds files that no page lists. Those are the files of a package that moved to another index, and files that a sync which did not switch left in place for the next one, which would then fetch them again.
+
+`--delete` first switches to a new generation whose pages no longer list the files, the way a sync switches, and only then removes them, so no page a client is given names a file that is gone. Earlier generations list them and are removed as well. If it is stopped partway, the mirror still passes `verify` and the next `prune --delete` removes the rest. A later sync does not bring the files back. Run it when no client needs those files any more: a lock file made for the Python version that left will not install from this mirror afterwards. While a sync is writing, `--delete` ends with status 1 and removes nothing, and a `--delete` that is stopped keeps a sync out until it has really stopped removing. `prune` refuses when `verify` would find an index's pages damaged, or `current` leading nowhere, since pages that are missing say nothing about what they listed.
+
+What `prune` does not do yet: it leaves a package you took out of the configuration, and versions below a minimum you raised later, because telling those apart from what something still needs takes the indexes' own pages.
 
 `verify` needs no network and no uv. It reads each index's list of projects and fails when a listed project lacks either of its pages, or a page names a file that is absent or of the wrong size. `--hashes` also reads every file and compares its hash. It fails too when `current` is missing, is not a link, or points to a generation that is not there, because nothing is served from such a directory. `sync` refuses such a mirror too and changes nothing: without the link it would take the mirror for a new one and clear its generations away. Its message gives the `ln -s` command that puts the link back. A first sync that was stopped, even just before its switch, is simply taken up again. An index that nothing was published to is sound and passes. Run it on a copy of the mirror to see that the copy is whole.
 
@@ -59,7 +72,7 @@ New names deserve a look before they cross the airgap: old releases sometimes de
 
 Each `[upstream.*]` becomes its own directory and its own index. Names under `owns` are served from that index and never from the others. Everything else goes to the one upstream without an `owns` list.
 
-That holds for a mirror that already exists too. If you give a name to another index, say by adding a PyTorch index to a mirror that had torch from PyPI, the next sync takes the package's pages off the index that lost it, so no client is offered two different builds. `plan` lists such packages beforehand and `sync` lists them as it does it. The pages leave the old index only once an index that owns the name has the package to serve. Until then they stay, and both commands say so each time, because something still mirrored may need the package. The files themselves stay where they were, so a lock file that holds their addresses still installs. They are no longer listed.
+That holds for a mirror that already exists too. If you give a name to another index, say by adding a PyTorch index to a mirror that had torch from PyPI, the next sync takes the package's pages off the index that lost it, so no client is offered two different builds. `plan` lists such packages beforehand and `sync` lists them as it does it. The pages leave the old index only once an index that owns the name has the package to serve. Until then they stay, and both commands say so each time, because something still mirrored may need the package. The files themselves stay where they were, so a lock file that holds their addresses still installs. They are no longer listed, and only `castorwheel prune --delete` removes them.
 
 This keeps clients from choosing the wrong PyTorch. The PyPI mirror never contains torch, so `--extra-index-url` has only one place to find it.
 
@@ -136,7 +149,8 @@ What follows from that:
 - At every moment, `current` is one complete index: the one from before the sync or the one after it. This holds across every index in the mirror, so a new torch and the PyPI packages it needs appear together.
 - A sync that is interrupted, at any point, changes nothing that is served. The next run clears what it left behind.
 - One sync writes to a mirror directory at a time, whatever state directory each works from. A second one ends at once with status 1 and changes nothing. Where the system has no file locks, a sync that finds `current` moved by another one stops before its own switch. `plan` and `verify` only read, and run at any time.
-- An index you take out of the configuration keeps its pages and files in every later generation. Lock files hold its addresses, so nothing that was served goes away.
+- An index you take out of the configuration keeps its pages and files in every later generation. Lock files hold its addresses, so nothing that was served goes away by a sync. `prune` treats it as it does every other index.
+- `prune --delete` is the one thing that removes. It switches the same way, to a generation that no longer lists what it is about to remove, and removes afterwards, so the pages in service never name a file that is gone. It then keeps only that generation.
 - A sync with a failed download does not switch. It exits 1 and the mirror keeps serving the previous generation. Run it again, or pass `--partial` to switch without the files that failed.
 - A file is published only after what it requires has been read and followed. When a wheel's metadata file cannot be fetched, the requirements are read from the wheel itself. When nothing about it can be fetched while dependencies are being worked out, the file counts as failed even if its download succeeds later: the sync does not switch, and the next run reads the requirements from the copy already in place. `--partial` leaves such a file out.
 - A sync that finds nothing new makes no generation and writes nothing.
@@ -144,14 +158,14 @@ What follows from that:
 
 To carry the mirror across an air gap and know that what arrived is the generation someone approved, see [docs/air-gap-transfer.md](docs/air-gap-transfer.md). It is an optional recipe that signs a list of the mirror's contents with your own signing tool and checks it, with `verify --hashes`, before the receiving side switches.
 
-`keep-generations` sets how many generations stay on disk, 2 unless you say otherwise. A generation is only pages, a few megabytes even for a large mirror.
+`keep-generations` sets how many generations stay on disk, 2 unless you say otherwise. A generation is only pages, a few megabytes even for a large mirror. After `prune --delete` only the one in use is left, because the earlier ones list files that are gone.
 
-Two things to know. The directory needs a file system with symbolic links, and copies of it must keep them, as `zfs send` and `rsync -a` do. And the switch is atomic on disk, but a client that is in the middle of an install makes several requests, and those that arrive after the switch get the new pages. Nothing it is told about will be missing, because files are never removed. A client that must see one generation from start to finish can use `http://mirror.example/generations/000042/pypi/simple/` if you serve the whole directory.
+Two things to know. The directory needs a file system with symbolic links, and copies of it must keep them, as `zfs send` and `rsync -a` do. And the switch is atomic on disk, but a client that is in the middle of an install makes several requests, and those that arrive after the switch get the new pages. Nothing it is told about will be missing, because a sync never removes a file. The exception is `prune --delete`: a client that read a page just before it, and is installing for a Python version or platform you took out of the targets, can ask for a file that has since been removed. A client that must see one generation from start to finish can use `http://mirror.example/generations/000042/pypi/simple/` if you serve the whole directory, for as long as that generation is kept.
 
 ## Layout of the code
 
 - `walk.py`, `pages.py`, `dists.py`, `targets.py`: the rules. No network and, apart from opening a downloaded archive, no disk.
-- `net.py`, `store.py`, `sync.py`: asyncio HTTP, the directory with its generations and the switch, and the steps of a sync. Disk work stays off the event loop: aiofiles for reading and for writing downloads, and a worker thread for each write that must be synced and renamed into place.
+- `net.py`, `store.py`, `sync.py`, `prune.py`: asyncio HTTP, the directory with its generations and the switch, the steps of a sync, and what a prune finds and removes. Disk work stays off the event loop: aiofiles for reading and for writing downloads, and a worker thread for each write that must be synced and renamed into place.
 - `verify.py`, `config.py`: checking and settings.
 - `cli.py`, `report.py`, `output.py`: the typer command line, how outcomes are worded, and where text goes.
 
