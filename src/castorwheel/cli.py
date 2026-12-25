@@ -254,9 +254,7 @@ def prune(
 ) -> None:
     """List what the configuration no longer asks for, and with --delete remove it.
 
-    That is every file no configured target can install, as after a Python version is taken
-    out of the targets, and every file no index page names. A sync never removes a file or
-    takes one off its page. This is the one command that does.
+    That is every file no configured target can install, and every file no page lists.
     """
 
     async def work(config: Config, out: Out) -> int:

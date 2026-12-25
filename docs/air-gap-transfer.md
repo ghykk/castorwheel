@@ -212,6 +212,10 @@ $ manifest mirrors/000002 000001 | diff - mirror-000002.manifest
 
 A signature that does not verify, a generation other than the one expected, or a base other than the one in use are handled the same way: nothing is switched.
 
+## After a prune
+
+`castorwheel prune --delete` on the export side switches to a new generation and removes files, for example those of a Python version that reached its end of life. It is carried by the same steps as any other change. `rsync -a --delete` removes from the staged copy what was removed at the source, and the manifest lists only what is left, so `cmp` fails if a removed file is still there. The import in use keeps every file until the switch, because the staged copy only held links to them. The space comes back when the directory of the previous import is removed.
+
 ## With ZFS
 
 `zfs send` and `zfs receive` replace rsync, and snapshots replace the directories. Receive into a dataset that is never served, check the received snapshot where ZFS shows it, under `.zfs/snapshot/000042` of that dataset, and only then serve it, for example from a clone of that snapshot. An incremental stream already refuses to apply to the wrong base. The `base` line in the manifest states the same thing where a person can read and sign it.

@@ -19,6 +19,8 @@ skip-extras = []
 [targets]
 # "supported" means every released Python that has not reached end of life: today 3.11 to 3.15.
 # 3.11 drops out in November 2027. A new Python is added by updating the tool. Or give a list: ["3.12", "3.13"].
+# What was mirrored for a Python that has dropped out stays, and stays listed, until
+# `castorwheel prune --delete` removes it. `castorwheel prune` shows it and its size first.
 python = "supported"
 platforms = [
     "windows-amd64",

@@ -149,7 +149,8 @@ What follows from that:
 - At every moment, `current` is one complete index: the one from before the sync or the one after it. This holds across every index in the mirror, so a new torch and the PyPI packages it needs appear together.
 - A sync that is interrupted, at any point, changes nothing that is served. The next run clears what it left behind.
 - One sync writes to a mirror directory at a time, whatever state directory each works from. A second one ends at once with status 1 and changes nothing. Where the system has no file locks, a sync that finds `current` moved by another one stops before its own switch. `plan` and `verify` only read, and run at any time.
-- An index you take out of the configuration keeps its pages and files in every later generation. Lock files hold its addresses, so nothing that was served goes away.
+- An index you take out of the configuration keeps its pages and files in every later generation. Lock files hold its addresses, so nothing that was served goes away by a sync. `prune` treats it as it does every other index.
+- `prune --delete` is the one thing that removes. It switches the same way, to a generation that no longer lists what it is about to remove, and removes afterwards, so the pages in service never name a file that is gone. It then keeps only that generation.
 - A sync with a failed download does not switch. It exits 1 and the mirror keeps serving the previous generation. Run it again, or pass `--partial` to switch without the files that failed.
 - A file is published only after what it requires has been read and followed. When a wheel's metadata file cannot be fetched, the requirements are read from the wheel itself. When nothing about it can be fetched while dependencies are being worked out, the file counts as failed even if its download succeeds later: the sync does not switch, and the next run reads the requirements from the copy already in place. `--partial` leaves such a file out.
 - A sync that finds nothing new makes no generation and writes nothing.
@@ -157,14 +158,14 @@ What follows from that:
 
 To carry the mirror across an air gap and know that what arrived is the generation someone approved, see [docs/air-gap-transfer.md](docs/air-gap-transfer.md). It is an optional recipe that signs a list of the mirror's contents with your own signing tool and checks it, with `verify --hashes`, before the receiving side switches.
 
-`keep-generations` sets how many generations stay on disk, 2 unless you say otherwise. A generation is only pages, a few megabytes even for a large mirror.
+`keep-generations` sets how many generations stay on disk, 2 unless you say otherwise. A generation is only pages, a few megabytes even for a large mirror. After `prune --delete` only the one in use is left, because the earlier ones list files that are gone.
 
-Two things to know. The directory needs a file system with symbolic links, and copies of it must keep them, as `zfs send` and `rsync -a` do. And the switch is atomic on disk, but a client that is in the middle of an install makes several requests, and those that arrive after the switch get the new pages. Nothing it is told about will be missing, because files are never removed. A client that must see one generation from start to finish can use `http://mirror.example/generations/000042/pypi/simple/` if you serve the whole directory.
+Two things to know. The directory needs a file system with symbolic links, and copies of it must keep them, as `zfs send` and `rsync -a` do. And the switch is atomic on disk, but a client that is in the middle of an install makes several requests, and those that arrive after the switch get the new pages. Nothing it is told about will be missing, because a sync never removes a file. The exception is `prune --delete`: a client that read a page just before it, and is installing for a Python version or platform you took out of the targets, can ask for a file that has since been removed. A client that must see one generation from start to finish can use `http://mirror.example/generations/000042/pypi/simple/` if you serve the whole directory, for as long as that generation is kept.
 
 ## Layout of the code
 
 - `walk.py`, `pages.py`, `dists.py`, `targets.py`: the rules. No network and, apart from opening a downloaded archive, no disk.
-- `net.py`, `store.py`, `sync.py`: asyncio HTTP, the directory with its generations and the switch, and the steps of a sync. Disk work stays off the event loop: aiofiles for reading and for writing downloads, and a worker thread for each write that must be synced and renamed into place.
+- `net.py`, `store.py`, `sync.py`, `prune.py`: asyncio HTTP, the directory with its generations and the switch, the steps of a sync, and what a prune finds and removes. Disk work stays off the event loop: aiofiles for reading and for writing downloads, and a worker thread for each write that must be synced and renamed into place.
 - `verify.py`, `config.py`: checking and settings.
 - `cli.py`, `report.py`, `output.py`: the typer command line, how outcomes are worded, and where text goes.
 

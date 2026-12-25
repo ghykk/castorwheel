@@ -19,7 +19,9 @@ from typer.testing import CliRunner
 
 from castorwheel import cli
 from castorwheel.config import load
+from castorwheel.prune import remove
 from castorwheel.store import Busy, generation
+from castorwheel.targets import build
 
 ROOT = Path(__file__).parent.parent
 CI = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -146,6 +148,40 @@ def test_the_checks_in_the_transfer_guide_catch_a_copy_that_is_not_what_was_sign
         assert result.exit_code == 1 and "has the wrong hash" in result.stdout
     else:  # a file no page names is no fault of the index: only the manifest can know
         assert result.exit_code == 0
+
+
+@needs_tools
+def test_a_prune_is_carried_across_by_the_steps_of_the_transfer_guide(tmp_path, site):
+    assert "## After a prune" in GUIDE
+    cfg, index = config(tmp_path), pypi()
+    index.add("lib", wheel("lib", "5.0", tag="cp312-none-any"))
+    assert export(cfg, index) == "000001"
+    carry = "flock mirror/.lock rsync -a --delete mirror/ transfer/"
+    assert site(f"{carry} && manifest transfer none > first.manifest") == (0, "")
+    assert site("mkdir imports && rsync -a transfer/ imports/000001/")[0] == 0
+    old = "lib-5.0-cp312-none-any.whl"
+    assert list((tmp_path / "imports/000001").rglob(old))
+
+    # Python 3.12 leaves the targets on the export side, and what only it could use goes
+    newer = build(["3.13"], sorted({t.platform.name for t in cfg.targets}))
+    count, _ = remove(cfg.mirror, newer)
+    assert count == 2 and generation(cfg.mirror) == "000002"
+    assert site(f"{carry} && manifest transfer 000001 > second.manifest") == (0, "")
+    assert old not in (tmp_path / "second.manifest").read_text()
+    stage = "cp -al imports/000001 imports/000002 && rsync -a --delete transfer/ imports/000002/"
+    assert site(stage)[0] == 0
+    assert site("manifest imports/000002 000001 | cmp - second.manifest") == (0, "")
+    assert site.verify(tmp_path / "imports/000002").exit_code == 0
+    assert not list((tmp_path / "imports/000002").rglob(old))
+    # the import in use is as it was, down to the file that was removed from the next
+    assert list((tmp_path / "imports/000001").rglob(old))
+    assert site("manifest imports/000001 none | cmp - first.manifest") == (0, "")
+    # and a staged copy that kept the removed file is caught
+    kept = next((tmp_path / "imports/000001").rglob(old))
+    there = tmp_path / "imports/000002" / kept.relative_to(tmp_path / "imports/000001")
+    there.parent.mkdir(parents=True)
+    shutil.copy(kept, there)
+    assert site("manifest imports/000002 000001 | cmp - second.manifest")[0] == 1
 
 
 def test_every_check_in_the_transfer_guide_names_its_directory():
