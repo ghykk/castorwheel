@@ -90,15 +90,6 @@ class Platform:
             tags.append(tag)
         return f"{stem}-{'.'.join(dict.fromkeys(tags))}.whl"
 
-    def liking(self, filename: str) -> int:
-        """How far down this platform's list a wheel's best platform tag is: lower is preferred.
-
-        Between wheels that differ only in platform, a client installs the one this is lowest
-        for, which on Linux is the one built for the newest glibc the system has.
-        """
-        tags = filename.removesuffix(".whl").rpartition("-")[2].split(".")
-        return min((self.tags.index(t) for t in tags if t in self.tags), default=len(self.tags))
-
 
 @dataclass(frozen=True)
 class Target:
@@ -106,14 +97,24 @@ class Target:
     platform: Platform
 
     @cached_property
-    def tags(self) -> frozenset[Tag]:
+    def order(self) -> dict[Tag, int]:
+        """Every tag this target installs, with its place in a client's order: 0 is tried first.
+
+        Of the wheels of one release a client installs the one whose best tag comes first
+        here. The kind of Python decides before the platform does, and among platforms the
+        newest glibc the system has comes first.
+        """
         version = tuple(int(p) for p in self.python.split("."))
         interpreter = "cp" + "".join(map(str, version))
-        return frozenset(
-            cpython_tags(version, abis=[interpreter], platforms=self.platform.tags)
-        ) | frozenset(
-            compatible_tags(version, interpreter=interpreter, platforms=self.platform.tags)
-        )
+        found = [
+            *cpython_tags(version, abis=[interpreter], platforms=self.platform.tags),
+            *compatible_tags(version, interpreter=interpreter, platforms=self.platform.tags),
+        ]
+        return {tag: place for place, tag in reversed(list(enumerate(found)))}
+
+    @cached_property
+    def tags(self) -> frozenset[Tag]:
+        return frozenset(self.order)
 
     @cached_property
     def environments(self) -> list[dict[str, str]]:

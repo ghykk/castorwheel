@@ -267,6 +267,20 @@ class Store:
         return count, bad
 
 
+def snapshot(mirror: Path, upstreams: Iterable[str]) -> dict[str, Store]:
+    """Every index, reading the one generation in use now, wherever `current` goes afterwards.
+
+    `Store.pinned` looks at `current` once for each index. A switch between two of those
+    looks would set an index of one generation beside an index of the next, which is a
+    mirror that was never published. Here `current` is followed once, for all of them.
+    """
+    try:
+        root = (mirror / CURRENT).resolve(strict=True)
+    except OSError:  # nothing was published through `current`, so there is nothing to mix
+        return {name: Store(mirror, name).pinned() for name in upstreams}
+    return {name: Store(mirror, name, root / name) for name in upstreams}
+
+
 def generation(mirror: Path) -> str | None:
     """The name of the generation in use, or None before the first sync."""
     try:
