@@ -26,8 +26,11 @@ names a file that is gone.
 import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from castorwheel import pages
 from castorwheel.pages import File
@@ -51,13 +54,28 @@ class Found:
 def installable(entry: dict[str, Any], targets: list[Target]) -> bool:
     """Whether some configured target could install the file a page entry names.
 
-    A name that cannot be read is no ground for removing a file, so it counts as installable.
+    This decides what is removed, so wherever it cannot be sure it says yes. A name or a
+    bound that cannot be read is no ground for removing a file. And where a sync asks
+    whether the first or a late patch release of a Python version meets `Requires-Python`,
+    which is enough to choose what to fetch, this asks it of every patch release: a file
+    that 3.13.2 alone can install is still one that a target can install.
     """
-    f = File(entry["filename"], "", requires_python=entry.get("requires-python"))
     try:
-        return bool(fits(f, targets))
+        by_tags = fits(File(entry["filename"], ""), targets)
     except ValueError:
         return True
+    bound = entry.get("requires-python") or ""
+    return any(_admits(bound, t.python) for t in by_tags)
+
+
+@lru_cache(None)
+def _admits(bound: str, python: str) -> bool:
+    """Whether some release of this Python version, such as 3.13, meets a `Requires-Python`."""
+    try:
+        spec = SpecifierSet(bound)
+    except InvalidSpecifier:
+        return True
+    return any(spec.contains(f"{python}.{patch}", prereleases=True) for patch in range(100))
 
 
 def find(mirror: Path, targets: list[Target]) -> Found:
@@ -116,11 +134,13 @@ def remove(
 
 
 def _indexes(mirror: Path) -> dict[str, Store]:
-    """Every index the generation in use serves, configured still or not, read from it alone."""
+    """Every index in the generation in use, configured still or not, read from it alone.
+
+    One that nothing was published to is among them. It has no pages, and still has its
+    record of what its upstream could not serve, which `verify` goes by.
+    """
     live = (mirror / CURRENT).resolve()
-    return {
-        p.name: Store(mirror, p.name, p) for p in sorted(live.iterdir()) if (p / "simple").is_dir()
-    }
+    return {p.name: Store(mirror, p.name, p) for p in sorted(live.iterdir()) if p.is_dir()}
 
 
 def _trimmed(stores: dict[str, Store], targets: list[Target]) -> Iterator[tuple[str, bytes]]:
@@ -149,13 +169,13 @@ def _trimmed(stores: dict[str, Store], targets: list[Target]) -> Iterator[tuple[
             for page, content in zip(PAGES, made, strict=True):
                 yield f"{name}/simple/{project}/{page}", content
         simple = store.live / "simple"
-        root = (
-            ((simple / PAGES[0]).read_bytes(), (simple / PAGES[1]).read_bytes())
-            if listed == store.projects()
-            else pages.render_root(listed)
-        )
-        for page, content in zip(PAGES, root, strict=True):
-            if listed:
+        if listed:
+            root = (
+                ((simple / PAGES[0]).read_bytes(), (simple / PAGES[1]).read_bytes())
+                if listed == store.projects()
+                else pages.render_root(listed)
+            )
+            for page, content in zip(PAGES, root, strict=True):
                 yield f"{name}/simple/{page}", content
         for rel in store.beside():
             yield f"{name}/{rel}", (store.live / rel).read_bytes()

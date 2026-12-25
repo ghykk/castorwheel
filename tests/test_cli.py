@@ -397,6 +397,20 @@ def test_prune_goes_by_platform_as_it_does_by_python(run):
     assert len(on_disk(run.mirror)) == 8 and run("verify", "--hashes", toml=linux).exit_code == 0
 
 
+def test_prune_carries_an_index_that_nothing_was_published_to(run):
+    empty = '[upstream.empty]\nurl = "https://other.test/simple"\nowns = ["extra"]\n'
+    both, newer = for_pythons("3.12", "3.13") + empty, for_pythons("3.13") + empty
+    assert run("sync", toml=both, index=[by_python(), Index("other.test")]).exit_code == 0
+    kept = (run.mirror / "current/empty/unavailable.json").read_bytes()
+    assert not (run.mirror / "current/empty/simple").exists()
+    assert "Switched to generation 000002" in run("prune", "--delete", toml=newer).stdout
+    # what the index holds beside pages, and its link to its files, are in the new generation
+    assert (run.mirror / "current/empty/unavailable.json").read_bytes() == kept
+    assert (run.mirror / "current/empty/files").is_dir()
+    checked = run("verify", "--hashes", toml=newer)
+    assert checked.exit_code == 0 and "empty: 0 files checked, 0 problems" in checked.stdout
+
+
 def test_prune_covers_an_index_that_is_no_longer_configured(run):
     both, newer = for_pythons("3.12", "3.13"), for_pythons("3.13")
     other = Index("other.test")
