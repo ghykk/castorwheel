@@ -37,6 +37,7 @@ from typing import Any
 from urllib.parse import quote
 
 from packaging.requirements import Requirement
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
@@ -237,6 +238,18 @@ def _view(
     return (root / "simple").as_uri()
 
 
+@functools.cache
+def _asked(bound: str, python: str) -> bool:
+    """Whether uv, asked about this Python, takes a file with this Requires-Python.
+
+    uv is asked about a version without a patch number, and reads that as its first release.
+    """
+    try:
+        return SpecifierSet(bound).contains(f"{python}.0", prereleases=True)
+    except InvalidSpecifier:
+        return True
+
+
 def _renames(target: Target, files: list[dict[str, Any]]) -> dict[str, str | None]:
     """The files of one page that uv is to see under another name, or not at all (None).
 
@@ -249,8 +262,9 @@ def _renames(target: Target, files: list[dict[str, Any]]) -> dict[str, str | Non
     can install: the one a client there installs, by `Target.order`, with a wheel that is not
     withdrawn before one that is and the higher build number between wheels alike in that.
     The others are left out. A release with no wheel to rename stays as it is, since uv
-    orders those wheels as the target does. So does every wheel the target cannot install:
-    uv refuses it here as well, and it is not for this target to say what another reads.
+    orders those wheels as the target does. So does every wheel the target cannot install,
+    by its tags or by the Python it asks for: uv refuses it here as well, and a wheel that
+    uv refuses must not be the one that is left.
     """
     releases: dict[Version, list[tuple[tuple[bool, int, tuple[Any, ...]], str]]] = {}
     for f in files:
@@ -259,7 +273,7 @@ def _renames(target: Target, files: list[dict[str, Any]]) -> dict[str, str | Non
         except ValueError:  # not a wheel, or not one a client can read
             continue
         places = [target.order[tag] for tag in tags if tag in target.order]
-        if places:
+        if places and _asked(f.get("requires-python") or "", target.python):
             wanted = (f["yanked"] is False, -min(places), tuple(build))
             releases.setdefault(version, []).append((wanted, f["filename"]))
     out: dict[str, str | None] = {}

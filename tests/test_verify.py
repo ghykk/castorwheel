@@ -412,6 +412,42 @@ def test_each_python_reads_the_wheel_of_a_release_that_it_would_install(tmp_path
     }
 
 
+@needs_uv
+def test_a_wheel_under_an_older_name_for_its_glibc_is_read_before_one_for_an_older_glibc(tmp_path):
+    """manylinux2014 is glibc 2.17, which a client takes before a wheel for 2.12. The third
+    wheel is for another kind of Python, and only makes the release one with a wheel to
+    rename."""
+    index = Index("pypi.test")
+    index.add(
+        "radio",
+        wheel("radio", "1.0", ["ghost"], tag="cp313-cp313-manylinux2014_x86_64"),
+        wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_12_x86_64"),
+        wheel("radio", "1.0", tag="cp312-abi3-manylinux_2_41_x86_64"),
+    )
+    cfg = newer_glibc(tmp_path, '"radio"')
+    sync(cfg, index)
+    assert set(by_platform(cfg, "radio").values()) == {"failed"}  # with or without a view
+
+
+@needs_uv
+def test_a_wheel_the_python_is_too_old_for_does_not_hide_the_one_it_installs(tmp_path):
+    """Wheels of one release can ask for different Pythons. The wheel for the newer glibc
+    wants Python 3.13, so Python 3.12 installs the other, and reads what that one needs."""
+    index = Index("pypi.test")
+    index.add(
+        "radio",
+        wheel("radio", "1.0", ["ghost"], python=">=3.13", tag="py3-none-manylinux_2_41_x86_64"),
+        wheel("radio", "1.0", python=">=3.12", tag="py3-none-manylinux_2_28_x86_64"),
+    )
+    cfg = newer_glibc(tmp_path, '"radio"')
+    cfg = replace(cfg, targets=targets.build(["3.12", "3.13"], ["debian-13-x86_64"]))
+    sync(cfg, index)
+    assert outcome(cfg) == {
+        ("radio", "3.12", "debian-13-x86_64"): "ok",
+        ("radio", "3.13", "debian-13-x86_64"): "failed",
+    }
+
+
 def test_only_the_wheels_one_target_chooses_between_are_renamed_or_left_out():
     def named(*tags, version="1.0"):
         return [f"radio-{version}-{tag}.whl" for tag in tags]
@@ -437,6 +473,11 @@ def test_only_the_wheels_one_target_chooses_between_are_renamed_or_left_out():
         for_312[0]: "radio-1.0-cp312-cp312-manylinux_2_40_x86_64.whl"
     }
     assert _renames(targets.Target("3.11", debian), files) == {}
+    # a wheel that asks for a newer Python is not one this target chooses between
+    files[0]["requires-python"] = ">=3.14"
+    assert _renames(targets.Target("3.13", debian), files) == {}
+    files[1]["requires-python"] = ">=3.14"
+    assert _renames(targets.Target("3.14", debian), files) == {}  # their tags are for 3.13
 
 
 def overtaken(monkeypatch, publish):

@@ -499,6 +499,24 @@ def test_a_target_looks_for_its_own_kind_of_python_first_and_then_the_newest_gli
     assert target.tags == frozenset(target.order)
 
 
+def test_an_older_name_for_a_glibc_comes_right_after_the_newer_name_for_the_same_one():
+    """manylinux2014 is glibc 2.17, manylinux2010 is 2.12 and manylinux1 is 2.5. A client
+    takes a manylinux2014 wheel before one for glibc 2.16 or 2.12."""
+    target = Target("3.13", Platform.parse("debian-13-x86_64"))
+
+    def place(platform):
+        (found,) = parse_tag(f"cp313-cp313-{platform}_x86_64")
+        return target.order[found]
+
+    names = ["manylinux_2_18", "manylinux_2_17", "manylinux2014", "manylinux_2_16"]
+    names += ["manylinux_2_12", "manylinux2010", "manylinux_2_11"]
+    names += ["manylinux_2_5", "manylinux1", "linux"]
+    assert sorted(names, key=place) == names
+    arm = Platform.parse("ubuntu-24.04-aarch64").tags
+    assert arm.index("manylinux2014_aarch64") == arm.index("manylinux_2_17_aarch64") + 1
+    assert "manylinux2010_aarch64" not in arm and "manylinux1_aarch64" not in arm
+
+
 def test_supported_pythons_follow_the_calendar():
     assert supported(date(2026, 12, 24)) == ["3.11", "3.12", "3.13", "3.14", "3.15"]
     assert supported(date(2027, 11, 1)) == ["3.12", "3.13", "3.14", "3.15"]

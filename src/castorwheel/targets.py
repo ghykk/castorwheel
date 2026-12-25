@@ -33,7 +33,10 @@ PYTHONS = {
     "3.14": (date(2025, 10, 7), date(2030, 10, 31)),
     "3.15": (date(2026, 10, 9), date(2031, 10, 31)),
 }
-LEGACY = {"x86_64": ["manylinux2014", "manylinux2010", "manylinux1"], "aarch64": ["manylinux2014"]}
+# The older name for a glibc 2 release, by its minor version, and which of those names each
+# architecture has.
+LEGACY = {17: "manylinux2014", 12: "manylinux2010", 5: "manylinux1"}
+NAMED = {"x86_64": {17, 12, 5}, "aarch64": {17}}
 # The newest glibc that uv has a platform name for, as of uv 0.14. Raise it when uv adds one.
 UV_GLIBC = (2, 40)
 MANYLINUX = re.compile(r"manylinux_(\d+)_(\d+)_(\w+)")
@@ -60,8 +63,12 @@ class Platform:
         if self.glibc is None:
             return [self.arch]
         major, minor = self.glibc
-        modern = [f"manylinux_{major}_{m}_{self.arch}" for m in range(minor, 4, -1)]
-        return modern + [f"{p}_{self.arch}" for p in LEGACY[self.arch]] + [f"linux_{self.arch}"]
+        out = []
+        for m in range(minor, 4, -1):
+            out.append(f"manylinux_{major}_{m}_{self.arch}")
+            if m in NAMED[self.arch]:  # right after the newer name for the same glibc
+                out.append(f"{LEGACY[m]}_{self.arch}")
+        return [*out, f"linux_{self.arch}"]
 
     @property
     def uv_name(self) -> str:
