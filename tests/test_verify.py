@@ -6,11 +6,13 @@
 
 import asyncio
 import shutil
+from pathlib import Path
 
 import pytest
 from fake import Index, wheel
 from test_mirror import config, pypi, sync
 
+from castorwheel.config import load
 from castorwheel.verify import NOTHING, UPSTREAM, cases, resolve
 
 needs_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed")
@@ -180,3 +182,172 @@ def test_every_version_checks_only_versions_the_requirement_accepts(tmp_path):
     found = outcome(cfg, versions=True)
     pins = {r for r, _, _ in found if "==" in r}
     assert pins == {"lib==2.0", "lib==3.0"} and set(found.values()) == {"ok"}
+
+
+GLIBC = """
+[targets]
+python = ["3.13"]
+platforms = ["ubuntu-24.04-x86_64", "debian-13-x86_64", "ubuntu-26.04-x86_64"]
+[upstream.pypi]
+url = "https://pypi.test/simple"
+packages = [{packages}]
+"""
+SDR = """
+[upstream.sdr]
+url = "https://sdr.test/simple"
+packages = ["radio"]
+owns = ["radio"]
+"""
+
+
+def newer_glibc(tmp_path, packages, more=""):
+    """Targets with glibc 2.39, 2.41 and 2.43. uv has a name for the first of these only."""
+    (tmp_path / "castorwheel.toml").write_text(GLIBC.format(packages=packages) + more)
+    return load(tmp_path / "castorwheel.toml")
+
+
+def by_platform(cfg, requirement):
+    return {
+        platform: result
+        for (asked, _, platform), result in outcome(cfg).items()
+        if asked == requirement
+    }
+
+
+@needs_uv
+def test_a_wheel_for_a_glibc_newer_than_uv_can_name_passes_where_the_target_installs_it(tmp_path):
+    index = Index("pypi.test")
+    index.add("radio", wheel("radio", "1.0", ["lib"], tag="cp313-cp313-manylinux_2_41_x86_64"))
+    index.add("lib", wheel("lib", "1.0"))
+    cfg = newer_glibc(tmp_path, '"radio"')
+    sync(cfg, index)
+    assert by_platform(cfg, "radio") == {
+        "ubuntu-24.04-x86_64": "skipped",  # glibc 2.39 has no wheel, and upstream had none
+        "debian-13-x86_64": "ok",
+        "ubuntu-26.04-x86_64": "ok",
+    }
+
+
+@needs_uv
+def test_a_wheel_for_a_glibc_newer_than_the_target_has_still_fails_there(tmp_path):
+    index = Index("pypi.test")
+    index.add("app", wheel("app", "1.0", ["radio"]))
+    index.add("radio", wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_42_x86_64"))
+    cfg = newer_glibc(tmp_path, '"app"')
+    sync(cfg, index)
+    assert by_platform(cfg, "app") == {
+        "ubuntu-24.04-x86_64": "failed",
+        "debian-13-x86_64": "failed",  # glibc 2.41 cannot install a wheel built for 2.42
+        "ubuntu-26.04-x86_64": "ok",
+    }
+
+
+@needs_uv
+def test_a_target_falls_back_to_the_newest_version_its_glibc_can_install(tmp_path):
+    index = Index("pypi.test")
+    index.add("app", wheel("app", "1.0", ["radio>=2"]))
+    index.add(
+        "radio",
+        wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_28_x86_64"),
+        wheel("radio", "2.0", tag="cp313-cp313-manylinux_2_41_x86_64"),
+        wheel("radio", "3.0", tag="cp313-cp313-manylinux_2_42_x86_64"),
+    )
+    cfg = newer_glibc(tmp_path, '"app"')
+    sync(cfg, index)
+    assert by_platform(cfg, "app") == {
+        "ubuntu-24.04-x86_64": "failed",  # only radio 1.0 installs on glibc 2.39
+        "debian-13-x86_64": "ok",  # radio 2.0, past 3.0 which glibc 2.41 cannot install
+        "ubuntu-26.04-x86_64": "ok",
+    }
+
+
+@needs_uv
+def test_an_owned_wheel_for_a_newer_glibc_is_found_from_the_default_index(tmp_path):
+    main, sdr = Index("pypi.test"), Index("sdr.test")
+    main.add("app", wheel("app", "1.0", ["radio>=2"]))
+    sdr.add(
+        "radio",
+        wheel("radio", "2.0+1", ["lib"], tag="cp313-cp313-manylinux_2_41_x86_64"),
+        wheel("radio", "2.0+1", ["lib"], tag="cp313-cp313-manylinux_2_41_aarch64"),
+    )
+    main.add("lib", wheel("lib", "1.0"))
+    cfg = newer_glibc(tmp_path, '"app"', SDR)
+    sync(cfg, main, sdr)
+    assert by_platform(cfg, "app") == {
+        "ubuntu-24.04-x86_64": "failed",
+        "debian-13-x86_64": "ok",
+        "ubuntu-26.04-x86_64": "ok",
+    }
+    assert by_platform(cfg, "radio")["debian-13-x86_64"] == "ok"
+
+
+@needs_uv
+def test_the_check_for_a_newer_glibc_leaves_the_mirror_and_the_state_as_they_were(tmp_path):
+    index = Index("pypi.test")
+    index.add("radio", wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_41_x86_64"))
+    cfg = newer_glibc(tmp_path, '"radio"')
+    sync(cfg, index)
+
+    def tree(root):
+        return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+
+    before = tree(cfg.mirror)
+    assert by_platform(cfg, "radio")["debian-13-x86_64"] == "ok"
+    assert tree(cfg.mirror) == before
+    assert not list(cfg.state.glob("verify-*"))
+
+
+@needs_uv
+def test_of_two_wheels_for_newer_glibcs_uv_reads_the_one_the_target_would_install(tmp_path):
+    """Wheels of one release can need different things, and a client reads only the one it
+    prefers: the wheel for the newest glibc it has."""
+    index = Index("pypi.test")
+    index.add(
+        "radio",
+        wheel("radio", "1.0", ["ghost"], tag="cp313-cp313-manylinux_2_41_x86_64"),
+        wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_42_x86_64"),
+    )
+    cfg = newer_glibc(tmp_path, '"radio"')
+    sync(cfg, index)
+    found = by_platform(cfg, "radio")
+    assert found["debian-13-x86_64"] == "failed"  # its wheel needs `ghost`, which nothing has
+    assert found["ubuntu-26.04-x86_64"] == "ok"  # glibc 2.43 takes the wheel for 2.42
+
+
+@needs_uv
+def test_a_wheel_for_a_newer_glibc_is_read_before_one_for_the_newest_uv_can_name(tmp_path):
+    index = Index("pypi.test")
+    index.add(
+        "radio",
+        wheel("radio", "1.0", ["ghost"], tag="cp313-cp313-manylinux_2_40_x86_64"),
+        wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_41_x86_64"),
+    )
+    cfg = newer_glibc(tmp_path, '"radio"')
+    sync(cfg, index)
+    assert by_platform(cfg, "radio")["debian-13-x86_64"] == "ok"
+
+
+@needs_uv
+def test_a_newer_glibc_is_checked_from_a_configuration_named_by_a_relative_path(
+    tmp_path, monkeypatch
+):
+    index = Index("pypi.test")
+    index.add("radio", wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_41_x86_64"))
+    newer_glibc(tmp_path, '"radio"')
+    monkeypatch.chdir(tmp_path)
+    cfg = load(Path("castorwheel.toml"))  # as `castorwheel verify` reads it by default
+    assert not cfg.state.is_absolute()
+    sync(cfg, index)
+    assert by_platform(cfg, "radio")["debian-13-x86_64"] == "ok"
+
+
+@needs_uv
+def test_a_withdrawn_wheel_for_a_newer_glibc_does_not_hide_one_that_is_not(tmp_path):
+    index = Index("pypi.test")
+    old = wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_40_x86_64")
+    new = wheel("radio", "1.0", ["ghost"], tag="cp313-cp313-manylinux_2_41_x86_64")
+    index.add("radio", old, new)
+    index.yanked.add(new[0])
+    cfg = newer_glibc(tmp_path, '"radio"')
+    sync(cfg, index)
+    assert by_platform(cfg, "radio")["debian-13-x86_64"] == "ok"

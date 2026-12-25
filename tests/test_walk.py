@@ -16,7 +16,7 @@ from packaging.version import Version
 
 from castorwheel.dists import Info
 from castorwheel.pages import File, Page
-from castorwheel.targets import build, supported
+from castorwheel.targets import Platform, build, supported
 from castorwheel.walk import Key, Upstream, Walk, WantPage, builds, fits
 
 LINUX = build(["3.12", "3.13"], ["ubuntu-24.04-x86_64"])
@@ -452,6 +452,39 @@ def test_platforms_have_names_uv_knows():
         for t in build(["3.13"], ["windows-amd64", "ubuntu-24.04-aarch64", "ubuntu-26.10-x86_64"])
     ]
     assert names == ["x86_64-pc-windows-msvc", "aarch64-manylinux_2_39", "x86_64-manylinux_2_40"]
+
+
+def test_a_wheel_for_a_glibc_uv_cannot_name_is_renamed_only_where_the_platform_installs_it():
+    debian, older, newest = (
+        Platform.parse(name)
+        for name in ("debian-13-x86_64", "ubuntu-24.04-x86_64", "ubuntu-26.04-x86_64")
+    )
+    for_241 = "uhd-4.11.0.0+3-cp313-cp313-manylinux_2_41_x86_64.whl"
+    as_240 = "uhd-4.11.0.0+3-cp313-cp313-manylinux_2_40_x86_64.whl"
+    for_242 = "uhd-4.9.0.1+1-cp313-cp313-manylinux_2_42_x86_64.whl"
+    assert debian.uv_filename(for_241) == as_240 == newest.uv_filename(for_241)
+    assert debian.uv_filename(for_242) == for_242  # glibc 2.41 cannot install it, so uv must not
+    assert newest.uv_filename(for_242) == "uhd-4.9.0.1+1-cp313-cp313-manylinux_2_40_x86_64.whl"
+    assert older.uv_filename(for_241) == for_241  # uv can be asked about glibc 2.39 as it is
+    assert Platform.parse("windows-amd64").uv_filename(for_241) == for_241
+    # another architecture, a glibc uv can name, and a source archive are left alone
+    for name in (
+        "uhd-4.11.0.0+3-cp313-cp313-manylinux_2_41_aarch64.whl",
+        "numpy-2.4.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+        "manylinux_2_41_x86_64-1.0.tar.gz",
+    ):
+        assert newest.uv_filename(name) == name
+    both = "x-1-cp313-cp313-manylinux_2_41_x86_64.manylinux_2_42_x86_64.whl"
+    assert debian.uv_filename(both) == (
+        "x-1-cp313-cp313-manylinux_2_40_x86_64.manylinux_2_42_x86_64.whl"
+    )
+    assert newest.uv_filename(both) == "x-1-cp313-cp313-manylinux_2_40_x86_64.whl"
+
+
+def test_a_platform_likes_the_wheel_for_the_newest_glibc_it_has_best():
+    newest = Platform.parse("ubuntu-26.04-x86_64")  # glibc 2.43
+    names = [f"x-1-cp313-cp313-manylinux_2_{minor}_x86_64.whl" for minor in (28, 41, 42, 44)]
+    assert sorted(names, key=newest.liking) == [names[2], names[1], names[0], names[3]]
 
 
 def test_supported_pythons_follow_the_calendar():
