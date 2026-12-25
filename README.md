@@ -13,7 +13,7 @@ Mirrors the Python packages you name, and everything they need, into a plain dir
 1. **Mirror what is named, and everything it needs.** Not all of PyPI: the packages you name, their dependencies, their optional dependencies and their build tools, from the lowest version anything asks for upward, for the Python versions and platforms you list.
 2. **Serve only what is held.** Every page is rewritten to list exactly the files in the mirror, so a client can never resolve to something that is not there.
 3. **Switch over atomically.** A sync builds the complete index of every upstream off to the side, then puts it in service in one step. Readers and snapshots see the whole previous index or the whole new one, never a mixture. An interrupted or failed sync changes nothing that is served. See [Atomic switch-over](#atomic-switch-over).
-4. **Stay a plain directory.** Files are written once and never change, and the mirror only grows, so a snapshot is consistent and the difference between two snapshots is the new files and a few small pages.
+4. **Stay a plain directory.** Files are written once and never change, and a sync only adds to the mirror, so a snapshot is consistent and the difference between two snapshots is the new files and a few small pages. Only `prune --delete` removes anything, and it too leaves a consistent directory at every moment.
 5. **One index per upstream.** PyPI and each PyTorch build keep their own index, as pip and uv expect.
 
 ## Use
@@ -25,14 +25,20 @@ Mirrors the Python packages you name, and everything they need, into a plain dir
     castorwheel sync               # download, then switch the whole index over in one step
     castorwheel verify --resolve   # check the files, then have uv resolve every requirement on every target
 
-To add a package, add a line to the configuration and run `sync` again. Files already mirrored are never removed, even if they disappear upstream. `sync` lists those.
+To add a package, add a line to the configuration and run `sync` again. Files already mirrored are never removed by a sync, even if they disappear upstream. `sync` lists those.
 
-Removing files is a command of its own, because a lock file may hold a file's address long after the index stopped listing it:
+A sync only ever adds: it never takes a file off a page and never removes one, so that what resolved yesterday resolves today and a lock file that holds a file's address still installs. Making the mirror smaller is a command of its own:
 
-    castorwheel prune              # list the files that no page of the index names any more
-    castorwheel prune --delete     # remove them
+    castorwheel prune              # list what the configuration no longer asks for, and its size
+    castorwheel prune --delete     # remove it
 
-`prune` goes by the generation in use. What it finds are the files of a package that moved to another index, and files that a sync which did not switch left in place for the next one, which would then fetch them again. Run it when no client still needs those addresses. While a sync is writing, `--delete` ends with status 1 and removes nothing, and a `--delete` that is stopped keeps a sync out until it has really stopped removing. It also refuses when `verify` would find an index's pages damaged, or `current` leading nowhere, since pages that are missing say nothing about what they listed.
+Its main use is a Python version that reached its end of life. Take the version out of `[targets]`, or leave `python = "supported"` to do so by itself, and `prune` finds every file that no configured target can install any more: the wheels built for that version, and whole releases that require it. Wheels that later versions can use too, such as `abi3` and pure Python ones, stay. The same holds for a platform taken out of the targets. No request is made: the decision comes from the configuration and the mirror's own pages, and since no target that is left could ever be given such a file, nothing they resolve to changes.
+
+`prune` also finds files that no page lists. Those are the files of a package that moved to another index, and files that a sync which did not switch left in place for the next one, which would then fetch them again.
+
+`--delete` first switches to a new generation whose pages no longer list the files, the way a sync switches, and only then removes them, so no page a client is given names a file that is gone. Earlier generations list them and are removed as well. If it is stopped partway, the mirror still passes `verify` and the next `prune --delete` removes the rest. A later sync does not bring the files back. Run it when no client needs those files any more: a lock file made for the Python version that left will not install from this mirror afterwards. While a sync is writing, `--delete` ends with status 1 and removes nothing, and a `--delete` that is stopped keeps a sync out until it has really stopped removing. `prune` refuses when `verify` would find an index's pages damaged, or `current` leading nowhere, since pages that are missing say nothing about what they listed.
+
+What `prune` does not do yet: it leaves a package you took out of the configuration, and versions below a minimum you raised later, because telling those apart from what something still needs takes the indexes' own pages.
 
 `verify` needs no network and no uv. It reads each index's list of projects and fails when a listed project lacks either of its pages, or a page names a file that is absent or of the wrong size. `--hashes` also reads every file and compares its hash. It fails too when `current` is missing, is not a link, or points to a generation that is not there, because nothing is served from such a directory. `sync` refuses such a mirror too and changes nothing: without the link it would take the mirror for a new one and clear its generations away. Its message gives the `ln -s` command that puts the link back. A first sync that was stopped, even just before its switch, is simply taken up again. An index that nothing was published to is sound and passes. Run it on a copy of the mirror to see that the copy is whole.
 

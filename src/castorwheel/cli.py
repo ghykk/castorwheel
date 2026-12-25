@@ -10,6 +10,7 @@ What a command does lives in `sync` and `verify`, and how its outcome reads live
 import asyncio
 import contextlib
 import json
+import threading
 import tomllib
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, replace
@@ -19,12 +20,13 @@ from typing import Annotated, Any
 import typer
 from typer import rich_utils
 
+from castorwheel import prune as prune_module
 from castorwheel import report
 from castorwheel.config import Config, ConfigError, load
 from castorwheel.net import FetchError, Net
 from castorwheel.output import LOG, SYSLOG_SOCKET, Out, setup_logging
 from castorwheel.pages import PageError
-from castorwheel.store import CURRENT, Store, discard, locked, unlisted, unusable, writing
+from castorwheel.store import CURRENT, Abandoned, Store, locked, unusable, writing
 from castorwheel.sync import Mirror
 from castorwheel.verify import resolve
 
@@ -250,10 +252,11 @@ def prune(
     ] = False,
     everything: All = False,
 ) -> None:
-    """List the files that no index page names any more, and with --delete remove them.
+    """List what the configuration no longer asks for, and with --delete remove it.
 
-    A sync never removes a file, so that a lock file holding its address still installs.
-    This is the one command that does. It goes by the generation in use.
+    That is every file no configured target can install, as after a Python version is taken
+    out of the targets, and every file no index page names. A sync never removes a file or
+    takes one off its page. This is the one command that does.
     """
 
     async def work(config: Config, out: Out) -> int:
@@ -263,23 +266,37 @@ def prune(
 
 
 async def pruning(config: Config, out: Out, delete: bool, limit: int) -> int:
+    stop = threading.Event()
+
+    def show(found: prune_module.Found, switched: str | None = None) -> None:
+        for upstream in sorted({*found.stranded, *found.unlisted}):
+            report.show_stranded(out, upstream, found.stranded.get(upstream, []), limit)
+            report.show_unlisted(
+                out, config.mirror, upstream, found.unlisted.get(upstream, []), limit
+            )
+        if switched:
+            out.line(f"Switched to generation {switched}, which lists none of them")
+
     def run() -> None:
+        if not delete:
+            found = prune_module.find(config.mirror, config.targets)
+            show(found)
+            if found:
+                out.line("Nothing was removed. Run this again with --delete to remove them")
+            return
         # Removing is writing: a sync must not be putting files in place meanwhile, which
         # are unlisted until it switches. The lock is taken and given back here, in the
         # thread that removes. Stopping the command stops the wait for this thread and not
         # the thread, so a lock around the wait would be gone while files still went.
-        with writing(config.mirror) if delete else contextlib.nullcontext():
-            found = unlisted(config.mirror)
-            for upstream, paths in found.items():
-                report.show_unlisted(out, config.mirror, upstream, paths, limit)
-            count = sum(map(len, found.values()))
-            if delete:
-                discard(path for paths in found.values() for path in paths)
-                out.line(f"Removed {count} files")
-            elif count:
-                out.line("Nothing was removed. Run this again with --delete to remove them")
+        with writing(config.mirror), contextlib.suppress(Abandoned):
+            count, freed = prune_module.remove(config.mirror, config.targets, stop.is_set, show)
+            out.line(f"Removed {count} files, {report.size(freed)}")
 
-    await asyncio.to_thread(run)
+    try:
+        await asyncio.to_thread(run)
+    except asyncio.CancelledError:
+        stop.set()  # the thread cannot be stopped from here: it ends at its next step
+        raise
     return 0
 
 

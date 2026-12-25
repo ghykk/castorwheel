@@ -197,6 +197,10 @@ class Store:
     def projects(self) -> list[str]:
         return sorted(p.parent.name for p in self.live.glob("simple/*/index.json"))
 
+    def beside(self) -> list[str]:
+        """What the index keeps in its generation beside its pages, as paths within it."""
+        return sorted(rel for rel in _held(self.live) if not rel.startswith("simple/"))
+
     def catalog(self) -> tuple[list[str], list[str]]:
         """The projects the index says it has, and what is wrong with its pages.
 
@@ -543,8 +547,9 @@ def unlisted(mirror: Path) -> dict[str, list[Path]]:
 
     A sync never removes a file, because a lock file may hold its address. So files gather
     that no index lists any more: those of a package taken off an index that no longer owns
-    it, and those a sync that did not switch left in place for the next one. Each is given
-    with the metadata file beside it. Nothing is said about a mirror that has published
+    it, those a sync that did not switch left in place for the next one, and those a prune
+    took off their pages and was stopped before removing. Each is given with the metadata
+    file beside it. Nothing is said about a mirror that has published
     nothing yet, where every file would count.
     """
     if fault := unusable(mirror):  # no page can be read, and every file would count
@@ -575,6 +580,21 @@ def unlisted(mirror: Path) -> dict[str, list[Path]]:
             if path.is_file() and path.with_name(path.name.removesuffix(".metadata")) not in named
         ]
     return out
+
+
+def forget(mirror: Path) -> None:
+    """Remove every generation but the one in use.
+
+    For when files are about to be removed: an earlier generation lists them, and would be
+    a mirror with holes in it if anyone went back to it.
+    """
+    now = generation(mirror)
+    if now is None:
+        return
+    root = mirror / GENERATIONS
+    for other in sorted(p for p in root.iterdir() if p.name.isdigit() and p.name != now):
+        shutil.rmtree(other)
+    (mirror / NEXT).unlink(missing_ok=True)  # it named one of them, if it is there at all
 
 
 def discard(paths: Iterable[Path]) -> None:

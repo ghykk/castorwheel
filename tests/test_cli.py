@@ -23,6 +23,7 @@ from test_mirror import PYTORCH, TOML, pypi
 from typer.testing import CliRunner
 
 from castorwheel import cli
+from castorwheel import prune as prune_module
 from castorwheel import store as store_module
 from castorwheel.config import load
 from castorwheel.net import Net
@@ -286,13 +287,181 @@ def test_plan_and_sync_say_which_packages_change_index(run):
     assert said not in run("plan", index=[main, build], toml=toml).stdout
 
 
+def for_pythons(*versions):
+    both = 'python = ["3.12", "3.13"]'
+    assert both in TOML
+    pythons = ", ".join(f'"{v}"' for v in versions)
+    return TOML.format(packages='"app"').replace(both, f"python = [{pythons}]")
+
+
+def by_python():
+    """A package with a build for each Python, and one that only the older Python needs."""
+    index = Index("pypi.test")
+    index.add("app", wheel("app", "1.0", ["fast", "backport; python_version < '3.13'"]))
+    index.add(
+        "fast",
+        wheel("fast", "1.0", tag="cp312-none-any", pad=300_000),
+        wheel("fast", "1.0", tag="cp313-none-any", pad=300_000),
+        wheel("fast", "1.0", tag="cp312-abi3-win_amd64"),  # for 3.12 and every later one
+    )
+    index.add("backport", wheel("backport", "1.0", python="<3.13"))
+    return index
+
+
+def on_disk(mirror, upstream="pypi"):
+    return sorted(p.name for p in (mirror / upstream / "files").rglob("*") if p.is_file())
+
+
+def listed(mirror, project, upstream="pypi"):
+    page = mirror / "current" / upstream / "simple" / project / "index.json"
+    return sorted(e["filename"] for e in json.loads(page.read_bytes())["files"])
+
+
+OLD_PYTHON = [
+    "backport-1.0-py3-none-any.whl",
+    "backport-1.0-py3-none-any.whl.metadata",
+    "fast-1.0-cp312-none-any.whl",
+    "fast-1.0-cp312-none-any.whl.metadata",
+]
+
+
+def test_prune_removes_what_no_target_can_install_once_a_python_version_is_dropped(run):
+    both, newer = for_pythons("3.12", "3.13"), for_pythons("3.13")
+    index = by_python()
+    assert run("sync", toml=both, index=index).exit_code == 0
+    everything = on_disk(run.mirror)
+    assert len(everything) == 10 and set(OLD_PYTHON) < set(everything)
+    clean = run("prune", toml=both)
+    assert clean.exit_code == 0 and "pypi: 0 files that no target can install" in clean.stdout
+
+    # Python 3.12 leaves the targets. A sync only ever adds, so all of it stays, and listed.
+    assert run("sync", toml=newer).exit_code == 0
+    assert on_disk(run.mirror) == everything
+    assert "fast-1.0-cp312-none-any.whl" in listed(run.mirror, "fast")
+    assert listed(run.mirror, "backport") == ["backport-1.0-py3-none-any.whl"]
+    pages = {p: p.read_bytes() for p in (run.mirror / "generations").rglob("index.*")}
+
+    found = run("prune", toml=newer)
+    assert found.exit_code == 0
+    assert "pypi: 2 files that no target can install any more, 0.3 MB" in found.stdout
+    assert "  fast: fast-1.0-cp312-none-any.whl" in found.stdout
+    assert "  backport: backport-1.0-py3-none-any.whl" in found.stdout
+    assert "abi3" not in found.stdout and "cp313" not in found.stdout
+    assert "Nothing was removed. Run this again with --delete" in found.stdout
+    assert on_disk(run.mirror) == everything  # and no page changed
+    assert pages == {p: p.read_bytes() for p in (run.mirror / "generations").rglob("index.*")}
+
+    with writing(run.mirror):  # as while a sync is writing
+        busy = run("prune", "--delete", toml=newer)
+        assert busy.exit_code == 1 and "another sync is writing" in busy.stderr
+    assert on_disk(run.mirror) == everything
+
+    removed = run("prune", "--delete", toml=newer)
+    assert removed.exit_code == 0 and "Removed 4 files, 0.3 MB" in removed.stdout
+    assert "Switched to generation 000002, which lists none of them" in removed.stdout
+    assert on_disk(run.mirror) == sorted(set(everything) - set(OLD_PYTHON))
+    assert listed(run.mirror, "fast") == [
+        "fast-1.0-cp312-abi3-win_amd64.whl",
+        "fast-1.0-cp313-none-any.whl",
+    ]
+    root = json.loads((run.mirror / "current/pypi/simple/index.json").read_bytes())
+    assert [p["name"] for p in root["projects"]] == ["app", "fast"]  # nothing of backport is left
+    assert not (run.mirror / "current/pypi/simple/backport").exists()
+    html = (run.mirror / "current/pypi/simple/fast/index.html").read_text()
+    assert "cp313-none-any" in html and "cp312-none-any" not in html
+    # the generation from before lists files that are gone, so it goes too
+    assert [p.name for p in (run.mirror / "generations").iterdir()] == ["000002"]
+
+    assert run("verify", "--hashes", toml=newer).exit_code == 0
+    again = run("prune", "--delete", toml=newer)
+    assert again.exit_code == 0 and "Removed 0 files" in again.stdout
+    assert os.readlink(run.mirror / "current") == "generations/000002"
+    # and a sync does not bring them back
+    asked = len(index.log)
+    assert run("sync", toml=newer).exit_code == 0
+    assert on_disk(run.mirror) == sorted(set(everything) - set(OLD_PYTHON))
+    assert not [url for url in index.log[asked:] if "cp312-none-any" in str(url)]
+    assert os.readlink(run.mirror / "current") == "generations/000002"
+
+
+def test_prune_goes_by_platform_as_it_does_by_python(run):
+    both = for_pythons("3.12", "3.13")
+    linux = both.replace('"windows-amd64", ', "")
+    assert linux != both
+    assert run("sync", toml=both, index=by_python()).exit_code == 0
+    found = run("prune", toml=linux)
+    assert "pypi: 1 files that no target can install any more" in found.stdout
+    assert "  fast: fast-1.0-cp312-abi3-win_amd64.whl" in found.stdout
+    assert run("prune", "--delete", toml=linux).exit_code == 0
+    assert "fast-1.0-cp312-abi3-win_amd64.whl" not in on_disk(run.mirror)
+    assert len(on_disk(run.mirror)) == 8 and run("verify", "--hashes", toml=linux).exit_code == 0
+
+
+def test_prune_covers_an_index_that_is_no_longer_configured(run):
+    both, newer = for_pythons("3.12", "3.13"), for_pythons("3.13")
+    other = Index("other.test")
+    other.add("extra", wheel("extra", "1.0", tag="cp312-none-any"), wheel("extra", "2.0"))
+    second = '[upstream.other]\nurl = "https://other.test/simple"\npackages = ["extra"]\n'
+    second += 'owns = ["extra"]\n'
+    assert run("sync", toml=both + second, index=[by_python(), other]).exit_code == 0
+    assert len(on_disk(run.mirror, "other")) == 4
+    # the index leaves the configuration, and what it serves stays, until this
+    assert run("sync", toml=newer).exit_code == 0 and len(listed(run.mirror, "extra", "other")) == 2
+    removed = run("prune", "--delete", toml=newer)
+    assert "other: 1 files that no target can install any more" in removed.stdout
+    assert listed(run.mirror, "extra", "other") == ["extra-2.0-py3-none-any.whl"]
+    assert on_disk(run.mirror, "other") == [
+        "extra-2.0-py3-none-any.whl",
+        "extra-2.0-py3-none-any.whl.metadata",
+    ]
+    assert run("sync", toml=newer).exit_code == 0  # which carries the trimmed pages on
+    assert listed(run.mirror, "extra", "other") == ["extra-2.0-py3-none-any.whl"]
+
+
+def test_a_prune_that_fails_partway_leaves_a_sound_mirror_and_the_next_one_finishes(
+    run, monkeypatch
+):
+    both, newer = for_pythons("3.12", "3.13"), for_pythons("3.13")
+    assert run("sync", toml=both, index=by_python()).exit_code == 0
+    real, calls = prune_module.discard, []
+
+    def failing(paths):
+        calls.append(paths)
+        if len(calls) == 2:
+            raise OSError("the disk went away")
+        real(paths)
+
+    monkeypatch.setattr(prune_module, "discard", failing)
+    failed = run("prune", "--delete", toml=newer)
+    assert failed.exit_code == 1 and isinstance(failed.exception, OSError)
+    assert len(on_disk(run.mirror)) == 9  # one of the four went
+    # no page names a file that is gone: the pages were changed first
+    assert run("verify", "--hashes", toml=newer).exit_code == 0
+    monkeypatch.setattr(prune_module, "discard", real)
+    found = run("prune", toml=newer)
+    assert "pypi: 0 files that no target can install" in found.stdout
+    assert "pypi: 3 files that no page lists" in found.stdout
+    assert "Removed 3 files" in run("prune", "--delete", toml=newer).stdout
+    assert on_disk(run.mirror) == sorted(set(on_disk(run.mirror)) - set(OLD_PYTHON))
+    assert len(on_disk(run.mirror)) == 6
+
+
+@needs_uv
+def test_a_mirror_pruned_of_a_python_version_still_resolves_for_the_ones_left(run):
+    both, newer = for_pythons("3.12", "3.13"), for_pythons("3.13")
+    assert run("sync", toml=both, index=by_python()).exit_code == 0
+    assert run("prune", "--delete", toml=newer).exit_code == 0
+    result = run("verify", "--hashes", "--resolve", toml=newer)
+    assert result.exit_code == 0 and "0 failed" in result.stdout
+
+
 def test_prune_refuses_a_current_that_leads_nowhere(run, tmp_path, monkeypatch):
     assert run("sync").exit_code == 0
     files = sorted(p for p in (run.mirror / "pypi/files").rglob("*") if p.is_file())
     assert len(files) == 8  # four wheels, and the metadata of each
     (run.mirror / "generations/000001").rename(tmp_path / "elsewhere")
     asked = []
-    monkeypatch.setattr(cli, "discard", lambda paths: asked.extend(paths))
+    monkeypatch.setattr(prune_module, "discard", lambda paths: asked.extend(paths))
     for args in (("prune",), ("prune", "--delete")):
         result = run(*args)
         assert result.exit_code == 1 and "nothing was pruned" in result.stderr
@@ -317,7 +486,7 @@ def test_prune_holds_the_writer_lock_until_the_removing_has_stopped(run, monkeyp
         removing.set()
         assert go_on.wait(20)
 
-    monkeypatch.setattr(cli, "discard", paused)
+    monkeypatch.setattr(prune_module, "discard", paused)
     config = load(run.mirror.parent / "castorwheel.toml")
 
     def second_writer():
@@ -385,9 +554,14 @@ def test_prune_removes_what_no_page_lists_only_when_told_to(run):
     )
     page.write_bytes(kept_aside)
 
+    generations = sorted(p.name for p in (run.mirror / "generations").iterdir())
+    assert generations == ["000001", "000002"]  # the first still lists torch on pypi
     removed = run("prune", "--delete", toml=toml)
     assert removed.exit_code == 0 and "Removed 2 files" in removed.stdout
     assert not any(p.exists() for p in old) and not old[0].parent.parent.exists()
+    # no page had to change, so no generation was made, and the one that listed them went
+    assert [p.name for p in (run.mirror / "generations").iterdir()] == ["000002"]
+    assert "Switched to generation" not in removed.stdout
     kept = {p.name for p in (run.mirror).glob("*/files/*/*/*.whl")}
     assert kept == {"six-1.0-py3-none-any.whl", "torch-2.0+cu1-py3-none-any.whl"}
     assert run("verify", "--hashes", toml=toml).exit_code == 0

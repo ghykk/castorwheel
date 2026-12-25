@@ -20,6 +20,17 @@ def size(n: int) -> str:
     return f"{n / 1e9:.2f} GB" if n >= 1e8 else f"{n / 1e6:.1f} MB"
 
 
+def show_stranded(
+    out: Out, upstream: str, found: list[tuple[str, dict[str, Any]]], limit: int
+) -> None:
+    total = sum(entry["size"] or 0 for _, entry in found)
+    out.line(f"{upstream}: {len(found)} files that no target can install any more, {size(total)}")
+    for project, entry in found[:limit]:
+        out.line(f"  {project}: {entry['filename']}")
+    if len(found) > limit:
+        out.line(f"  ... and {len(found) - limit} more, listed in full by --all")
+
+
 def show_unlisted(out: Out, mirror: Path, upstream: str, paths: list[Path], limit: int) -> None:
     total = sum(p.stat().st_size for p in paths)
     out.line(f"{upstream}: {len(paths)} files that no page lists, {size(total)}")
