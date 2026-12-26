@@ -33,7 +33,10 @@ PYTHONS = {
     "3.14": (date(2025, 10, 7), date(2030, 10, 31)),
     "3.15": (date(2026, 10, 9), date(2031, 10, 31)),
 }
-LEGACY = {"x86_64": ["manylinux2014", "manylinux2010", "manylinux1"], "aarch64": ["manylinux2014"]}
+# The older name for a glibc 2 release, by its minor version, and which of those names each
+# architecture has.
+LEGACY = {17: "manylinux2014", 12: "manylinux2010", 5: "manylinux1"}
+NAMED = {"x86_64": {17, 12, 5}, "aarch64": {17}}
 # The newest glibc that uv has a platform name for, as of uv 0.14. Raise it when uv adds one.
 UV_GLIBC = (2, 40)
 MANYLINUX = re.compile(r"manylinux_(\d+)_(\d+)_(\w+)")
@@ -60,8 +63,12 @@ class Platform:
         if self.glibc is None:
             return [self.arch]
         major, minor = self.glibc
-        modern = [f"manylinux_{major}_{m}_{self.arch}" for m in range(minor, 4, -1)]
-        return modern + [f"{p}_{self.arch}" for p in LEGACY[self.arch]] + [f"linux_{self.arch}"]
+        out = []
+        for m in range(minor, 4, -1):
+            out.append(f"manylinux_{major}_{m}_{self.arch}")
+            if m in NAMED[self.arch]:  # right after the newer name for the same glibc
+                out.append(f"{LEGACY[m]}_{self.arch}")
+        return [*out, f"linux_{self.arch}"]
 
     @property
     def uv_name(self) -> str:
@@ -72,32 +79,27 @@ class Platform:
         major, minor = min(self.glibc, UV_GLIBC)
         return f"{self.arch}-manylinux_{major}_{minor}"
 
-    def uv_filename(self, filename: str) -> str:
+    def uv_filename(self, filename: str, below: bool = False) -> str:
         """A name under which uv, asked as `uv_name`, takes a wheel exactly when this platform does.
 
         Asked as glibc 2.40, uv refuses a wheel built for 2.41, which a system with 2.41
         installs. Such a wheel gets the tag of 2.40 here. A wheel built for a glibc newer than
         this platform's keeps its name, so uv still refuses it, as the platform would.
+
+        With `below` the wheel gets the tag of 2.39 in place of every tag above that, for a
+        wheel that uv has to take and must not prefer to one named as for 2.40.
         """
         if self.glibc is None or self.glibc <= UV_GLIBC or not filename.endswith(".whl"):
             return filename
+        named = (UV_GLIBC[0], UV_GLIBC[1] - 1) if below else UV_GLIBC
         stem, _, platform = filename.removesuffix(".whl").rpartition("-")
         tags = []
         for tag in platform.split("."):
             m = MANYLINUX.fullmatch(tag)
-            if m and m[3] == self.arch and UV_GLIBC < (int(m[1]), int(m[2])) <= self.glibc:
-                tag = f"manylinux_{UV_GLIBC[0]}_{UV_GLIBC[1]}_{self.arch}"
+            if m and m[3] == self.arch and named < (int(m[1]), int(m[2])) <= self.glibc:
+                tag = f"manylinux_{named[0]}_{named[1]}_{self.arch}"
             tags.append(tag)
         return f"{stem}-{'.'.join(dict.fromkeys(tags))}.whl"
-
-    def liking(self, filename: str) -> int:
-        """How far down this platform's list a wheel's best platform tag is: lower is preferred.
-
-        Between wheels that differ only in platform, a client installs the one this is lowest
-        for, which on Linux is the one built for the newest glibc the system has.
-        """
-        tags = filename.removesuffix(".whl").rpartition("-")[2].split(".")
-        return min((self.tags.index(t) for t in tags if t in self.tags), default=len(self.tags))
 
 
 @dataclass(frozen=True)
@@ -106,14 +108,24 @@ class Target:
     platform: Platform
 
     @cached_property
-    def tags(self) -> frozenset[Tag]:
+    def order(self) -> dict[Tag, int]:
+        """Every tag this target installs, with its place in a client's order: 0 is tried first.
+
+        Of the wheels of one release a client installs the one whose best tag comes first
+        here. The kind of Python decides before the platform does, and among platforms the
+        newest glibc the system has comes first.
+        """
         version = tuple(int(p) for p in self.python.split("."))
         interpreter = "cp" + "".join(map(str, version))
-        return frozenset(
-            cpython_tags(version, abis=[interpreter], platforms=self.platform.tags)
-        ) | frozenset(
-            compatible_tags(version, interpreter=interpreter, platforms=self.platform.tags)
-        )
+        found = [
+            *cpython_tags(version, abis=[interpreter], platforms=self.platform.tags),
+            *compatible_tags(version, interpreter=interpreter, platforms=self.platform.tags),
+        ]
+        return {tag: place for place, tag in reversed(list(enumerate(found)))}
+
+    @cached_property
+    def tags(self) -> frozenset[Tag]:
+        return frozenset(self.order)
 
     @cached_property
     def environments(self) -> list[dict[str, str]]:

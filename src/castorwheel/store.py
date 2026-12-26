@@ -267,6 +267,28 @@ class Store:
         return count, bad
 
 
+def snapshot(mirror: Path, upstreams: Iterable[str]) -> dict[str, Store]:
+    """Every index, reading the one generation in use now, wherever `current` goes afterwards.
+
+    `Store.pinned` looks at `current` once for each index. A switch between two of those
+    looks would set an index of one generation beside an index of the next, which is a
+    mirror that was never published. Here `current` is read once, and every index is read
+    from where that one look led.
+
+    Without the link there is one place as well: the mirror directory itself, where a
+    mirror made before generations existed has its pages beside its files. An index with no
+    pages there reads as one that nothing was published to. A first switch that comes just
+    afterwards therefore cannot put some indexes in the new generation and leave the rest
+    beside their files.
+    """
+    link = mirror / CURRENT
+    try:
+        root = (mirror / os.readlink(link)).resolve()
+    except OSError:  # no link: a directory put there by hand, or nothing at all
+        root = link.resolve() if link.is_dir() else mirror.resolve()
+    return {name: Store(mirror, name, root / name) for name in upstreams}
+
+
 def generation(mirror: Path) -> str | None:
     """The name of the generation in use, or None before the first sync."""
     try:
@@ -534,8 +556,24 @@ def switch(
     _move(pointer, mirror / CURRENT)  # the switch: everything before this is invisible
     _settle(mirror)
     for stale in sorted(p for p in root.iterdir() if p.name.isdigit())[: -max(keep, 1)]:
-        shutil.rmtree(stale)
+        _retire(stale)
     return changed
+
+
+def _retire(generation: Path) -> None:
+    """Remove a generation that is not in use, in one step for whoever still reads it.
+
+    Removing a directory takes time. Partway, an index's pages are gone and the generation
+    still stands, and that is how a generation looks in which the index serves nothing: a
+    check reading it would pass without having seen a file. So the directory first leaves
+    its name, which is one step. A reader then finds no generation at all, which it can
+    tell, and what is removed afterwards has no name that anyone holds.
+    """
+    gone = generation.with_name(f".tmp-gone-{generation.name}")  # `switch` clears a leftover
+    if gone.exists():
+        shutil.rmtree(gone)
+    generation.rename(gone)
+    shutil.rmtree(gone)
 
 
 def _called(name: str | None) -> str:
@@ -593,7 +631,7 @@ def forget(mirror: Path) -> None:
         return
     root = mirror / GENERATIONS
     for other in sorted(p for p in root.iterdir() if p.name.isdigit() and p.name != now):
-        shutil.rmtree(other)
+        _retire(other)
     (mirror / NEXT).unlink(missing_ok=True)  # it named one of them, if it is there at all
 
 

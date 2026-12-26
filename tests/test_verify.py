@@ -6,14 +6,18 @@
 
 import asyncio
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from fake import Index, wheel
 from test_mirror import config, pypi, sync
+from typer.testing import CliRunner
 
+from castorwheel import cli, targets, verify
 from castorwheel.config import load
-from castorwheel.verify import NOTHING, UPSTREAM, cases, resolve
+from castorwheel.store import Store, generation, snapshot
+from castorwheel.verify import NOTHING, UPSTREAM, _renames, cases, resolve
 
 needs_uv = pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed")
 
@@ -351,3 +355,507 @@ def test_a_withdrawn_wheel_for_a_newer_glibc_does_not_hide_one_that_is_not(tmp_p
     cfg = newer_glibc(tmp_path, '"radio"')
     sync(cfg, index)
     assert by_platform(cfg, "radio")["debian-13-x86_64"] == "ok"
+
+
+ONE_WHEEL_FOR_TWO = "cp313-cp313-manylinux_2_{0}_x86_64.manylinux_2_{1}_x86_64"
+PREFERRED = "cp313-cp313-manylinux_2_{2}_x86_64"
+HIGHER_BUILD = "2-cp313-cp313-manylinux_2_{1}_x86_64"
+LOWER_BUILD = "1-cp313-cp313-manylinux_2_{2}_x86_64"
+
+
+@needs_uv
+@pytest.mark.parametrize(
+    ("platform", "glibc"),
+    [
+        # uv can name glibc 2.39, so this is what uv itself reads: the wheel for the newest
+        # glibc the system has, whatever the other wheel's name or build number
+        ("ubuntu-24.04-x86_64", (37, 38, 39)),
+        # glibc 2.41 is asked for as 2.40, and has to come to the same
+        ("debian-13-x86_64", (39, 40, 41)),
+    ],
+)
+@pytest.mark.parametrize(
+    ("older", "newer"), [(ONE_WHEEL_FOR_TWO, PREFERRED), (HIGHER_BUILD, LOWER_BUILD)]
+)
+def test_the_wheel_for_the_newest_glibc_is_read_whatever_another_wheel_has_for_it(
+    tmp_path, platform, glibc, older, newer
+):
+    """A client goes by the platform first and by the build number last. A wheel for glibc
+    2.41 that is shown to uv as one for 2.40 must not lose to a wheel that is for 2.40 and
+    has a higher build number, or that is for 2.39 as well."""
+    index = Index("pypi.test")
+    index.add(
+        "radio",
+        wheel("radio", "1.0", tag=older.format(*glibc)),
+        wheel("radio", "1.0", ["ghost"], tag=newer.format(*glibc)),
+    )
+    cfg = newer_glibc(tmp_path, '"radio"')
+    sync(cfg, index)
+    assert by_platform(cfg, "radio")[platform] == "failed"  # its wheel needs `ghost`
+
+
+@needs_uv
+def test_each_python_reads_the_wheel_of_a_release_that_it_would_install(tmp_path):
+    """Python 3.13 installs the wheel made for it before one for any Python from 3.12 on,
+    whatever glibc each is for. Python 3.12 has only the second."""
+    index = Index("pypi.test")
+    index.add(
+        "radio",
+        wheel("radio", "1.0", tag="cp312-abi3-manylinux_2_41_x86_64"),
+        wheel("radio", "1.0", ["ghost"], tag="cp313-cp313-manylinux_2_28_x86_64"),
+    )
+    cfg = newer_glibc(tmp_path, '"radio"')
+    cfg = replace(cfg, targets=targets.build(["3.12", "3.13"], ["debian-13-x86_64"]))
+    sync(cfg, index)
+    assert outcome(cfg) == {
+        ("radio", "3.12", "debian-13-x86_64"): "ok",
+        ("radio", "3.13", "debian-13-x86_64"): "failed",
+    }
+
+
+@needs_uv
+def test_a_wheel_under_an_older_name_for_its_glibc_is_read_before_one_for_an_older_glibc(tmp_path):
+    """manylinux2014 is glibc 2.17, which a client takes before a wheel for 2.12. The third
+    wheel is for another kind of Python, and only makes the release one with a wheel to
+    rename."""
+    index = Index("pypi.test")
+    index.add(
+        "radio",
+        wheel("radio", "1.0", ["ghost"], tag="cp313-cp313-manylinux2014_x86_64"),
+        wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_12_x86_64"),
+        wheel("radio", "1.0", tag="cp312-abi3-manylinux_2_41_x86_64"),
+    )
+    cfg = newer_glibc(tmp_path, '"radio"')
+    sync(cfg, index)
+    assert set(by_platform(cfg, "radio").values()) == {"failed"}  # with or without a view
+
+
+@needs_uv
+@pytest.mark.parametrize(
+    ("platform", "newest"), [("manylinux_2_40_x86_64", 40), ("debian-13-x86_64", 41)]
+)
+def test_a_release_is_held_to_the_python_its_preferred_wheel_asks_for(tmp_path, platform, newest):
+    """uv picks a wheel by its tags and only then looks at Requires-Python, so a release
+    whose preferred wheel wants Python 3.13 is of no use to uv on 3.12, though another of
+    its wheels would do. pip would install that other one. The check says what uv says,
+    and says the same whether uv can name the platform (glibc 2.40) or not (2.41)."""
+    index = Index("pypi.test")
+    index.add(
+        "radio",
+        wheel("radio", "1.0", python=">=3.13", tag=f"py3-none-manylinux_2_{newest}_x86_64"),
+        wheel("radio", "1.0", python=">=3.12", tag="py3-none-manylinux_2_28_x86_64"),
+    )
+    cfg = newer_glibc(tmp_path, '"radio"')
+    cfg = replace(cfg, targets=targets.build(["3.12", "3.13"], [platform]))
+    sync(cfg, index)
+    assert outcome(cfg) == {
+        ("radio", "3.12", platform): "failed",
+        ("radio", "3.13", platform): "ok",
+    }
+
+
+@needs_uv
+@pytest.mark.parametrize(
+    ("platform", "newest"), [("manylinux_2_40_x86_64", 40), ("debian-13-x86_64", 41)]
+)
+@pytest.mark.parametrize("build", [False, True], ids=["no build number", "a higher build number"])
+def test_a_wheel_for_an_older_glibc_that_asks_for_a_newer_python_hides_nothing(
+    tmp_path, platform, newest, build
+):
+    """The wheel for the newest glibc is the one read, and Python 3.12 can install it. The
+    other wheel wants Python 3.13. Shown beside the first under the tag of glibc 2.40, it
+    would have the same name, or win by its build number."""
+    older = ("2-" if build else "") + f"py3-none-manylinux_2_{newest - 1}_x86_64"
+    newer = ("1-" if build else "") + f"py3-none-manylinux_2_{newest}_x86_64"
+    index = Index("pypi.test")
+    index.add(
+        "radio",
+        wheel("radio", "1.0", python=">=3.13", tag=older),
+        wheel("radio", "1.0", python=">=3.12", tag=newer),
+    )
+    cfg = newer_glibc(tmp_path, '"radio"')
+    cfg = replace(cfg, targets=targets.build(["3.12", "3.13"], [platform]))
+    sync(cfg, index)
+    assert len(Store(cfg.mirror, "pypi").entries("radio")) == 2
+    assert set(outcome(cfg).values()) == {"ok"}
+
+
+@needs_uv
+@pytest.mark.parametrize("first", [True, False])
+def test_of_two_wheels_alike_to_the_target_uv_reads_the_same_one_through_a_view(
+    tmp_path, monkeypatch, first
+):
+    """Both wheels have glibc 2.40 as their best tag and no build number. Whichever uv
+    reads when asked about 2.40 itself, it must read when asked about 2.39 through a view."""
+    lower, higher = "manylinux_2_39_x86_64", "manylinux_2_40_x86_64"
+    tags = [lower + "." + higher, higher] if first else [higher, higher + "." + lower]
+    index = Index("pypi.test")
+    index.add(
+        "radio",
+        wheel("radio", "1.0", ["ghost"], tag="cp313-cp313-" + tags[0]),
+        wheel("radio", "1.0", tag="cp313-cp313-" + tags[1]),
+    )
+    cfg = newer_glibc(tmp_path, '"radio"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    sync(cfg, index)
+    as_it_is = outcome(cfg)
+    monkeypatch.setattr(verify, "UV_GLIBC", (2, 39))
+    monkeypatch.setattr(targets, "UV_GLIBC", (2, 39))
+    assert outcome(cfg) == as_it_is
+
+
+@needs_uv
+def test_a_wheel_for_another_python_does_not_change_which_of_two_alike_is_read(tmp_path):
+    """The third wheel is for a newer glibc than uv can name, so the release gets a view.
+    Python 3.13 still reads the first of its own two wheels, which needs `ghost`."""
+    index = Index("pypi.test")
+    both = "cp313-cp313-manylinux_2_38_x86_64.manylinux_2_39_x86_64"
+    index.add(
+        "radio",
+        wheel("radio", "1.0", ["ghost"], tag=both),
+        wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_39_x86_64"),
+    )
+    cfg = newer_glibc(tmp_path, '"radio"')
+    sync(cfg, index)
+    before = outcome(cfg)
+    assert set(before.values()) == {"failed"}
+    index.add("radio", wheel("radio", "1.0", tag="cp312-abi3-manylinux_2_41_x86_64"))
+    sync(replace(cfg, state=tmp_path / "other-state"), index)
+    assert len(Store(cfg.mirror, "pypi").entries("radio")) == 3
+    assert outcome(cfg) == before
+
+
+def test_only_the_wheels_one_target_chooses_between_are_renamed_or_left_out():
+    def named(*tags, version="1.0"):
+        return [f"radio-{version}-{tag}.whl" for tag in tags]
+
+    for_313 = named("cp313-cp313-manylinux_2_41_x86_64", "cp313-cp313-manylinux_2_40_x86_64")
+    for_312 = named("cp312-cp312-manylinux_2_41_x86_64")
+    for_neither = named(
+        "cp313-cp313-manylinux_2_42_x86_64",  # a newer glibc than the system has
+        "cp313-cp313-manylinux_2_41_aarch64",
+    )
+    # a release with nothing to rename: uv orders these as the target does
+    older = named(
+        "cp313-cp313-manylinux_2_39_x86_64", "cp313-cp313-manylinux_2_40_x86_64", version="0.9"
+    )
+    names = [*for_313, *for_312, *for_neither, *older, "radio-1.0.tar.gz"]
+    files = [{"filename": name, "yanked": False} for name in names]
+    debian = targets.Platform.parse("debian-13-x86_64")
+    assert _renames(targets.Target("3.13", debian), files) == {
+        for_313[0]: "radio-1.0-cp313-cp313-manylinux_2_40_x86_64.whl",
+        for_313[1]: None,
+    }
+    assert _renames(targets.Target("3.12", debian), files) == {
+        for_312[0]: "radio-1.0-cp312-cp312-manylinux_2_40_x86_64.whl"
+    }
+    assert _renames(targets.Target("3.11", debian), files) == {}
+    # the Python a wheel asks for has no part in it: uv reads that from the wheel it picked
+    files[0]["requires-python"] = ">=3.14"
+    assert set(_renames(targets.Target("3.13", debian), files)) == set(for_313)
+
+
+def test_of_wheels_alike_to_the_target_the_first_on_the_page_is_the_one_shown():
+    both = "radio-1.0-cp313-cp313-manylinux_2_39_x86_64.manylinux_2_40_x86_64.whl"
+    one = "radio-1.0-cp313-cp313-manylinux_2_40_x86_64.whl"
+    other = "radio-1.0-cp312-abi3-manylinux_2_41_x86_64.whl"  # what gives the release a view
+    target = targets.Target("3.13", targets.Platform.parse("debian-13-x86_64"))
+    for first, second in ((both, one), (one, both)):
+        files = [{"filename": name, "yanked": False} for name in (first, second, other)]
+        assert _renames(target, files) == {second: None, other: None}
+
+
+def test_a_withdrawn_wheel_that_would_be_read_is_shown_beside_the_one_that_stands():
+    """A requirement that names the version with `==` reads the withdrawn wheel, and any
+    other reads the next one. uv decides which, so it is shown both, and the second under
+    a tag that cannot be preferred to the first's."""
+    names = [
+        "radio-1.0-cp313-cp313-manylinux_2_41_x86_64.whl",
+        "radio-1.0-cp313-cp313-manylinux_2_40_x86_64.whl",
+        "radio-1.0-cp313-cp313-manylinux_2_28_x86_64.whl",
+    ]
+    target = targets.Target("3.13", targets.Platform.parse("debian-13-x86_64"))
+    files = [{"filename": name, "yanked": False} for name in names]
+    files[0]["yanked"] = "it crashes"
+    assert _renames(target, files) == {
+        names[0]: "radio-1.0-cp313-cp313-manylinux_2_40_x86_64.whl",
+        names[1]: "radio-1.0-cp313-cp313-manylinux_2_39_x86_64.whl",
+        names[2]: None,
+    }
+    files[1]["yanked"] = True  # the wheel for 2.28 is then the one that stands
+    assert _renames(target, files) == {names[0]: names[1], names[1]: None}
+    files[2]["yanked"] = True  # none stands: the one that would be read, alone
+    assert _renames(target, files) == {names[0]: names[1], names[1]: None, names[2]: None}
+
+
+@needs_uv
+@pytest.mark.parametrize(
+    ("withdrawn", "standing"),
+    [
+        ("cp313-cp313-manylinux_2_40_x86_64", "cp313-cp313-manylinux_2_28_x86_64"),
+        ("1-cp313-cp313-manylinux_2_40_x86_64", "2-cp313-cp313-manylinux_2_40_x86_64"),
+        ("2-cp313-cp313-manylinux_2_40_x86_64", "1-cp313-cp313-manylinux_2_40_x86_64"),
+        (
+            "cp313-cp313-manylinux_2_40_x86_64",
+            "cp313-cp313-manylinux_2_39_x86_64.manylinux_2_40_x86_64",
+        ),
+        (
+            "cp313-cp313-manylinux_2_39_x86_64.manylinux_2_40_x86_64",
+            "cp313-cp313-manylinux_2_40_x86_64",
+        ),
+        ("2-cp313-cp313-manylinux_2_39_x86_64", "1-cp313-cp313-manylinux_2_40_x86_64"),
+    ],
+)
+def test_a_withdrawn_wheel_counts_through_a_view_as_it_does_to_uv_itself(
+    tmp_path, monkeypatch, withdrawn, standing
+):
+    """The withdrawn wheel needs `ghost`, which nothing has. Whether uv reads it depends on
+    the two wheels and on whether the requirement names the version. Whatever uv says when
+    asked about glibc 2.40 itself, it must say when asked about 2.39 through a view."""
+    index = Index("pypi.test")
+    gone = wheel("radio", "1.0", ["ghost"], tag=withdrawn)
+    index.add("radio", gone, wheel("radio", "1.0", tag=standing))
+    index.yanked.add(gone[0])
+    cfg = newer_glibc(tmp_path, '"radio", "radio==1.0"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    sync(cfg, index)
+    as_it_is = outcome(cfg)
+    assert as_it_is["radio", "3.13", "manylinux_2_40_x86_64"] == "ok"
+    monkeypatch.setattr(verify, "UV_GLIBC", (2, 39))
+    monkeypatch.setattr(targets, "UV_GLIBC", (2, 39))
+    assert outcome(cfg) == as_it_is
+
+
+@needs_uv
+def test_a_requirement_that_names_the_version_reads_a_withdrawn_wheel_for_a_newer_glibc(
+    tmp_path,
+):
+    index = Index("pypi.test")
+    gone = wheel("radio", "1.0", ["ghost"], tag="cp313-cp313-manylinux_2_41_x86_64")
+    index.add("radio", gone, wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_28_x86_64"))
+    index.yanked.add(gone[0])
+    cfg = newer_glibc(tmp_path, '"radio", "radio==1.0"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["debian-13-x86_64"]))
+    sync(cfg, index)
+    assert outcome(cfg) == {
+        ("radio", "3.13", "debian-13-x86_64"): "ok",  # the wheel for 2.28, which stands
+        ("radio==1.0", "3.13", "debian-13-x86_64"): "failed",  # the withdrawn one, with `ghost`
+    }
+
+
+def overtaken(monkeypatch, publish):
+    """Make `publish` run in the middle of each check: after the cases and the addresses of
+    the indexes are settled, and before the views of a newer glibc are made."""
+    original = verify._views
+
+    def publish_then_build(*args):
+        publish()
+        return original(*args)
+
+    monkeypatch.setattr(verify, "_views", publish_then_build)
+
+
+@needs_uv
+def test_a_sync_that_switches_during_the_check_does_not_mix_two_generations(tmp_path, monkeypatch):
+    """Generation 1 passes and so does generation 2. The default index of the first beside
+    the owned index of the second does not: it lacks `lib`, which the second one needs."""
+    cfg = newer_glibc(tmp_path, '"app"', SDR)
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["debian-13-x86_64"]))
+    main, sdr = Index("pypi.test"), Index("sdr.test")
+    main.add("app", wheel("app", "1.0", ["radio"]))
+    sdr.add("radio", wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_28_x86_64"))
+    sync(cfg, main, sdr)
+    assert generation(cfg.mirror) == "000001"
+    assert set(outcome(cfg).values()) == {"ok"}
+
+    checks = []
+
+    def publish():
+        main.add("lib", wheel("lib", "1.0"))
+        tag = "cp313-cp313-manylinux_2_41_x86_64"
+        sdr.add("radio", wheel("radio", "1.0", ["lib"], tag=tag))
+        sync(replace(cfg, state=tmp_path / "other-state"), main, sdr)
+        checks.append(generation(cfg.mirror))
+
+    with monkeypatch.context() as patch:
+        overtaken(patch, publish)
+        during = outcome(cfg)
+    assert checks == ["000002"]  # and the one check, of generation 1, was enough
+    assert (cfg.mirror / "generations" / "000001").is_dir()  # so what was read stayed whole
+    assert set(during.values()) == {"ok"}, during
+    assert set(outcome(cfg).values()) == {"ok"}
+
+
+@needs_uv
+def test_a_check_whose_generation_was_cleared_away_is_made_again_on_the_one_in_use(
+    tmp_path, monkeypatch
+):
+    index = Index("pypi.test")
+    index.add("radio", wheel("radio", "1.0", ["ghost"], tag="cp313-cp313-manylinux_2_41_x86_64"))
+    cfg = replace(newer_glibc(tmp_path, '"radio"'), keep_generations=1)
+    sync(cfg, index)
+    assert by_platform(cfg, "radio")["debian-13-x86_64"] == "failed"
+    published = []
+
+    def publish():
+        if not published:
+            index.add("ghost", wheel("ghost", "1.0"))
+            sync(replace(cfg, state=tmp_path / "other-state"), index)
+        published.append(generation(cfg.mirror))
+
+    overtaken(monkeypatch, publish)
+    during = by_platform(cfg, "radio")
+    assert published == ["000002", "000002"]  # the check was made twice
+    assert not (cfg.mirror / "generations" / "000001").exists()
+    assert during["debian-13-x86_64"] == "ok"  # as generation 2 has it, not the one that went
+
+
+@needs_uv
+def test_a_mirror_that_switches_during_every_check_is_not_judged(tmp_path, monkeypatch):
+    index = Index("pypi.test")
+    tag = "cp313-cp313-manylinux_2_41_x86_64"
+    index.add("radio", wheel("radio", "1.0", ["ghost"], tag=tag))
+    cfg = newer_glibc(tmp_path, '"radio"')
+    sync(cfg, index)
+    published = []
+
+    def publish():
+        index.add("radio", wheel("radio", f"{len(published) + 2}.0", ["ghost"], tag=tag))
+        # a state of its own each time: a sync trusts the pages it fetched a moment ago
+        sync(replace(cfg, state=tmp_path / f"state-{len(published)}"), index)
+        published.append(generation(cfg.mirror))
+
+    overtaken(monkeypatch, publish)
+    with pytest.raises(RuntimeError, match="switched to another generation during each of 3"):
+        outcome(cfg)
+    assert published == ["000002", "000003", "000004"]
+
+
+def test_a_snapshot_reads_every_index_from_the_generation_in_use_when_it_was_taken(tmp_path):
+    cfg = newer_glibc(tmp_path, '"app"', SDR)
+    main, sdr = Index("pypi.test"), Index("sdr.test")
+    main.add("app", wheel("app", "1.0", ["radio"]))
+    sdr.add("radio", wheel("radio", "1.0"))
+    sync(cfg, main, sdr)
+    stores = snapshot(cfg.mirror, ["pypi", "sdr"])
+    sdr.add("radio", wheel("radio", "2.0"))
+    sync(replace(cfg, state=tmp_path / "other-state"), main, sdr)
+    first = (cfg.mirror / "generations" / "000001").resolve()
+    assert {name: store.live for name, store in stores.items()} == {
+        "pypi": first / "pypi",
+        "sdr": first / "sdr",
+    }
+    assert [e["filename"] for e in stores["sdr"].entries("radio")] == [wheel("radio", "1.0")[0]]
+    assert len(Store(cfg.mirror, "sdr").entries("radio")) == 2
+
+
+def test_a_snapshot_of_a_mirror_without_generations_reads_every_index_beside_its_files(
+    tmp_path,
+):
+    """A mirror made before generations existed has its pages beside its files. Its first
+    switch must not catch a snapshot with one index there and the next in the generation."""
+    cfg = newer_glibc(tmp_path, '"app"', SDR)
+    main, sdr = Index("pypi.test"), Index("sdr.test")
+    main.add("app", wheel("app", "1.0", ["radio"]))
+    sdr.add("radio", wheel("radio", "1.0"))
+    sync(cfg, main, sdr)
+    for upstream in ("pypi", "sdr"):
+        pages = cfg.mirror / "current" / upstream / "simple"
+        shutil.copytree(pages, cfg.mirror / upstream / "simple")
+    (cfg.mirror / "current").rename(cfg.mirror / "next")  # the switch, ready to be made
+
+    def indexes():
+        yield "pypi"
+        (cfg.mirror / "next").replace(cfg.mirror / "current")
+        yield "sdr"
+
+    stores = snapshot(cfg.mirror, indexes())
+    # one look, made before the switch: every index beside its files, none in generation 1
+    assert {store.live.parent for store in stores.values()} == {cfg.mirror.resolve()}
+    assert [e["filename"] for e in stores["sdr"].entries("radio")] == [wheel("radio", "1.0")[0]]
+    assert generation(cfg.mirror) == "000001"
+    after = snapshot(cfg.mirror, ["pypi", "sdr", "never-synced"])
+    assert {store.live.parent for store in after.values()} == {
+        (cfg.mirror / "generations" / "000001").resolve()
+    }
+    assert after["never-synced"].projects() == []
+
+
+@needs_uv
+def test_the_command_checks_files_and_dependencies_in_one_generation(tmp_path, monkeypatch):
+    """Generation 1 has its files and lacks `ghost`. Generation 2 has `ghost` and lost a
+    page. Each fails, and so must a check that starts on the first and ends on the second:
+    the files of one and the dependencies of the other would pass."""
+    cfg = newer_glibc(tmp_path, '"radio"')
+    index = Index("pypi.test")
+    index.add("radio", wheel("radio", "1.0", ["ghost"]))
+    sync(cfg, index)
+    index.add("ghost", wheel("ghost", "1.0"))
+    sync(replace(cfg, state=tmp_path / "other-state"), index)
+    assert generation(cfg.mirror) == "000002"
+    (cfg.mirror / "current/pypi/simple/index.json").rename(tmp_path / "missing-page")
+
+    def switch(name):
+        link = cfg.mirror / "next"
+        link.symlink_to("generations/" + name)
+        link.replace(cfg.mirror / "current")
+
+    def check():
+        command = ["-c", str(tmp_path / "castorwheel.toml"), "verify", "--resolve"]
+        return CliRunner().invoke(cli.app, command)
+
+    second = check()
+    assert second.exit_code == 1 and "index.json" in second.stdout, second.stdout
+    switch("000001")
+    first = check()
+    assert first.exit_code == 1 and "ghost" in first.stdout, first.stdout
+    original = cli.resolve
+
+    async def switch_then_resolve(*args, **kwargs):
+        switch("000002")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "resolve", switch_then_resolve)
+    during = check()
+    assert during.exit_code == 1, during.stdout
+    # the check that was overtaken is not reported: the one made again on generation 2 is
+    assert "index.json" in during.stdout and "ghost" not in during.stdout, during.stdout
+
+
+@needs_uv
+def test_with_strict_a_skipped_case_from_a_generation_that_was_replaced_is_checked_again(
+    tmp_path, monkeypatch
+):
+    """Generation 1 has no wheel for glibc 2.39, and upstream had none, so that target is
+    skipped, which --strict counts as a failure. Generation 2 has one. A check that was
+    overtaken must not fail for what the first generation lacked."""
+    cfg = newer_glibc(tmp_path, '"radio"')
+    index = Index("pypi.test")
+    index.add("radio", wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_41_x86_64"))
+    sync(cfg, index)
+
+    def check():
+        command = ["-c", str(tmp_path / "castorwheel.toml"), "verify", "--resolve", "--strict"]
+        return CliRunner().invoke(cli.app, command)
+
+    def switch(name):
+        link = cfg.mirror / "next"
+        link.symlink_to("generations/" + name)
+        link.replace(cfg.mirror / "current")
+
+    first = check()
+    assert first.exit_code == 1 and "0 failed, 1 skipped" in first.stdout, first.stdout
+    index.add("radio", wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_28_x86_64"))
+    sync(replace(cfg, state=tmp_path / "other-state"), index)
+    assert generation(cfg.mirror) == "000002" and check().exit_code == 0
+    switch("000001")
+    original = cli.resolve
+
+    async def switch_then_resolve(*args, **kwargs):
+        switch("000002")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "resolve", switch_then_resolve)
+    during = check()
+    assert (cfg.mirror / "generations/000001").is_dir()  # still whole, and still not accepted
+    assert during.exit_code == 0 and "0 failed, 0 skipped" in during.stdout, during.stdout
