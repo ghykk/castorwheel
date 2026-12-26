@@ -405,32 +405,51 @@ class Busy(RuntimeError):
     """Another process is using what this one needs. Nothing was changed."""
 
 
+class NoList(RuntimeError):
+    """An index holds files and the generation in use has no list of projects for it.
+
+    The message says what was found. What to do about it depends on whether the index is
+    still configured, which whoever asked knows: see `cli.pruning`.
+    """
+
+    def __init__(self, upstream: str, message: str) -> None:
+        super().__init__(message)
+        self.upstream = upstream
+
+
 @contextlib.contextmanager
-def locked(path: Path, busy: str) -> Iterator[None]:
+def locked(path: Path, busy: str) -> Iterator[bool]:
     """Hold a lock file for as long as the block runs, or raise `Busy` at once if it is held.
 
     The lock belongs to the open file, so it goes when the process does, however it ends.
+
+    The block is told whether the lock is held. On a system without `fcntl`, which is
+    Windows, there is none to take: the block runs all the same and is told no. What only
+    adds to the mirror can go on then, relying on the person and on the check in `switch`.
+    What removes from it must not.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as handle:
         try:
             import fcntl
-        except ImportError:  # Windows: rely on the person, and on the check in `switch`
-            yield
+        except ImportError:
+            yield False
             return
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Busy(busy) from None
-        yield
+        yield True
 
 
-def writing(mirror: Path) -> contextlib.AbstractContextManager[None]:
+def writing(mirror: Path) -> contextlib.AbstractContextManager[bool]:
     """One writer for each mirror directory, whichever state directory it works from.
 
     A writer decides what the next generation holds from the one in use, and afterwards
     removes what it takes for leftovers. Two at once would each leave out what the other
     published, and delete it. Reading needs no lock: `plan` and `verify` take none.
+
+    The block is told whether it is in fact the only writer: see `locked`.
     """
     return locked(
         mirror / LOCK,
@@ -612,11 +631,23 @@ def unlisted(mirror: Path) -> dict[str, list[Path]]:
             for project in store.projects()
             for e in store.entries(project)
         }
-        out[upstream] = [
+        found = [
             path
             for path in sorted(files.rglob("*"))
             if path.is_file() and path.with_name(path.name.removesuffix(".metadata")) not in named
         ]
+        # An index with no list of projects lists nothing, and that is no ground for taking
+        # every file it holds. A sync writes the list for an index it publishes, an empty
+        # one too, so this is a copy that lost the index's pages on the way, or an index
+        # that no sync has published yet.
+        if found and not (store.live / "simple" / PAGES[0]).is_file():
+            raise NoList(
+                upstream,
+                f"{upstream} holds {len(found)} files, and generation {generation(mirror)} has "
+                f"no list of projects for it at {upstream}/simple/index.json. Which files it "
+                "lists is not known, so nothing was pruned",
+            )
+        out[upstream] = found
     return out
 
 

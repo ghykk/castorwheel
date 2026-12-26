@@ -458,10 +458,12 @@ class Mirror:
                 yield f"{name}/simple/{project}/index.json", old[0]
                 yield f"{name}/simple/{project}/index.html", old[1]
         for name in self.stores:
-            if listed[name]:
-                root = pages.render_root(sorted(listed[name]))
-                yield f"{name}/simple/index.json", root[0]
-                yield f"{name}/simple/index.html", root[1]
+            # Every index gets its list of projects, an empty one too. An index with no
+            # list is then one whose pages were lost, or that no sync has published, and
+            # never one that is meant to hold nothing: `prune` goes by that.
+            root = pages.render_root(sorted(listed[name]))
+            yield f"{name}/simple/index.json", root[0]
+            yield f"{name}/simple/index.html", root[1]
             found = json.dumps(unavailable[name], indent=1, sort_keys=True).encode() + b"\n"
             yield f"{name}/unavailable.json", found
         for name in gone:  # an index taken out of the configuration: lock files still name it

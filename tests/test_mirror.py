@@ -79,6 +79,16 @@ def pypi():
     return index
 
 
+def nothing_listed(cfg, upstream):
+    """The index serves no project, and says so with a list of projects that is empty."""
+    simple = cfg.mirror / "current" / upstream / "simple"
+    root = json.loads((simple / "index.json").read_bytes())
+    return root["projects"] == [] and sorted(p.name for p in simple.iterdir()) == [
+        "index.html",
+        "index.json",
+    ]
+
+
 def listed(cfg, project, upstream="pypi"):
     return {e["filename"]: e for e in Store(cfg.mirror, upstream).entries(project)}
 
@@ -269,7 +279,7 @@ def test_a_package_stays_where_it_was_until_an_index_that_owns_it_serves_it(tmp_
     _, report = sync(cfg, main, build)
     assert report.switched and report.moved == [waits]
     assert set(listed(cfg, "torch")) == {"torch-2.0-py3-none-any.whl"} and unmet(cfg) == []
-    assert not (cfg.mirror / "current/pt/simple").exists()
+    assert nothing_listed(cfg, "pt")
     _, again = sync(cfg, main, build)
     assert not again.switched and again.moved == [waits]  # said each time, until it is so
 
@@ -290,7 +300,7 @@ def test_a_package_handed_back_to_the_default_index_leaves_the_index_that_owned_
     cfg = config(tmp_path, '"app", "torch"', handed_back)
     _, report = sync(cfg, main, *builds)
     assert report.moved == ["torch: leaves cu1, which no longer owns it, for pypi"]
-    assert not (cfg.mirror / "current/cu1/simple").exists()
+    assert nothing_listed(cfg, "cu1")
     assert set(listed(cfg, "torch")) == {"torch-3.0-py3-none-any.whl"}
 
 
