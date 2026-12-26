@@ -402,9 +402,11 @@ def test_prune_carries_an_index_that_nothing_was_published_to(run):
     both, newer = for_pythons("3.12", "3.13") + empty, for_pythons("3.13") + empty
     assert run("sync", toml=both, index=[by_python(), Index("other.test")]).exit_code == 0
     kept = (run.mirror / "current/empty/unavailable.json").read_bytes()
-    assert not (run.mirror / "current/empty/simple").exists()
+    root = (run.mirror / "current/empty/simple/index.json").read_bytes()
+    assert json.loads(root)["projects"] == []  # its list of projects, which is empty
     assert "Switched to generation 000002" in run("prune", "--delete", toml=newer).stdout
-    # what the index holds beside pages, and its link to its files, are in the new generation
+    # its empty list, what it holds beside pages, and its link to its files are carried on
+    assert (run.mirror / "current/empty/simple/index.json").read_bytes() == root
     assert (run.mirror / "current/empty/unavailable.json").read_bytes() == kept
     assert (run.mirror / "current/empty/files").is_dir()
     checked = run("verify", "--hashes", toml=newer)
@@ -811,3 +813,107 @@ def quiet_afterwards():
     for handler in LOG.handlers:
         handler.close()
     LOG.handlers[:] = [logging.NullHandler()]
+
+
+def test_prune_does_not_take_an_index_that_lost_its_pages_for_one_that_lists_nothing(
+    run, tmp_path, monkeypatch
+):
+    """A copy can arrive with `current` and every file in place and an index's pages gone.
+    No page then names a file, and that must not mean that every file may go."""
+    assert run("sync").exit_code == 0 and run("sync").exit_code == 0
+    files = {p for p in (run.mirror / "pypi/files").rglob("*") if p.is_file()}
+    assert len(files) == 8
+    (run.mirror / "current/pypi/simple").rename(tmp_path / "saved-simple")
+    generations = sorted(p.name for p in (run.mirror / "generations").iterdir())
+    candidates = []
+    monkeypatch.setattr(prune_module, "discard", candidates.extend)
+    preview = run("prune")
+    removal = run("prune", "--delete")
+    assert all(p.is_file() for p in files)
+    assert (preview.exit_code, removal.exit_code, candidates) == (1, 1, []), preview.stdout
+    said = " ".join(removal.stderr.split())
+    assert said == " ".join(preview.stderr.split())
+    assert "pypi holds 8 files, and generation" in said
+    assert "no list of projects for it at pypi/simple/index.json" in said
+    assert "nothing was pruned" in said
+    # refused before anything was changed: the earlier generations are still there
+    assert sorted(p.name for p in (run.mirror / "generations").iterdir()) == generations
+    (tmp_path / "saved-simple").rename(run.mirror / "current/pypi/simple")
+    assert run("prune").exit_code == 0
+
+
+def test_prune_leaves_the_files_of_an_index_that_no_sync_has_published(run):
+    """They may be a sync's downloads, or an index whose whole part of the generation was
+    lost on the way. The pages cannot say which."""
+    assert run("sync").exit_code == 0
+    staged = run.mirror / "added/files/ab/abcd/new-1.0-py3-none-any.whl"
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(b"placed by a sync that has not switched")
+    refused = run("prune", "--delete")
+    assert refused.exit_code == 1 and staged.is_file()
+    assert "added holds 1 files" in " ".join(refused.stderr.split())
+
+
+def test_an_index_that_prune_emptied_is_finished_by_the_next_run(run, monkeypatch):
+    """Every file of the index is for Python 3.12. The first run takes them off its pages
+    and is stopped before it removes them. The index then lists nothing, and says so, which
+    is what lets the next run remove the files."""
+    other = Index("other.test")
+    other.add("extra", wheel("extra", "1.0", tag="cp312-none-any"))
+    second = '[upstream.other]\nurl = "https://other.test/simple"\npackages = ["extra"]\n'
+    second += 'owns = ["extra"]\n'
+    both, newer = for_pythons("3.12", "3.13") + second, for_pythons("3.13") + second
+    assert run("sync", toml=both, index=[by_python(), other]).exit_code == 0
+    assert len(on_disk(run.mirror, "other")) == 2
+
+    def fail(paths):
+        raise OSError("the disk went away")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(prune_module, "discard", fail)
+        assert run("prune", "--delete", toml=newer).exception is not None
+    root = json.loads((run.mirror / "current/other/simple/index.json").read_bytes())
+    assert root["projects"] == [] and len(on_disk(run.mirror, "other")) == 2
+    assert run("verify", toml=newer).exit_code == 0
+    again = run("prune", "--delete", toml=newer)
+    assert again.exit_code == 0 and on_disk(run.mirror, "other") == []
+
+
+def test_a_sync_gives_an_index_from_before_its_list_of_projects(run):
+    """Mirrors made before every index had a list have none for an index that serves
+    nothing. The next sync writes it, so `prune` can tell that index from a damaged one."""
+    empty = '[upstream.empty]\nurl = "https://other.test/simple"\nowns = ["extra"]\n'
+    toml = TOML.format(packages='"app>=1"') + empty
+    assert run("sync", toml=toml, index=[pypi(), Index("other.test")]).exit_code == 0
+    shutil.rmtree(run.mirror / "current/empty/simple")  # as an earlier version left it
+    assert run("sync", toml=toml).exit_code == 0
+    root = json.loads((run.mirror / "current/empty/simple/index.json").read_bytes())
+    assert root["projects"] == [] and (run.mirror / "current").resolve().name == "000002"
+
+
+def test_prune_removes_nothing_where_it_cannot_keep_a_sync_out(run, monkeypatch):
+    """Without `fcntl` there is no lock to take, and a sync's files are unlisted from when
+    it places them until it switches. Listing what could go needs no lock and still works."""
+    assert run("sync").exit_code == 0
+    candidates = []
+    monkeypatch.setattr(prune_module, "discard", candidates.extend)
+    monkeypatch.setitem(sys.modules, "fcntl", None)  # as on a system that has no such module
+    generation = (run.mirror / "current").resolve().name
+    with writing(run.mirror) as alone:  # a sync, between placing a file and its switch
+        assert alone is False
+        pending = run.mirror / "pypi/files/ab/abcd/new-1.0-py3-none-any.whl"
+        pending.parent.mkdir(parents=True, exist_ok=True)
+        pending.write_bytes(b"staged by sync")
+        removal = run("prune", "--delete")
+        assert pending.is_file()
+        assert (removal.exit_code, candidates) == (1, []), removal.stdout
+        said = " ".join(removal.stderr.split())
+        assert "no file lock that castorwheel can take" in said and "Nothing was changed" in said
+        assert (run.mirror / "current").resolve().name == generation
+        preview = run("prune")
+        assert preview.exit_code == 0 and "pypi: 1 files that no page lists" in preview.stdout
+
+
+def test_the_writer_lock_says_that_it_is_held_where_there_is_one(tmp_path):
+    with writing(tmp_path) as alone:
+        assert alone is True

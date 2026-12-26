@@ -147,7 +147,9 @@ def _trimmed(stores: dict[str, Store], targets: list[Target]) -> Iterator[tuple[
     """The generation in use without the files no target can install, as `switch` takes it.
 
     A page that loses nothing is given as it is, byte for byte, and one that loses some of its
-    files is written anew with the rest. A project that loses them all leaves the index.
+    files is written anew with the rest. A project that loses them all leaves the index. An
+    index that loses every project keeps its list of projects, now empty: without one, the
+    files that are about to go could not be told from files whose pages were lost.
     """
     for name, store in stores.items():
         listed = []
@@ -169,7 +171,7 @@ def _trimmed(stores: dict[str, Store], targets: list[Target]) -> Iterator[tuple[
             for page, content in zip(PAGES, made, strict=True):
                 yield f"{name}/simple/{project}/{page}", content
         simple = store.live / "simple"
-        if listed:
+        if (simple / PAGES[0]).is_file():
             root = (
                 ((simple / PAGES[0]).read_bytes(), (simple / PAGES[1]).read_bytes())
                 if listed == store.projects()

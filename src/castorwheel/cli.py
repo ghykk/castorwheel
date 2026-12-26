@@ -67,7 +67,7 @@ class Session:
     mirror: Path | None = None  # in place of the configured mirror directory
 
 
-def only_run(state: Path) -> contextlib.AbstractContextManager[None]:
+def only_run(state: Path) -> contextlib.AbstractContextManager[bool]:
     """Two runs sharing one state directory would write over each other's downloads."""
     return locked(state / "lock", f"another plan or sync is using {state}")
 
@@ -286,7 +286,17 @@ async def pruning(config: Config, out: Out, delete: bool, limit: int) -> int:
         # are unlisted until it switches. The lock is taken and given back here, in the
         # thread that removes. Stopping the command stops the wait for this thread and not
         # the thread, so a lock around the wait would be gone while files still went.
-        with writing(config.mirror), contextlib.suppress(Abandoned):
+        with writing(config.mirror) as alone, contextlib.suppress(Abandoned):
+            if not alone:
+                # A sync's files are unlisted from when it places them until it switches.
+                # With nothing to keep a sync out, they could go from under it, and it
+                # would then publish pages that name files which are not there.
+                raise RuntimeError(
+                    "this system has no file lock that castorwheel can take, so nothing "
+                    f"keeps a sync from writing to {config.mirror} while files are removed. "
+                    "Nothing was changed. `prune` without --delete still lists what could "
+                    "go. Remove the files from a system that has `fcntl` locks, such as Linux"
+                )
             count, freed = prune_module.remove(config.mirror, config.targets, stop.is_set, show)
             out.line(f"Removed {count} files, {report.size(freed)}")
 
