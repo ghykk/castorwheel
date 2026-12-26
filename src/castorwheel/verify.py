@@ -17,6 +17,9 @@ uv can only be asked about the systems it has a name for, and the newest of thos
 2.40. A target with a newer glibc is asked for as 2.40, and uv would then refuse a wheel built
 for 2.41 that the target installs. For such a target uv reads a copy of the pages, made for the
 length of the check, in which exactly those wheels carry the tag of 2.40: see `_views`.
+
+The whole check reads one generation of the mirror, found by one look at `current`. A sync or
+a prune that switches meanwhile changes nothing about what is read: see `steady`.
 """
 
 import asyncio
@@ -27,26 +30,27 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import quote
 
 from packaging.requirements import Requirement
-from packaging.utils import canonicalize_name
+from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
 from castorwheel.config import Config
 from castorwheel.dists import parse_metadata
 from castorwheel.pages import File, render
-from castorwheel.store import PAGES, Store
-from castorwheel.targets import UV_GLIBC, Platform, Target
+from castorwheel.store import PAGES, Store, generation, snapshot
+from castorwheel.targets import UV_GLIBC, Target
 from castorwheel.walk import builds, file_version, fits, limit_on, wanted_on
 
 NOTHING = "nothing in the mirror satisfies it for this target"
 UPSTREAM = "the upstream index had nothing for this target at the last sync"
 TOGETHER = "apply together on this target, and nothing in the mirror meets them all"
+TRIES = 3  # checks made before giving up on a mirror that switches during every one
 
 
 @dataclass
@@ -139,16 +143,20 @@ def _together(
     return out
 
 
-def cases(config: Config, versions: bool = False) -> list[Case]:
+def cases(
+    config: Config, versions: bool = False, stores: dict[str, Store] | None = None
+) -> list[Case]:
     """What to check: each configured requirement on each target, then each extra.
 
     The requirement itself is handed to uv as written, so uv picks the version a client would.
     Extras are checked on the newest version the target can install. With `versions`, every
     mirrored version the requirement accepts is checked too, on each target that can install it.
+    The indexes are read as `stores` has them, or else as one generation has them now.
     """
+    stores = stores or snapshot(config.mirror, [u.name for u in config.upstreams])
     out = []
     for u in config.upstreams:
-        store = Store(config.mirror, u.name).pinned()
+        store = stores[u.name]
         unavailable = store.unavailable()
         for text in u.packages:
             r = Requirement(text)
@@ -229,68 +237,160 @@ def _view(
     return (root / "simple").as_uri()
 
 
-def _renames(platform: Platform, files: list[dict[str, Any]]) -> dict[str, str | None]:
+def _renames(target: Target, files: list[dict[str, Any]]) -> dict[str, str | None]:
     """The files of one page that uv is to see under another name, or not at all (None).
 
-    Two wheels of a release can come to the same name: one built for glibc 2.41 and one for
-    2.42, on a system with 2.43. A client installs one of them and reads its requirements
-    alone: the one the platform likes best, and one that is not withdrawn before one that
-    is. That one gets the name, and the other is left out.
+    The view has to bring uv to the answer it would give if it could be asked about the
+    target itself. A new name alone does not: named as one for glibc 2.40, a wheel for 2.41
+    is no better to uv than a wheel that is for 2.40, or for 2.39 and 2.40 both, and uv
+    then goes by the build number, which it looks at last. Two wheels for 2.41 and 2.42
+    even come to one name.
+
+    So where a release has a wheel to rename, uv is shown the one wheel it would read on
+    the target, of all those whose tags the target installs: the wheel whose best tag comes
+    first in `Target.order`, then the higher build number, and of wheels alike in both the
+    one the page lists first. The others are left out. A release with no wheel to rename
+    stays as it is, since uv orders those wheels as it would for the target. So does every
+    wheel with no tag for the target: uv refuses it here as well.
+
+    A withdrawn wheel is read like any other where a requirement names its version with
+    `==`, and passed over everywhere else. Which of the two it is depends on the
+    requirement, so where the wheel uv would read is withdrawn, uv is shown a second one:
+    the wheel it would read of those that are not. That one must lose to the first
+    wherever both count, so if the first has the tag of 2.40 the second is named as for
+    2.39: see `Platform.uv_filename`.
+
+    Requires-Python has no part in the choice, because it has none in uv's. uv picks the
+    wheel by its tags and then holds the release to what that wheel asks for, so a release
+    whose preferred wheel wants a newer Python is one uv cannot use on this target, whatever
+    its other wheels say. pip would pass over that wheel and install another. The check
+    says what uv says, on a target uv can name and on one it cannot alike.
     """
-
-    def choice(f: dict[str, Any]) -> tuple[bool, int]:
-        return f["yanked"] is not False, platform.liking(f["filename"])
-
-    best: dict[str, dict[str, Any]] = {}
+    Wheel = tuple[tuple[int, tuple[Any, ...]], str, bool]  # preference, filename, withdrawn
+    releases: dict[Version, list[Wheel]] = {}
     for f in files:
-        new = platform.uv_filename(f["filename"])
-        if new not in best or choice(f) < choice(best[new]):
-            best[new] = f
+        try:
+            _, version, build, tags = parse_wheel_filename(f["filename"])
+        except ValueError:  # not a wheel, or not one a client can read
+            continue
+        places = [target.order[tag] for tag in tags if tag in target.order]
+        if places:
+            wanted = (-min(places), tuple(build))
+            releases.setdefault(version, []).append(
+                (wanted, f["filename"], f["yanked"] is not False)
+            )
+    rename = target.platform.uv_filename
     out: dict[str, str | None] = {}
-    for f in files:
-        old, new = f["filename"], platform.uv_filename(f["filename"])
-        if best[new] is not f:
-            out[old] = None
-        elif new != old:
-            out[old] = new
+    for wheels in releases.values():
+        if all(rename(name) == name for _, name, _ in wheels):
+            continue
+        # of equals, `max` gives the first on the page
+        _, best, withdrawn = max(wheels, key=lambda wheel: wheel[0])
+        shown = {best: rename(best)}
+        standing = [wheel for wheel in wheels if not wheel[2]]
+        if withdrawn and standing:
+            _, second, _ = max(standing, key=lambda wheel: wheel[0])
+            shown[second] = rename(second, below=shown[best] != best)
+        for _, name, _ in wheels:
+            if name not in shown:
+                out[name] = None
+            elif shown[name] != name:
+                out[name] = shown[name]
     return out
 
 
 def _views(
-    config: Config, scratch: Path, platforms: Iterable[Platform]
-) -> dict[tuple[str, str], str]:
-    """Where uv reads an index for a platform whose glibc it cannot name: {(platform, index): URL}.
+    stores: dict[str, Store], scratch: Path, targets: Iterable[Target]
+) -> dict[tuple[Target, str], str]:
+    """Where uv reads an index for a target whose glibc it cannot name: {(target, index): URL}.
 
-    Only an index that holds a wheel `Platform.uv_filename` renames for the platform is here.
-    Every other index is read from the mirror itself, for every platform.
+    Only an index in which `_renames` changes something for the target is here. Every other
+    index is read from the mirror itself. Which wheel of a release a client installs depends
+    on its Python as well as its platform, so each target has its view, and targets that
+    come to the same one share it.
     """
-    platforms = sorted(platforms, key=lambda p: p.name)
+    targets = sorted(targets, key=str)
     out = {}
-    for u in config.upstreams:
-        store = Store(config.mirror, u.name).pinned()
+    for name, store in stores.items():
         pages = {}
         for project in store.projects():
             raw = (store.live / "simple" / project / PAGES[0]).read_bytes()
             if any((int(a), int(b)) > UV_GLIBC for a, b in _NEWER.findall(raw)):
                 pages[project] = json.loads(raw)
-        made: dict[frozenset[tuple[str, str | None]], str] = {}  # platforms often share a view
-        for p in platforms:
+        made: dict[frozenset[tuple[str, str | None]], str] = {}
+        for t in targets:
             renames = {}
             for project, data in pages.items():
-                if changed := _renames(p, data["files"]):
+                if changed := _renames(t, data["files"]):
                     renames[project] = changed
             if not renames:
                 continue
             same = frozenset(pair for changed in renames.values() for pair in changed.items())
             if same not in made:
-                made[same] = _view(store, scratch / u.name / str(len(made)), pages, renames)
-            out[p.name, u.name] = made[same]
+                made[same] = _view(store, scratch / name / str(len(made)), pages, renames)
+            out[t, name] = made[same]
     return out
 
 
-async def resolve(config: Config, *, versions: bool = False, jobs: int = 4) -> list[Case]:
-    """Run every case through uv, with the mirror directory as its only index."""
-    todo = cases(config, versions)
+T = TypeVar("T")
+
+
+async def steady(
+    config: Config, once: Callable[[dict[str, Store]], Awaitable[tuple[T, bool]]]
+) -> T:
+    """What `once` finds in one generation of the mirror, which stayed whole meanwhile.
+
+    `once` is given every index reading the same generation, from one look at `current`,
+    and says what it found and whether any of it is a fault. Indexes of two generations
+    together are a mirror nobody published, and so are the files of one generation beside
+    the dependencies of the next: each can pass where the mirror fails, or fail where it
+    passes.
+
+    A generation is only a directory. The switch that replaces it can clear it away, at
+    once with `keep-generations = 1`, and a prune removes files that it lists. A check
+    that was overtaken like that and found faults, or could not read to the end, says
+    nothing about the mirror. It is made again, all of it, on the generation then in use,
+    and only the check that stands is reported.
+    """
+    for _ in range(TRIES):
+        before = generation(config.mirror)
+        stores = snapshot(config.mirror, [u.name for u in config.upstreams])
+        try:
+            found, faulty = await once(stores)
+        except (OSError, ValueError):
+            if generation(config.mirror) == before:
+                raise
+            continue
+        whole = all(store.live.parent.is_dir() for store in stores.values())
+        if generation(config.mirror) == before or (whole and not faulty):
+            return found
+    raise RuntimeError(
+        f"{config.mirror} switched to another generation during each of {TRIES} checks, so "
+        "none of them says what a client finds there. Run this again when no sync or prune "
+        "is running"
+    )
+
+
+async def resolve(
+    config: Config,
+    stores: dict[str, Store] | None = None,
+    *,
+    versions: bool = False,
+    jobs: int = 4,
+) -> list[Case]:
+    """Run every case through uv, with the mirror directory as its only index.
+
+    The cases, the indexes uv is given and the views made for it are all read as `stores`
+    has them. Without `stores` the check is made by `steady`, on one generation.
+    """
+    if stores is None:
+
+        async def once(stores: dict[str, Store]) -> tuple[list[Case], bool]:
+            found = await resolve(config, stores, versions=versions, jobs=jobs)
+            return found, any(c.problem for c in found)
+
+        return await steady(config, once)
+    todo = cases(config, versions, stores)
     pending = [c for c in todo if c.problem is None and c.skipped is None]
     if not pending:
         return todo
@@ -298,24 +398,18 @@ async def resolve(config: Config, *, versions: bool = False, jobs: int = 4) -> l
     if uv is None:
         raise RuntimeError("`verify --resolve` needs uv on the PATH")
     default = next(u.name for u in config.upstreams if not u.owns)
-    url = {
-        u.name: (Store(config.mirror, u.name).live / "simple").resolve().as_uri()
-        for u in config.upstreams
-    }
+    url = {name: (store.live / "simple").as_uri() for name, store in stores.items()}
     env = {k: v for k, v in os.environ.items() if not k.startswith("UV_")}
     env["UV_CACHE_DIR"] = str((config.state / "uv").resolve())
     gate = asyncio.Semaphore(jobs)
-    beyond = {
-        c.target.platform for c in pending if (c.target.platform.glibc or UV_GLIBC) > UV_GLIBC
-    }
-    renamed: dict[tuple[str, str], str] = {}
+    beyond = {c.target for c in pending if (c.target.platform.glibc or UV_GLIBC) > UV_GLIBC}
+    renamed: dict[tuple[Target, str], str] = {}
 
     async def attempt(case: Case, owners: tuple[str, ...]) -> str | None:
         """What uv says is wrong with this case, given these indexes beside the default one."""
-        platform = case.target.platform.name
-        indexes = ["--default-index", renamed.get((platform, default), url[default])]
+        indexes = ["--default-index", renamed.get((case.target, default), url[default])]
         for name in owners:
-            indexes += ["--index", renamed.get((platform, name), url[name])]
+            indexes += ["--index", renamed.get((case.target, name), url[name])]
         async with gate:
             process = await asyncio.create_subprocess_exec(
                 uv,
@@ -371,6 +465,6 @@ async def resolve(config: Config, *, versions: bool = False, jobs: int = 4) -> l
             # absolute, as a file address has to be: before Python 3.12 the name it gives is
             # relative when the state directory is
             there = Path(scratch).resolve()
-            renamed.update(await asyncio.to_thread(_views, config, there, beyond))
+            renamed.update(await asyncio.to_thread(_views, stores, there, beyond))
         await asyncio.gather(*(run(c) for c in pending))
     return todo

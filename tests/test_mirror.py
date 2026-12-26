@@ -13,6 +13,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -1092,3 +1093,31 @@ def test_requests_to_one_host_are_spaced_and_a_slow_down_is_obeyed(tmp_path):
         len(a) == 6 and min(a[1:]) - a[0] >= 1
     )  # everything for the refused host waited the second it asked for
     assert all(later - earlier >= 0.045 for earlier, later in itertools.pairwise(sorted(a)))
+
+
+def test_a_generation_leaves_its_name_before_any_of_it_is_removed(tmp_path, monkeypatch):
+    """A check that reads a generation takes one that still stands for whole. So a
+    generation that is being cleared away must not stand under its name meanwhile, with
+    some of its indexes gone and looking like indexes that serve nothing."""
+    cfg = replace(config(tmp_path), keep_generations=1)
+    index = pypi()
+    sync(cfg, index)
+    numbered = cfg.mirror / "generations"
+    seen = []
+    real = shutil.rmtree
+
+    def watch(path, *args, **kwargs):
+        if Path(path).parent == numbered:
+            seen.append((Path(path).name, sorted(p.name for p in numbered.glob("0*"))))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(store_module.shutil, "rmtree", watch)
+    index.add("app", wheel("app", "3.0", ["lib>=2"]))
+    sync(replace(cfg, state=tmp_path / "other-state"), index)
+    assert seen == [(".tmp-gone-000001", ["000002"])]
+    index.add("app", wheel("app", "4.0", ["lib>=2"]))
+    sync(replace(cfg, state=tmp_path / "third-state", keep_generations=2), index)
+    seen.clear()
+    store_module.forget(cfg.mirror)  # as `prune --delete` does before it removes files
+    assert seen == [(".tmp-gone-000002", ["000003"])]
+    assert sorted(p.name for p in numbered.iterdir()) == ["000003"]

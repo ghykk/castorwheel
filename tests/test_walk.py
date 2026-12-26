@@ -12,11 +12,12 @@ import random
 from datetime import date
 
 import pytest
+from packaging.tags import parse_tag
 from packaging.version import Version
 
 from castorwheel.dists import Info
 from castorwheel.pages import File, Page
-from castorwheel.targets import Platform, build, supported
+from castorwheel.targets import Platform, Target, build, supported
 from castorwheel.walk import Key, Upstream, Walk, WantPage, builds, fits
 
 LINUX = build(["3.12", "3.13"], ["ubuntu-24.04-x86_64"])
@@ -481,10 +482,39 @@ def test_a_wheel_for_a_glibc_uv_cannot_name_is_renamed_only_where_the_platform_i
     assert newest.uv_filename(both) == "x-1-cp313-cp313-manylinux_2_40_x86_64.whl"
 
 
-def test_a_platform_likes_the_wheel_for_the_newest_glibc_it_has_best():
-    newest = Platform.parse("ubuntu-26.04-x86_64")  # glibc 2.43
-    names = [f"x-1-cp313-cp313-manylinux_2_{minor}_x86_64.whl" for minor in (28, 41, 42, 44)]
-    assert sorted(names, key=newest.liking) == [names[2], names[1], names[0], names[3]]
+def test_a_target_looks_for_its_own_kind_of_python_first_and_then_the_newest_glibc_it_has():
+    target = Target("3.13", Platform.parse("ubuntu-26.04-x86_64"))  # glibc 2.43
+
+    def place(tag):
+        (found,) = parse_tag(tag)
+        return target.order.get(found)
+
+    own = [place(f"cp313-cp313-manylinux_2_{minor}_x86_64") for minor in (43, 42, 41, 28)]
+    assert own == sorted(own) and own[0] == 0
+    assert place("cp313-cp313-manylinux_2_28_x86_64") < place("cp39-abi3-manylinux_2_43_x86_64")
+    assert place("cp39-abi3-manylinux_2_28_x86_64") < place("py3-none-manylinux_2_43_x86_64")
+    assert place("py3-none-manylinux_2_28_x86_64") < place("py3-none-any")
+    assert place("cp313-cp313-manylinux_2_44_x86_64") is None  # newer than the system has
+    assert place("cp312-cp312-manylinux_2_28_x86_64") is None
+    assert target.tags == frozenset(target.order)
+
+
+def test_an_older_name_for_a_glibc_comes_right_after_the_newer_name_for_the_same_one():
+    """manylinux2014 is glibc 2.17, manylinux2010 is 2.12 and manylinux1 is 2.5. A client
+    takes a manylinux2014 wheel before one for glibc 2.16 or 2.12."""
+    target = Target("3.13", Platform.parse("debian-13-x86_64"))
+
+    def place(platform):
+        (found,) = parse_tag(f"cp313-cp313-{platform}_x86_64")
+        return target.order[found]
+
+    names = ["manylinux_2_18", "manylinux_2_17", "manylinux2014", "manylinux_2_16"]
+    names += ["manylinux_2_12", "manylinux2010", "manylinux_2_11"]
+    names += ["manylinux_2_5", "manylinux1", "linux"]
+    assert sorted(names, key=place) == names
+    arm = Platform.parse("ubuntu-24.04-aarch64").tags
+    assert arm.index("manylinux2014_aarch64") == arm.index("manylinux_2_17_aarch64") + 1
+    assert "manylinux2010_aarch64" not in arm and "manylinux1_aarch64" not in arm
 
 
 def test_supported_pythons_follow_the_calendar():
