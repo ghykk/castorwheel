@@ -246,13 +246,19 @@ def _renames(target: Target, files: list[dict[str, Any]]) -> dict[str, str | Non
     then goes by the build number, which it looks at last. Two wheels for 2.41 and 2.42
     even come to one name.
 
-    So where a release has a wheel to rename, uv is shown one wheel of all those whose tags
-    the target installs: the one uv reads there. That is a wheel that is not withdrawn
-    before one that is, then the wheel whose best tag comes first in `Target.order`, then
-    the higher build number, and of wheels alike in all that the one the page lists first.
-    The others are left out. A release with no wheel to rename stays as it is, since uv
-    orders those wheels as it would for the target. So does every wheel with no tag for the
-    target: uv refuses it here as well.
+    So where a release has a wheel to rename, uv is shown the one wheel it would read on
+    the target, of all those whose tags the target installs: the wheel whose best tag comes
+    first in `Target.order`, then the higher build number, and of wheels alike in both the
+    one the page lists first. The others are left out. A release with no wheel to rename
+    stays as it is, since uv orders those wheels as it would for the target. So does every
+    wheel with no tag for the target: uv refuses it here as well.
+
+    A withdrawn wheel is read like any other where a requirement names its version with
+    `==`, and passed over everywhere else. Which of the two it is depends on the
+    requirement, so where the wheel uv would read is withdrawn, uv is shown a second one:
+    the wheel it would read of those that are not. That one must lose to the first
+    wherever both count, so if the first has the tag of 2.40 the second is named as for
+    2.39: see `Platform.uv_filename`.
 
     Requires-Python has no part in the choice, because it has none in uv's. uv picks the
     wheel by its tags and then holds the release to what that wheel asks for, so a release
@@ -260,7 +266,8 @@ def _renames(target: Target, files: list[dict[str, Any]]) -> dict[str, str | Non
     its other wheels say. pip would pass over that wheel and install another. The check
     says what uv says, on a target uv can name and on one it cannot alike.
     """
-    releases: dict[Version, list[tuple[tuple[bool, int, tuple[Any, ...]], str]]] = {}
+    Wheel = tuple[tuple[int, tuple[Any, ...]], str, bool]  # preference, filename, withdrawn
+    releases: dict[Version, list[Wheel]] = {}
     for f in files:
         try:
             _, version, build, tags = parse_wheel_filename(f["filename"])
@@ -268,19 +275,27 @@ def _renames(target: Target, files: list[dict[str, Any]]) -> dict[str, str | Non
             continue
         places = [target.order[tag] for tag in tags if tag in target.order]
         if places:
-            wanted = (f["yanked"] is False, -min(places), tuple(build))
-            releases.setdefault(version, []).append((wanted, f["filename"]))
+            wanted = (-min(places), tuple(build))
+            releases.setdefault(version, []).append(
+                (wanted, f["filename"], f["yanked"] is not False)
+            )
+    rename = target.platform.uv_filename
     out: dict[str, str | None] = {}
     for wheels in releases.values():
-        names = {old: target.platform.uv_filename(old) for _, old in wheels}
-        if all(old == new for old, new in names.items()):
+        if all(rename(name) == name for _, name, _ in wheels):
             continue
-        _, best = max(wheels, key=lambda wheel: wheel[0])  # of equals, the first on the page
-        for old, new in names.items():
-            if old != best:
-                out[old] = None
-            elif new != old:
-                out[old] = new
+        # of equals, `max` gives the first on the page
+        _, best, withdrawn = max(wheels, key=lambda wheel: wheel[0])
+        shown = {best: rename(best)}
+        standing = [wheel for wheel in wheels if not wheel[2]]
+        if withdrawn and standing:
+            _, second, _ = max(standing, key=lambda wheel: wheel[0])
+            shown[second] = rename(second, below=shown[best] != best)
+        for _, name, _ in wheels:
+            if name not in shown:
+                out[name] = None
+            elif shown[name] != name:
+                out[name] = shown[name]
     return out
 
 

@@ -79,21 +79,25 @@ class Platform:
         major, minor = min(self.glibc, UV_GLIBC)
         return f"{self.arch}-manylinux_{major}_{minor}"
 
-    def uv_filename(self, filename: str) -> str:
+    def uv_filename(self, filename: str, below: bool = False) -> str:
         """A name under which uv, asked as `uv_name`, takes a wheel exactly when this platform does.
 
         Asked as glibc 2.40, uv refuses a wheel built for 2.41, which a system with 2.41
         installs. Such a wheel gets the tag of 2.40 here. A wheel built for a glibc newer than
         this platform's keeps its name, so uv still refuses it, as the platform would.
+
+        With `below` the wheel gets the tag of 2.39 in place of every tag above that, for a
+        wheel that uv has to take and must not prefer to one named as for 2.40.
         """
         if self.glibc is None or self.glibc <= UV_GLIBC or not filename.endswith(".whl"):
             return filename
+        named = (UV_GLIBC[0], UV_GLIBC[1] - 1) if below else UV_GLIBC
         stem, _, platform = filename.removesuffix(".whl").rpartition("-")
         tags = []
         for tag in platform.split("."):
             m = MANYLINUX.fullmatch(tag)
-            if m and m[3] == self.arch and UV_GLIBC < (int(m[1]), int(m[2])) <= self.glibc:
-                tag = f"manylinux_{UV_GLIBC[0]}_{UV_GLIBC[1]}_{self.arch}"
+            if m and m[3] == self.arch and named < (int(m[1]), int(m[2])) <= self.glibc:
+                tag = f"manylinux_{named[0]}_{named[1]}_{self.arch}"
             tags.append(tag)
         return f"{stem}-{'.'.join(dict.fromkeys(tags))}.whl"
 

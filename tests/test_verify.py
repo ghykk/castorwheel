@@ -565,6 +565,84 @@ def test_of_wheels_alike_to_the_target_the_first_on_the_page_is_the_one_shown():
         assert _renames(target, files) == {second: None, other: None}
 
 
+def test_a_withdrawn_wheel_that_would_be_read_is_shown_beside_the_one_that_stands():
+    """A requirement that names the version with `==` reads the withdrawn wheel, and any
+    other reads the next one. uv decides which, so it is shown both, and the second under
+    a tag that cannot be preferred to the first's."""
+    names = [
+        "radio-1.0-cp313-cp313-manylinux_2_41_x86_64.whl",
+        "radio-1.0-cp313-cp313-manylinux_2_40_x86_64.whl",
+        "radio-1.0-cp313-cp313-manylinux_2_28_x86_64.whl",
+    ]
+    target = targets.Target("3.13", targets.Platform.parse("debian-13-x86_64"))
+    files = [{"filename": name, "yanked": False} for name in names]
+    files[0]["yanked"] = "it crashes"
+    assert _renames(target, files) == {
+        names[0]: "radio-1.0-cp313-cp313-manylinux_2_40_x86_64.whl",
+        names[1]: "radio-1.0-cp313-cp313-manylinux_2_39_x86_64.whl",
+        names[2]: None,
+    }
+    files[1]["yanked"] = True  # the wheel for 2.28 is then the one that stands
+    assert _renames(target, files) == {names[0]: names[1], names[1]: None}
+    files[2]["yanked"] = True  # none stands: the one that would be read, alone
+    assert _renames(target, files) == {names[0]: names[1], names[1]: None, names[2]: None}
+
+
+@needs_uv
+@pytest.mark.parametrize(
+    ("withdrawn", "standing"),
+    [
+        ("cp313-cp313-manylinux_2_40_x86_64", "cp313-cp313-manylinux_2_28_x86_64"),
+        ("1-cp313-cp313-manylinux_2_40_x86_64", "2-cp313-cp313-manylinux_2_40_x86_64"),
+        ("2-cp313-cp313-manylinux_2_40_x86_64", "1-cp313-cp313-manylinux_2_40_x86_64"),
+        (
+            "cp313-cp313-manylinux_2_40_x86_64",
+            "cp313-cp313-manylinux_2_39_x86_64.manylinux_2_40_x86_64",
+        ),
+        (
+            "cp313-cp313-manylinux_2_39_x86_64.manylinux_2_40_x86_64",
+            "cp313-cp313-manylinux_2_40_x86_64",
+        ),
+        ("2-cp313-cp313-manylinux_2_39_x86_64", "1-cp313-cp313-manylinux_2_40_x86_64"),
+    ],
+)
+def test_a_withdrawn_wheel_counts_through_a_view_as_it_does_to_uv_itself(
+    tmp_path, monkeypatch, withdrawn, standing
+):
+    """The withdrawn wheel needs `ghost`, which nothing has. Whether uv reads it depends on
+    the two wheels and on whether the requirement names the version. Whatever uv says when
+    asked about glibc 2.40 itself, it must say when asked about 2.39 through a view."""
+    index = Index("pypi.test")
+    gone = wheel("radio", "1.0", ["ghost"], tag=withdrawn)
+    index.add("radio", gone, wheel("radio", "1.0", tag=standing))
+    index.yanked.add(gone[0])
+    cfg = newer_glibc(tmp_path, '"radio", "radio==1.0"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    sync(cfg, index)
+    as_it_is = outcome(cfg)
+    assert as_it_is["radio", "3.13", "manylinux_2_40_x86_64"] == "ok"
+    monkeypatch.setattr(verify, "UV_GLIBC", (2, 39))
+    monkeypatch.setattr(targets, "UV_GLIBC", (2, 39))
+    assert outcome(cfg) == as_it_is
+
+
+@needs_uv
+def test_a_requirement_that_names_the_version_reads_a_withdrawn_wheel_for_a_newer_glibc(
+    tmp_path,
+):
+    index = Index("pypi.test")
+    gone = wheel("radio", "1.0", ["ghost"], tag="cp313-cp313-manylinux_2_41_x86_64")
+    index.add("radio", gone, wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_28_x86_64"))
+    index.yanked.add(gone[0])
+    cfg = newer_glibc(tmp_path, '"radio", "radio==1.0"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["debian-13-x86_64"]))
+    sync(cfg, index)
+    assert outcome(cfg) == {
+        ("radio", "3.13", "debian-13-x86_64"): "ok",  # the wheel for 2.28, which stands
+        ("radio==1.0", "3.13", "debian-13-x86_64"): "failed",  # the withdrawn one, with `ghost`
+    }
+
+
 def overtaken(monkeypatch, publish):
     """Make `publish` run in the middle of each check: after the cases and the addresses of
     the indexes are settled, and before the views of a newer glibc are made."""
@@ -742,3 +820,42 @@ def test_the_command_checks_files_and_dependencies_in_one_generation(tmp_path, m
     assert during.exit_code == 1, during.stdout
     # the check that was overtaken is not reported: the one made again on generation 2 is
     assert "index.json" in during.stdout and "ghost" not in during.stdout, during.stdout
+
+
+@needs_uv
+def test_with_strict_a_skipped_case_from_a_generation_that_was_replaced_is_checked_again(
+    tmp_path, monkeypatch
+):
+    """Generation 1 has no wheel for glibc 2.39, and upstream had none, so that target is
+    skipped, which --strict counts as a failure. Generation 2 has one. A check that was
+    overtaken must not fail for what the first generation lacked."""
+    cfg = newer_glibc(tmp_path, '"radio"')
+    index = Index("pypi.test")
+    index.add("radio", wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_41_x86_64"))
+    sync(cfg, index)
+
+    def check():
+        command = ["-c", str(tmp_path / "castorwheel.toml"), "verify", "--resolve", "--strict"]
+        return CliRunner().invoke(cli.app, command)
+
+    def switch(name):
+        link = cfg.mirror / "next"
+        link.symlink_to("generations/" + name)
+        link.replace(cfg.mirror / "current")
+
+    first = check()
+    assert first.exit_code == 1 and "0 failed, 1 skipped" in first.stdout, first.stdout
+    index.add("radio", wheel("radio", "1.0", tag="cp313-cp313-manylinux_2_28_x86_64"))
+    sync(replace(cfg, state=tmp_path / "other-state"), index)
+    assert generation(cfg.mirror) == "000002" and check().exit_code == 0
+    switch("000001")
+    original = cli.resolve
+
+    async def switch_then_resolve(*args, **kwargs):
+        switch("000002")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "resolve", switch_then_resolve)
+    during = check()
+    assert (cfg.mirror / "generations/000001").is_dir()  # still whole, and still not accepted
+    assert during.exit_code == 0 and "0 failed, 0 skipped" in during.stdout, during.stdout

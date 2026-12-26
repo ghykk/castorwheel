@@ -556,8 +556,24 @@ def switch(
     _move(pointer, mirror / CURRENT)  # the switch: everything before this is invisible
     _settle(mirror)
     for stale in sorted(p for p in root.iterdir() if p.name.isdigit())[: -max(keep, 1)]:
-        shutil.rmtree(stale)
+        _retire(stale)
     return changed
+
+
+def _retire(generation: Path) -> None:
+    """Remove a generation that is not in use, in one step for whoever still reads it.
+
+    Removing a directory takes time. Partway, an index's pages are gone and the generation
+    still stands, and that is how a generation looks in which the index serves nothing: a
+    check reading it would pass without having seen a file. So the directory first leaves
+    its name, which is one step. A reader then finds no generation at all, which it can
+    tell, and what is removed afterwards has no name that anyone holds.
+    """
+    gone = generation.with_name(f".tmp-gone-{generation.name}")  # `switch` clears a leftover
+    if gone.exists():
+        shutil.rmtree(gone)
+    generation.rename(gone)
+    shutil.rmtree(gone)
 
 
 def _called(name: str | None) -> str:
@@ -615,7 +631,7 @@ def forget(mirror: Path) -> None:
         return
     root = mirror / GENERATIONS
     for other in sorted(p for p in root.iterdir() if p.name.isdigit() and p.name != now):
-        shutil.rmtree(other)
+        _retire(other)
     (mirror / NEXT).unlink(missing_ok=True)  # it named one of them, if it is there at all
 
 

@@ -239,7 +239,10 @@ def verify(
             for u in config.upstreams:
                 files[u.name] = await asyncio.to_thread(stores[u.name].check, hashes=hashes)
             results = await resolve(config, stores, versions=every_version) if with_uv else []
-            faulty = any(bad for _, bad in files.values()) or any(c.problem for c in results)
+            # what would make the command fail, so with --strict a skipped case as well
+            faulty = any(bad for _, bad in files.values()) or any(
+                c.problem or (strict and c.skipped) for c in results
+            )
             return (files, results), faulty
 
         files, results = await steady(config, once)
