@@ -28,8 +28,9 @@ from castorwheel.output import LOG, SYSLOG_SOCKET, Out, setup_logging
 from castorwheel.pages import PageError
 from castorwheel.store import CURRENT, Abandoned, Store, locked, unusable, writing
 from castorwheel.sync import Mirror
-from castorwheel.verify import resolve
+from castorwheel.verify import Case, resolve, steady
 
+Checked = tuple[dict[str, tuple[int, list[str]]], list[Case]]  # each index's files, the cases
 EXPECTED = (
     ConfigError,
     FetchError,
@@ -230,13 +231,22 @@ def verify(
             # Each index would pass below, as one that nothing was published to.
             out.line(f"{link} is missing, so nothing is published from this directory")
             problems += 1
-        for u in config.upstreams:
-            store = Store(config.mirror, u.name)
-            count, bad = await asyncio.to_thread(store.check, hashes=hashes)
-            report.show_files(out, u.name, count, bad, limit)
+
+        async def once(stores: dict[str, Store]) -> tuple[Checked, bool]:
+            # The files and what a client can install are checked in one generation. Files
+            # of one beside the dependencies of the next can pass where both of them fail.
+            files = {}
+            for u in config.upstreams:
+                files[u.name] = await asyncio.to_thread(stores[u.name].check, hashes=hashes)
+            results = await resolve(config, stores, versions=every_version) if with_uv else []
+            faulty = any(bad for _, bad in files.values()) or any(c.problem for c in results)
+            return (files, results), faulty
+
+        files, results = await steady(config, once)
+        for name, (count, bad) in files.items():
+            report.show_files(out, name, count, bad, limit)
             problems += len(bad)
         if with_uv:
-            results = await resolve(config, versions=every_version)
             report.show_resolution(out, results, limit)
             problems += sum(1 for c in results if c.problem or (strict and c.skipped))
         return 1 if problems else 0

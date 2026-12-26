@@ -272,12 +272,20 @@ def snapshot(mirror: Path, upstreams: Iterable[str]) -> dict[str, Store]:
 
     `Store.pinned` looks at `current` once for each index. A switch between two of those
     looks would set an index of one generation beside an index of the next, which is a
-    mirror that was never published. Here `current` is followed once, for all of them.
+    mirror that was never published. Here `current` is read once, and every index is read
+    from where that one look led.
+
+    Without the link there is one place as well: the mirror directory itself, where a
+    mirror made before generations existed has its pages beside its files. An index with no
+    pages there reads as one that nothing was published to. A first switch that comes just
+    afterwards therefore cannot put some indexes in the new generation and leave the rest
+    beside their files.
     """
+    link = mirror / CURRENT
     try:
-        root = (mirror / CURRENT).resolve(strict=True)
-    except OSError:  # nothing was published through `current`, so there is nothing to mix
-        return {name: Store(mirror, name).pinned() for name in upstreams}
+        root = (mirror / os.readlink(link)).resolve()
+    except OSError:  # no link: a directory put there by hand, or nothing at all
+        root = link.resolve() if link.is_dir() else mirror.resolve()
     return {name: Store(mirror, name, root / name) for name in upstreams}
 
 
