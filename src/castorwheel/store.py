@@ -383,6 +383,18 @@ class Busy(RuntimeError):
     """Another process is using what this one needs. Nothing was changed."""
 
 
+class NoList(RuntimeError):
+    """An index holds files and the generation in use has no list of projects for it.
+
+    The message says what was found. What to do about it depends on whether the index is
+    still configured, which whoever asked knows: see `cli.pruning`.
+    """
+
+    def __init__(self, upstream: str, message: str) -> None:
+        super().__init__(message)
+        self.upstream = upstream
+
+
 @contextlib.contextmanager
 def locked(path: Path, busy: str) -> Iterator[bool]:
     """Hold a lock file for as long as the block runs, or raise `Busy` at once if it is held.
@@ -591,12 +603,11 @@ def unlisted(mirror: Path) -> dict[str, list[Path]]:
         # one too, so this is a copy that lost the index's pages on the way, or an index
         # that no sync has published yet.
         if found and not (store.live / "simple" / PAGES[0]).is_file():
-            raise RuntimeError(
+            raise NoList(
+                upstream,
                 f"{upstream} holds {len(found)} files, and generation {generation(mirror)} has "
-                f"no list of projects for it at {upstream}/simple/index.json. Either its pages "
-                "were lost, as in a copy that is not whole, or no sync has published it yet. "
-                "Which files it lists is not known, so nothing was pruned. Copy the pages "
-                "again, or run `castorwheel sync`, which writes the list"
+                f"no list of projects for it at {upstream}/simple/index.json. Which files it "
+                "lists is not known, so nothing was pruned",
             )
         out[upstream] = found
     return out

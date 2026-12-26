@@ -26,7 +26,7 @@ from castorwheel.config import Config, ConfigError, load
 from castorwheel.net import FetchError, Net
 from castorwheel.output import LOG, SYSLOG_SOCKET, Out, setup_logging
 from castorwheel.pages import PageError
-from castorwheel.store import CURRENT, Abandoned, Store, locked, unusable, writing
+from castorwheel.store import CURRENT, Abandoned, NoList, Store, locked, unusable, writing
 from castorwheel.sync import Mirror
 from castorwheel.verify import resolve
 
@@ -276,6 +276,12 @@ async def pruning(config: Config, out: Out, delete: bool, limit: int) -> int:
             out.line(f"Switched to generation {switched}, which lists none of them")
 
     def run() -> None:
+        try:
+            work()
+        except NoList as e:
+            raise RuntimeError(f"{e}. {_without_a_list(config, e.upstream)}") from None
+
+    def work() -> None:
         if not delete:
             found = prune_module.find(config.mirror, config.targets)
             show(found)
@@ -306,6 +312,30 @@ async def pruning(config: Config, out: Out, delete: bool, limit: int) -> int:
         stop.set()  # the thread cannot be stopped from here: it ends at its next step
         raise
     return 0
+
+
+def _without_a_list(config: Config, upstream: str) -> str:
+    """What to do about an index that holds files and has no list of projects.
+
+    A sync is not the way back for an index that served packages. It keeps the releases an
+    index served by reading the pages that are there, so with the pages gone, a release
+    that has since left the upstream index is not listed again, and its files then count
+    as unlisted. The sync also writes the list, so `prune` would no longer refuse.
+    """
+    restore = "restore its pages from a complete copy of this generation"
+    look = "Then run `castorwheel prune` without --delete and read what it lists"
+    if upstream not in {u.name for u in config.upstreams}:
+        return (
+            f"{upstream} is not in the configuration, so no sync writes its pages: "
+            f"{restore}. {look}"
+        )
+    return (
+        f"If {upstream} has served packages, {restore} before any sync or prune. A sync "
+        "cannot bring back a release that has since left the upstream index, and that "
+        f"release's files would then be listed for removal. Only if {upstream} was never "
+        "published, or you know that it served nothing, run `castorwheel sync`, which "
+        f"writes its list. {look}"
+    )
 
 
 if __name__ == "__main__":

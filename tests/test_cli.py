@@ -836,6 +836,10 @@ def test_prune_does_not_take_an_index_that_lost_its_pages_for_one_that_lists_not
     assert "pypi holds 8 files, and generation" in said
     assert "no list of projects for it at pypi/simple/index.json" in said
     assert "nothing was pruned" in said
+    # the way back is the pages, and a sync only where there is nothing to bring back
+    assert "restore its pages from a complete copy of this generation before any sync" in said
+    assert "A sync cannot bring back a release that has since left the upstream index" in said
+    assert "Only if pypi was never published, or you know that it served nothing, run" in said
     # refused before anything was changed: the earlier generations are still there
     assert sorted(p.name for p in (run.mirror / "generations").iterdir()) == generations
     (tmp_path / "saved-simple").rename(run.mirror / "current/pypi/simple")
@@ -851,7 +855,55 @@ def test_prune_leaves_the_files_of_an_index_that_no_sync_has_published(run):
     staged.write_bytes(b"placed by a sync that has not switched")
     refused = run("prune", "--delete")
     assert refused.exit_code == 1 and staged.is_file()
-    assert "added holds 1 files" in " ".join(refused.stderr.split())
+    said = " ".join(refused.stderr.split())
+    assert "added holds 1 files" in said and "added is not in the configuration" in said
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["pages in place", "pages lost and restored"])
+def test_a_release_that_left_upstream_stays_listed_when_the_pages_are_put_back_first(
+    run, tmp_path, lost
+):
+    """A sync keeps what an index served by reading the pages that are there. So for an
+    index whose pages were lost, the pages come back first, as the refusal says. A sync
+    made without them could not list the release again, and its files would be unlisted."""
+    index = pypi()
+    old = "app-1.0-py3-none-any.whl"
+    assert run("sync", index=index).exit_code == 0
+    del index.projects["app"][old]  # upstream no longer serves it
+    for path in (tmp_path / "state/cache/pages").rglob("*"):
+        os.utime(path, (0, 0))  # and the sync asks upstream again
+    if lost:
+        pages = run.mirror / "current/pypi/simple"
+        saved = pages.rename(tmp_path / "saved-simple")
+        assert run("prune").exit_code == 1
+        saved.rename(pages)
+    assert run("sync", index=index).exit_code == 0
+    assert old in listed(run.mirror, "app")
+    preview = run("prune")
+    assert preview.exit_code == 0 and old not in preview.stdout
+
+
+def test_prune_does_not_send_an_index_that_left_the_configuration_to_a_sync(run, tmp_path):
+    """A sync carries such an index on as it finds it, and writes no pages for it. Its
+    pages can only come back from a copy."""
+    other = Index("other.test")
+    other.add("radio", wheel("radio", "1.0"))
+    main = TOML.format(packages='"app>=1"')
+    extra = '[upstream.other]\nurl = "https://other.test/simple"\npackages = ["radio"]\n'
+    extra += 'owns = ["radio"]\n'
+    assert run("sync", toml=main + extra, index=[pypi(), other]).exit_code == 0
+    assert run("sync", toml=main).exit_code == 0
+    (run.mirror / "current/other/simple").rename(tmp_path / "saved-other")
+    for _ in range(2):  # a sync in between changes nothing about it
+        refused = run("prune", toml=main)
+        said = " ".join(refused.stderr.split())
+        assert refused.exit_code == 1 and "other holds 2 files" in said
+        assert "other is not in the configuration, so no sync writes its pages" in said
+        assert "restore its pages from a complete copy of this generation" in said
+        assert "castorwheel sync" not in said
+        assert run("sync", toml=main).exit_code == 0
+    (tmp_path / "saved-other").rename(run.mirror / "current/other/simple")
+    assert run("prune", toml=main).exit_code == 0
 
 
 def test_an_index_that_prune_emptied_is_finished_by_the_next_run(run, monkeypatch):
