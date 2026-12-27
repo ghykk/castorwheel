@@ -45,7 +45,7 @@ from castorwheel.dists import parse_metadata
 from castorwheel.pages import File, render
 from castorwheel.store import PAGES, Store, generation, snapshot
 from castorwheel.targets import UV_GLIBC, Target
-from castorwheel.walk import builds, file_version, fits, limit_on, wanted_on
+from castorwheel.walk import accepts, builds, file_version, fits, limit_on, wanted_on
 
 NOTHING = "nothing in the mirror satisfies it for this target"
 UPSTREAM = "the upstream index had nothing for this target at the last sync"
@@ -82,6 +82,24 @@ def _named(requirement: Requirement) -> Version | None:
         return Version(only.version)
     except InvalidVersion:  # `===` can name what is not a version
         return None
+
+
+def _held(what: str, version: Version, named: Version | None) -> tuple[str, ...]:
+    """What uv is given for a pin that this check makes of a configured requirement.
+
+    The pin holds uv to one version, to check an extra there or that version itself. It is
+    reported with `==`, and goes to uv with `===`: to uv `==1.0` takes 1.0+cu1 as well and,
+    that being the higher, would check the local build in the place of 1.0. `===1.0` is
+    that one version.
+
+    Alone, it would also name the version, and uv would read withdrawn wheels of it that the
+    configured requirement gives no client: the check then fails on what a withdrawn wheel
+    needs although every client is served another wheel. So unless the configured
+    requirement names this version itself, the pin goes with a second limit that the
+    version meets. uv then no longer takes it as naming a version.
+    """
+    exact = f"{what}==={version}"
+    return (exact if version == named else f"{exact},>={version.public}",)
 
 
 def _mirrored(
@@ -163,7 +181,7 @@ def _together(
             both = f"{name}{'[' + ','.join(extras) + ']' if extras else ''}{limit}"
             mirrored = _mirrored(store, name, map(_named, applying))
             met = any(
-                limit.contains(version, prereleases=True) and any(fits(f, [t]) for f, _ in files)
+                accepts(limit, version) and any(fits(f, [t]) for f, _ in files)
                 for version, files in mirrored.items()
             )
             if met:
@@ -186,6 +204,8 @@ def cases(
     mirrored version the requirement accepts is checked too, on each target that can install it.
     A withdrawn file counts as mirrored only for a requirement that names its very version,
     by `_named`: uv is then asked, and holds the wheel to its dependencies like any other.
+    The pins made here for extras and versions follow the requirement they are made of in
+    that, by `_held`.
     The indexes are read as `stores` has them, or else as one generation has them now.
     """
     stores = stores or snapshot(config.mirror, [u.name for u in config.upstreams])
@@ -199,7 +219,7 @@ def cases(
             accepted = {
                 version: files
                 for version, files in _mirrored(store, name, [_named(r)]).items()
-                if r.specifier.contains(version, prereleases=True)
+                if accepts(r.specifier, version)
             }
             for t in config.targets:
                 if not wanted_on(r, t):
@@ -220,9 +240,12 @@ def cases(
                 for version in usable if versions else finals[-1:]:
                     installable = [x for x in accepted[version] if fits(x[0], [t])]
                     extras = _extras(store, installable, config.skip_extras)
-                    pins = [f"{name}=={version}"] if versions else []
-                    pins += [f"{name}[{x}]=={version}" for x in extras]
-                    out += [Case(u.name, pin, t) for pin in pins]
+                    asked: list[str] = [name] if versions else []
+                    asked += [f"{name}[{x}]" for x in extras]
+                    out += [
+                        Case(u.name, f"{of}=={version}", t, lines=_held(of, version, _named(r)))
+                        for of in asked
+                    ]
         out += _together(u.name, u.packages, store, unavailable, config.targets)
     return out
 

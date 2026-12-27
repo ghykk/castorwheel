@@ -186,6 +186,29 @@ def limit_on(requirements: Iterable[Requirement], target: Target) -> SpecifierSe
     return limit
 
 
+def accepts(spec: SpecifierSet, version: Version) -> bool:
+    """Whether some client takes this version for this specifier.
+
+    Clients differ on `===`. pip compares what follows it with the version as text, as PEP
+    440 has it, so `===1.0.0` is not 1.0. uv compares the two as versions, so there it is.
+    The mirror serves both, so a version that either would take is one the specifier
+    accepts. Planning and verification both ask here, and so cannot come to differ.
+    """
+    if spec.contains(version, prereleases=True):
+        return True
+    return any(s.operator == "===" for s in spec) and all(
+        s.contains(version, prereleases=True) or (s.operator == "===" and _same(s.version, version))
+        for s in spec
+    )
+
+
+def _same(text: str, version: Version) -> bool:
+    try:
+        return Version(text) == version
+    except InvalidVersion:  # `===` can be followed by what is not a version
+        return False
+
+
 def has_lower_limit(spec: SpecifierSet) -> bool:
     return any(s.operator in (">=", ">", "==", "~=", "===") for s in spec)
 
@@ -319,9 +342,7 @@ class Walk:
             return
         p.page = page
         for version, files in select(page, self.targets, self.sdists).items():
-            if p.hard.contains(version, prereleases=True) and (
-                allowed := self._allowed(p, version, files)
-            ):
+            if accepts(p.hard, version) and (allowed := self._allowed(p, version, files)):
                 p.available[version] = allowed
         if p.named and p.available:
             self._keep_from(p, next(iter(p.available)), "the configuration")
@@ -332,7 +353,7 @@ class Walk:
         for t, limit in p.limits.items():
             asked.setdefault(str(limit & p.hard), []).append(t)
         for text, wanting in asked.items():
-            if not any(SpecifierSet(text).contains(v, prereleases=True) for v in p.available):
+            if not any(accepts(SpecifierSet(text), v) for v in p.available):
                 everywhere = len(wanting) == len(self.targets)
                 self.unmet[key, text] = "the configuration" + (
                     "" if everywhere else f" for {', '.join(map(str, wanting))}"
@@ -370,11 +391,7 @@ class Walk:
         """
         if not p.limits:
             return files
-        free = [
-            t
-            for t in self.targets
-            if t not in p.limits or p.limits[t].contains(version, prereleases=True)
-        ]
+        free = [t for t in self.targets if t not in p.limits or accepts(p.limits[t], version)]
         if len(free) == len(self.targets):
             return files
         return [f for f in files if fits(f, free)] if free else []
@@ -435,13 +452,13 @@ class Walk:
             return True
         self._open_ended = []
         for p, spec in waiting:
-            if p.provisional or not any(spec.contains(v, prereleases=True) for v in p.kept):
+            if p.provisional or not any(accepts(spec, v) for v in p.kept):
                 self._lower(p, spec)
         return bool(self._queue)
 
     def _lower(self, p: Project, spec: SpecifierSet) -> None:
         """Bring the package's lowest version down to the oldest one this requirement accepts."""
-        accepted = [v for v in p.available if spec.contains(v, prereleases=True)]
+        accepted = [v for v in p.available if accepts(spec, v)]
         if not accepted:
             self.unmet[p.key, str(spec)] = p.specs[spec]
             return
@@ -502,7 +519,7 @@ class Walk:
                 served: set[Target] = set()
                 offered = select(p.page, self.targets, self.sdists) if p and p.page else {}
                 for version, files in offered.items():
-                    if r.specifier.contains(version, prereleases=True):
+                    if accepts(r.specifier, version):
                         for f in files:
                             served |= fits(f, self.targets)
                 lacking = [str(t) for t in self.targets if t not in served and wanted_on(r, t)]

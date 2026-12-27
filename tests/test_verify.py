@@ -829,6 +829,240 @@ def test_every_version_leaves_out_a_withdrawn_one_that_no_requirement_names(tmp_
     }
 
 
+def asking(cfg, *packages):
+    """The configuration with other requirements, for a mirror that is left as it is."""
+    return replace(cfg, upstreams=[replace(cfg.upstreams[0], packages=list(packages))])
+
+
+def beside_a_withdrawn_wheel(tmp_path, packages, platform="manylinux_2_40_x86_64", needs=None):
+    """`radio` 1.0 as two wheels with the extra `x`. The one a client would rather have is
+    withdrawn and needs `ghost`, which nothing has: for the extra alone, unless `needs`."""
+    cfg = newer_glibc(tmp_path, packages)
+    cfg = replace(cfg, targets=targets.build(["3.13"], [platform]))
+    glibc = "manylinux_{}_{}_x86_64".format(*cfg.targets[0].platform.glibc)
+    index = Index("pypi.test")
+    gone = wheel(
+        "radio", "1.0", needs or ["ghost ; extra == 'x'"], ["x"], tag=f"cp313-cp313-{glibc}"
+    )
+    standing = wheel("radio", "1.0", extras=["x"], tag="cp313-cp313-manylinux_2_28_x86_64")
+    index.add("radio", wheel("radio", "0.9"), standing, gone)
+    index.yanked.add(gone[0])
+    sync(cfg, index)
+    return cfg
+
+
+@needs_uv
+@pytest.mark.parametrize("platform", ["manylinux_2_40_x86_64", "debian-13-x86_64"])
+@pytest.mark.parametrize("requirement", ["radio", "radio>=1", "radio[x]", "radio==1.*"])
+def test_a_pin_made_to_check_an_extra_reads_no_wheel_the_requirement_would_not(
+    tmp_path, requirement, platform
+):
+    """Issue 22. No client with this requirement is given the withdrawn wheel, so what its
+    extra needs is no fault of the mirror. `radio[x]==1.0` typed by hand does read it."""
+    cfg = beside_a_withdrawn_wheel(tmp_path, f'"{requirement}"', platform)
+    if platform == "manylinux_2_40_x86_64":
+        assert uv_itself(cfg, tmp_path, requirement) and uv_itself(cfg, tmp_path, "radio[x]")
+        assert not uv_itself(cfg, tmp_path, "radio[x]==1.0")
+    said = outcome(cfg)
+    assert said[requirement, "3.13", platform] == "ok"
+    assert said["radio[x]==1.0", "3.13", platform] == "ok"
+    assert set(said.values()) == {"ok"}
+
+
+@needs_uv
+@pytest.mark.parametrize("platform", ["manylinux_2_40_x86_64", "debian-13-x86_64"])
+@pytest.mark.parametrize("requirement", ["radio==1.0", "radio===1.0", "radio[x]==1.0"])
+def test_a_pin_made_of_a_requirement_that_names_the_version_reads_what_it_reads(
+    tmp_path, requirement, platform
+):
+    """Here the client is given the withdrawn wheel, so its extra is checked on that wheel."""
+    cfg = beside_a_withdrawn_wheel(tmp_path, f'"{requirement}"', platform)
+    said = {c.requirement: c.problem for c in asyncio.run(resolve(cfg))}
+    assert "ghost" in (said["radio[x]==1.0"] or "")
+    assert (said[requirement] is None) == (requirement != "radio[x]==1.0")
+
+
+@needs_uv
+def test_every_version_is_checked_on_the_wheel_the_requirement_gives_a_client(tmp_path):
+    """The withdrawn wheel of 1.0 needs `ghost` whatever is asked of it. `radio>=0.9` never
+    brings a client to it, so the check of 1.0 is made on the wheel that stands."""
+    cfg = beside_a_withdrawn_wheel(tmp_path, '"radio>=0.9"', needs=["ghost"])
+    assert uv_itself(cfg, tmp_path, "radio>=0.9") and not uv_itself(cfg, tmp_path, "radio==1.0")
+    said = outcome(cfg, versions=True)
+    assert said == dict.fromkeys(
+        [
+            (asked, "3.13", "manylinux_2_40_x86_64")
+            for asked in ("radio>=0.9", "radio==0.9", "radio==1.0", "radio[x]==1.0")
+        ],
+        "ok",
+    )
+    named = {c.requirement: c.problem for c in asyncio.run(resolve(asking(cfg, "radio==1.0")))}
+    assert "ghost" in (named["radio==1.0"] or "")
+
+
+@needs_uv
+@pytest.mark.parametrize("version", ["1.0+cu1", "1.0rc1", "1!1.0", "1.0.post1", "1.0.dev1"])
+def test_a_pin_that_names_no_version_to_uv_still_holds_it_to_that_version(tmp_path, version):
+    """The second limit takes nothing away from the pin, whatever kind of version it is:
+    the extra `x` resolves. And it adds nothing: the extra `y` needs `ghost` in this version
+    alone, and uv is not let off with the older one."""
+    needs = ["lib ; extra == 'x'", "ghost ; extra == 'y'"]
+    index = Index("pypi.test")
+    index.add(
+        "radio",
+        wheel("radio", "0.9", extras=["x", "y"]),
+        wheel("radio", version, needs, extras=["x", "y"]),
+    )
+    index.add("lib", wheel("lib", "1.0"))
+    cfg = newer_glibc(tmp_path, '"radio>=0.9"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    sync(cfg, index)
+    made = {c.requirement: c.lines for c in cases(cfg, versions=True)}
+    assert uv_itself(cfg, tmp_path, *made[f"radio[x]=={version}"])
+    assert not uv_itself(cfg, tmp_path, *made[f"radio[y]=={version}"])
+    assert uv_itself(cfg, tmp_path, "radio[y]>=0.9")  # the older version would do
+    said = outcome(cfg, versions=True)
+    assert said[f"radio=={version}", "3.13", "manylinux_2_40_x86_64"] == "ok"
+    assert said[f"radio[x]=={version}", "3.13", "manylinux_2_40_x86_64"] == "ok"
+    assert said[f"radio[y]=={version}", "3.13", "manylinux_2_40_x86_64"] == "failed"
+
+
+def beside_a_local_build(tmp_path, packages, pythons, extra, withdrawn=False):
+    """`radio` 1.0 cannot be installed: it needs `lib==1`, and `plug`, which needs `lib==2`,
+    for its extra `x` or else always. 1.0+cu1 needs nothing. Everything needed is mirrored."""
+    cfg = newer_glibc(tmp_path, packages)
+    cfg = replace(cfg, targets=targets.build(pythons, ["manylinux_2_40_x86_64"]))
+    index = Index("pypi.test")
+    index.add("lib", wheel("lib", "1"), wheel("lib", "2"))
+    index.add("plug", wheel("plug", "1", ["lib==2"]))
+    extras = ["x"] if extra else []
+    public = wheel("radio", "1.0", ["lib==1", "plug ; extra == 'x'" if extra else "plug"], extras)
+    index.add("radio", public, wheel("radio", "1.0+cu1", extras=extras))
+    if withdrawn:
+        index.yanked.add(public[0])
+    mirror, report = sync(cfg, index)
+    assert not report.failed and not mirror.walk.gaps()
+    return cfg
+
+
+@needs_uv
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_a_pin_made_to_check_an_extra_is_not_met_by_a_local_build_of_the_version(
+    tmp_path, withdrawn
+):
+    """Review of pull request 24. To uv `radio[x]==1.0` takes 1.0+cu1 too, and prefers it.
+    The requirement here is for 1.0 alone, whose extra cannot be installed."""
+    packages = "\"radio===1.0.0 ; python_version == '3.13'\", "
+    packages += "\"radio==1.0+cu1 ; python_version == '3.12'\""
+    cfg = beside_a_local_build(tmp_path, packages, ["3.12", "3.13"], True, withdrawn)
+    assert uv_itself(cfg, tmp_path, "radio===1.0.0")
+    assert not uv_itself(cfg, tmp_path, "radio[x]===1.0.0")
+    assert uv_itself(cfg, tmp_path, "radio[x]==1.0")  # the local build
+    said = {(c.requirement, c.target.python): c.problem for c in asyncio.run(resolve(cfg))}
+    assert said["radio[x]==1.0+cu1", "3.12"] is None
+    assert said["radio===1.0.0 ; python_version == '3.13'", "3.13"] is None
+    assert "lib" in (said["radio[x]==1.0", "3.13"] or "")
+
+
+@needs_uv
+def test_every_version_checks_a_version_and_its_local_build_each_by_itself(tmp_path):
+    cfg = beside_a_local_build(tmp_path, '"radio>=1"', ["3.13"], False)
+    assert uv_itself(cfg, tmp_path, "radio>=1")
+    assert uv_itself(cfg, tmp_path, "radio==1.0,>=1.0")  # the local build
+    assert not uv_itself(cfg, tmp_path, "radio===1.0,>=1.0")
+    said = {c.requirement: c.problem for c in asyncio.run(resolve(cfg, versions=True))}
+    assert said["radio>=1"] is None and said["radio==1.0+cu1"] is None
+    assert "lib" in (said["radio==1.0"] or "")
+
+
+def test_a_pin_the_check_makes_goes_to_uv_as_one_version_and_is_reported_as_written(tmp_path):
+    index = Index("pypi.test")
+    index.add("radio", wheel("radio", "1.0", extras=["x"]), wheel("radio", "2.0", extras=["x"]))
+    cfg = config(tmp_path, '"radio>=1", "radio==2.0 ; sys_platform == \'linux\'"')
+    sync(cfg, index)
+    made = {(c.requirement, c.lines) for c in cases(cfg, versions=True)}
+    assert ("radio==1.0", ("radio===1.0,>=1.0",)) in made
+    assert ("radio[x]==1.0", ("radio[x]===1.0,>=1.0",)) in made
+    assert ("radio==2.0", ("radio===2.0,>=2.0",)) in made  # made of `radio>=1`
+    assert ("radio==2.0", ("radio===2.0",)) in made  # made of the requirement that names 2.0
+    assert ("radio[x]==2.0", ("radio[x]===2.0",)) in made
+    assert ("radio>=1", ()) in made  # a configured requirement goes as it is written
+
+
+SPELLED = {  # what uv 0.14.0 says of `===` on these versions, which the check has to say too
+    "radio": ("1.0", ["1", "1.0", "1.0.0", "1.0.0.0", "1.00", "v1.0"], ["1.0.post0", "1.0+x"]),
+    "local": ("1.0+cu1", ["1.0+cu1", "1.0.0+cu1", "1.0+CU1"], ["1.0", "1.0+cu.1"]),
+    "pre": ("1.0rc1", ["1.0rc1", "1.0.0rc1", "1.0c1", "1.0-rc.1"], ["1.0"]),
+    "post": ("1.0.post1", ["1.0.post1", "1.0-1", "1.0.0.post1"], ["1.0", "1.0.post0"]),
+}
+
+
+@needs_uv
+@pytest.mark.parametrize("withdrawn", [False, True])
+@pytest.mark.parametrize("project", SPELLED)
+def test_arbitrary_equality_is_read_as_uv_reads_it(tmp_path, project, withdrawn):
+    """Issue 23. To uv, what follows `===` is a version, however it is spelled. pip compares
+    it as text and takes fewer. The mirror is for both, so the check asks uv."""
+    version, same, other = SPELLED[project]
+    index = Index("pypi.test")
+    only = wheel(project, version)
+    index.add(project, only)
+    if withdrawn:
+        index.yanked.add(only[0])
+    cfg = newer_glibc(tmp_path, f'"{project}=={version}"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    sync(cfg, index)
+    for spelling in same + other:
+        asked = f"{project}==={spelling}"
+        assert uv_itself(cfg, tmp_path, asked) == (spelling in same), asked
+        (case,) = asyncio.run(resolve(asking(cfg, asked)))
+        assert (case.problem is None) == (spelling in same), case
+        assert case.problem in (None, NOTHING) and not case.skipped
+
+
+@needs_uv
+def test_arbitrary_equality_beside_another_requirement_is_read_the_same(tmp_path):
+    index = Index("pypi.test")
+    index.add("radio", wheel("radio", "0.9"), wheel("radio", "1.0"))
+    cfg = newer_glibc(tmp_path, '"radio===1.0.0", "radio>=0.5"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    sync(cfg, index)
+    assert uv_itself(cfg, tmp_path, "radio===1.0.0", "radio>=0.5")
+    said = outcome(cfg)
+    assert said["radio===1.0.0,>=0.5", "3.13", "manylinux_2_40_x86_64"] == "ok"
+    assert set(said.values()) == {"ok"}
+
+
+@needs_uv
+def test_what_follows_arbitrary_equality_and_is_no_version_meets_nothing(tmp_path):
+    index = Index("pypi.test")
+    index.add("radio", wheel("radio", "1.0"))
+    cfg = newer_glibc(tmp_path, '"radio"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    sync(cfg, index)
+    assert not uv_itself(cfg, tmp_path, "radio===foobar")
+    (case,) = asyncio.run(resolve(asking(cfg, "radio===foobar")))
+    assert case.problem == NOTHING
+
+
+@needs_uv
+def test_a_sync_mirrors_what_arbitrary_equality_means_to_uv(tmp_path):
+    """The plan and the check go by one rule: 1.0 is mirrored for `===1.0.0`, where it is
+    configured and where a dependency asks for it, and nothing is said to be missing."""
+    index = Index("pypi.test")
+    index.add("radio", wheel("radio", "0.9"), wheel("radio", "1.0", ["lib===1"]))
+    index.add("lib", wheel("lib", "0.5"), wheel("lib", "1.0"), wheel("lib", "2.0"))
+    cfg = newer_glibc(tmp_path, '"radio===1.0.0"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    mirror, report = sync(cfg, index)
+    store = Store(cfg.mirror, "pypi")
+    assert not report.failed and not store.unavailable() and not mirror.walk.gaps()
+    assert "radio-1.0-py3-none-any.whl" in {e["filename"] for e in store.entries("radio")}
+    assert "lib-1.0-py3-none-any.whl" in {e["filename"] for e in store.entries("lib")}
+    assert uv_itself(cfg, tmp_path, "radio===1.0.0")
+    assert set(outcome(cfg).values()) == {"ok"}
+
+
 def overtaken(monkeypatch, publish):
     """Make `publish` run in the middle of each check: after the cases and the addresses of
     the indexes are settled, and before the views of a newer glibc are made."""
