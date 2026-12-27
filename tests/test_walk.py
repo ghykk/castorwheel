@@ -12,13 +12,14 @@ import random
 from datetime import date
 
 import pytest
+from packaging.specifiers import SpecifierSet
 from packaging.tags import parse_tag
 from packaging.version import Version
 
 from castorwheel.dists import Info
 from castorwheel.pages import File, Page
 from castorwheel.targets import Platform, Target, build, supported
-from castorwheel.walk import Key, Upstream, Walk, WantPage, builds, fits
+from castorwheel.walk import Key, Upstream, Walk, WantPage, accepts, builds, fits
 
 LINUX = build(["3.12", "3.13"], ["ubuntu-24.04-x86_64"])
 
@@ -528,3 +529,31 @@ def test_supported_pythons_follow_the_calendar():
     ]
     with pytest.raises(ValueError, match="supported"):
         build("3.13", ["windows-amd64"])
+
+
+@pytest.mark.parametrize(
+    ("specifier", "version", "taken"),
+    [
+        ("===1.0", "1.0", True),  # pip and uv
+        ("===1.0.0", "1.0", True),  # uv alone: the same version, spelled another way
+        ("===1", "1.0", True),
+        ("===v1.0", "1.0", True),
+        ("===1.0+CU1", "1.0+cu1", True),
+        ("===1.0-rc.1", "1.0rc1", True),
+        ("===1.0", "1.0+cu1", False),  # neither: `===` is no `==`
+        ("===1.0", "1.0.post0", False),
+        ("===1.0", "1.1", False),
+        ("===foobar", "1.0", False),
+        ("===1.0.0,>=0.5", "1.0", True),  # every part has to hold
+        ("===1.0.0,>=2", "1.0", False),
+        ("===1.0.0,!=1.0", "1.0", False),
+        ("==1.0.0", "1.0", True),
+        ("==1.0", "1.0+cu1", True),
+        (">=1,<2", "1.5", True),
+        (">=1,<2", "2.0", False),
+        (">=1", "2.0rc1", True),
+        ("", "0.1.dev1", True),
+    ],
+)
+def test_a_version_either_client_would_take_is_one_the_specifier_accepts(specifier, version, taken):
+    assert accepts(SpecifierSet(specifier), Version(version)) == taken
