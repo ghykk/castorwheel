@@ -5,7 +5,9 @@
 """verify must check what the configuration asks for, on every target, and say what it skipped."""
 
 import asyncio
+import os
 import shutil
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
@@ -640,6 +642,190 @@ def test_a_requirement_that_names_the_version_reads_a_withdrawn_wheel_for_a_newe
     assert outcome(cfg) == {
         ("radio", "3.13", "debian-13-x86_64"): "ok",  # the wheel for 2.28, which stands
         ("radio==1.0", "3.13", "debian-13-x86_64"): "failed",  # the withdrawn one, with `ghost`
+    }
+
+
+def uv_itself(cfg, tmp_path, *lines):
+    """Whether uv resolves these lines from the mirror, asked about glibc 2.40 on Python 3.13."""
+    index = (Store(cfg.mirror, "pypi").live / "simple").resolve().as_uri()
+    options = ["-q", "--offline", "--no-config", "--no-header", "--no-python-downloads"]
+    target = ["--python-version", "3.13", "--python-platform", "x86_64-manylinux_2_40"]
+    asked = subprocess.run(
+        ["uv", "pip", "compile", "-", *options, *target, "--default-index", index],
+        input="\n".join(lines),
+        text=True,
+        capture_output=True,
+        env={"PATH": os.environ["PATH"], "UV_CACHE_DIR": str(tmp_path / "uv-itself")},
+    )
+    return asked.returncode == 0
+
+
+def only_withdrawn(tmp_path, packages, platform="manylinux_2_40_x86_64", **made):
+    """A mirror whose one wheel of `radio`, of version 1.0 and with the extra `x`, is withdrawn."""
+    cfg = newer_glibc(tmp_path, packages)
+    cfg = replace(cfg, targets=targets.build(["3.13"], [platform]))
+    glibc = cfg.targets[0].platform.glibc
+    made = {"extras": ["x"], "tag": f"cp313-cp313-manylinux_{glibc[0]}_{glibc[1]}_x86_64"} | made
+    index = Index("pypi.test")
+    gone = wheel("radio", "1.0", **made)
+    index.add("radio", gone)
+    index.yanked.add(gone[0])
+    sync(cfg, index)
+    assert [e["yanked"] for e in Store(cfg.mirror, "pypi").entries("radio")] == [True]
+    return cfg
+
+
+@needs_uv
+@pytest.mark.parametrize("platform", ["manylinux_2_40_x86_64", "debian-13-x86_64"])
+def test_a_requirement_that_names_the_version_passes_on_a_wheel_that_is_withdrawn(
+    tmp_path, platform
+):
+    """Issue 20. uv resolves `radio==1.0` from this mirror, so the check has to pass, on a
+    glibc uv has a name for and on one it reads through a view."""
+    cfg = only_withdrawn(tmp_path, '"radio==1.0"', platform)
+    assert uv_itself(cfg, tmp_path, "radio==1.0") or platform == "debian-13-x86_64"
+    assert outcome(cfg) == {
+        ("radio==1.0", "3.13", platform): "ok",
+        ("radio[x]==1.0", "3.13", platform): "ok",
+    }
+
+
+@needs_uv
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        "radio==1.0",
+        "radio==1.0.0",
+        "radio===1.0",
+        "radio[x]==1.0",
+        "radio==1.0 ; python_version >= '3'",
+        "radio",
+        "radio==1.*",
+        "radio~=1.0",
+        "radio>=1.0,<=1.0",
+        "radio==1.0,>=0.5",
+    ],
+)
+def test_a_withdrawn_wheel_counts_for_the_requirements_uv_reads_it_for(tmp_path, requirement):
+    """Only a requirement that is one `==` or `===` and no more names the version. For every
+    other, the mirror has nothing, as before."""
+    cfg = only_withdrawn(tmp_path, f'"{requirement}"')
+    passes = uv_itself(cfg, tmp_path, requirement)
+    assert passes == (requirement in PINS)
+    said = outcome(cfg)
+    assert said[requirement, "3.13", "manylinux_2_40_x86_64"] == ("ok" if passes else "failed")
+    if not passes:
+        problem = {c.problem for c in asyncio.run(resolve(cfg))}
+        assert problem == {NOTHING}  # said without asking uv, and of the extra's case too
+
+
+PINS = {
+    "radio==1.0",
+    "radio==1.0.0",
+    "radio===1.0",
+    "radio[x]==1.0",
+    "radio==1.0 ; python_version >= '3'",
+}
+
+
+@needs_uv
+@pytest.mark.parametrize(
+    ("packages", "together", "passes"),
+    [
+        ('"radio==1.0", "radio>=0.5"', "radio==1.0,>=0.5", True),
+        ('"radio>=0.5", "radio[x]==1.0"', "radio[x]==1.0,>=0.5", True),
+        ('"radio>=0.5", "radio<2"', "radio<2,>=0.5", False),
+        ('"radio==1.*", "radio>=0.5"', "radio==1.*,>=0.5", False),
+    ],
+)
+def test_requirements_checked_together_reach_uv_as_they_are_written(
+    tmp_path, packages, together, passes
+):
+    """`radio==1.0` beside `radio>=0.5` names the version to uv. Their limit as one
+    requirement, `radio==1.0,>=0.5`, does not, so that is not what uv is to be given."""
+    cfg = only_withdrawn(tmp_path, packages)
+    written = [text.strip(' "') for text in packages.split(",")]
+    assert uv_itself(cfg, tmp_path, *written) == passes
+    assert not uv_itself(cfg, tmp_path, together)
+    said = outcome(cfg)
+    assert said[together, "3.13", "manylinux_2_40_x86_64"] == ("ok" if passes else "failed")
+    for text in written:
+        named = text in ("radio==1.0", "radio[x]==1.0")
+        assert said[text, "3.13", "manylinux_2_40_x86_64"] == ("ok" if named else "failed")
+
+
+@needs_uv
+@pytest.mark.parametrize("platform", ["manylinux_2_40_x86_64", "debian-13-x86_64"])
+def test_a_withdrawn_wheel_is_still_held_to_what_it_needs(tmp_path, platform):
+    """Naming the version lets uv read the wheel. What the wheel needs must still be there."""
+    cfg = only_withdrawn(tmp_path, '"radio==1.0"', platform, requires=["ghost"], extras=[])
+    assert not uv_itself(cfg, tmp_path, "radio==1.0")
+    (case,) = asyncio.run(resolve(cfg))
+    assert case.problem and "ghost" in case.problem
+
+
+@needs_uv
+def test_a_withdrawn_wheel_for_another_python_is_not_one_the_target_has(tmp_path):
+    """Naming the version does not make the wheel fit. The sync found nothing for Python
+    3.13 and said so, and the check still says that and no more."""
+    cfg = only_withdrawn(tmp_path, '"radio==1.0"', python=">=3.14", extras=[])
+    assert not uv_itself(cfg, tmp_path, "radio==1.0")
+    (case,) = asyncio.run(resolve(cfg))
+    assert case.skipped == UPSTREAM and not case.problem
+
+
+@needs_uv
+def test_a_withdrawn_local_version_counts_only_where_it_is_named_in_full(tmp_path):
+    """`==1.0` accepts 1.0+cu1 where it stands. Withdrawn, uv reads it only for `==1.0+cu1`."""
+    index = Index("pypi.test")
+    gone = wheel("radio", "1.0+cu1", tag="cp313-cp313-manylinux_2_40_x86_64")
+    index.add("radio", gone)
+    cfg = newer_glibc(tmp_path, '"radio==1.0"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    sync(cfg, index)
+    assert uv_itself(cfg, tmp_path, "radio==1.0")
+    assert set(outcome(cfg).values()) == {"ok"}
+    index.yanked.add(gone[0])
+    sync(replace(cfg, state=tmp_path / "again"), index)
+    assert not uv_itself(cfg, tmp_path, "radio==1.0")
+    (case,) = asyncio.run(resolve(cfg))
+    assert case.problem == NOTHING
+    assert uv_itself(cfg, tmp_path, "radio==1.0+cu1")
+    named = replace(cfg, upstreams=[replace(cfg.upstreams[0], packages=["radio==1.0+cu1"])])
+    assert set(outcome(named).values()) == {"ok"}
+
+
+@needs_uv
+def test_an_extra_is_not_checked_on_a_withdrawn_version_the_requirement_does_not_name(tmp_path):
+    """`radio==1.0` resolves to 1.0, which stands. The withdrawn 1.0+cu1 is newer and its
+    extra needs `ghost`, but no client with this requirement is given it."""
+    index = Index("pypi.test")
+    gone = wheel("radio", "1.0+cu1", ["ghost ; extra == 'x'"], extras=["x"])
+    index.add("radio", wheel("radio", "1.0", extras=["x"]), gone)
+    index.yanked.add(gone[0])
+    cfg = newer_glibc(tmp_path, '"radio==1.0"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    sync(cfg, index)
+    assert uv_itself(cfg, tmp_path, "radio==1.0") and uv_itself(cfg, tmp_path, "radio[x]==1.0")
+    assert not uv_itself(cfg, tmp_path, "radio[x]==1.0+cu1")
+    assert outcome(cfg) == {
+        ("radio==1.0", "3.13", "manylinux_2_40_x86_64"): "ok",
+        ("radio[x]==1.0", "3.13", "manylinux_2_40_x86_64"): "ok",
+    }
+
+
+@needs_uv
+def test_every_version_leaves_out_a_withdrawn_one_that_no_requirement_names(tmp_path):
+    index = Index("pypi.test")
+    gone = wheel("radio", "1.5")
+    index.add("radio", wheel("radio", "1.0"), gone, wheel("radio", "2.0"))
+    index.yanked.add(gone[0])
+    cfg = config(tmp_path, '"radio>=1"')
+    sync(cfg, index)
+    assert {c.requirement for c in cases(cfg, versions=True)} == {
+        "radio>=1",
+        "radio==1.0",
+        "radio==2.0",
     }
 
 

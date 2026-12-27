@@ -38,7 +38,7 @@ from urllib.parse import quote
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name, parse_wheel_filename
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 from castorwheel.config import Config
 from castorwheel.dists import parse_metadata
@@ -60,10 +60,39 @@ class Case:
     target: Target
     problem: str | None = None
     skipped: str | None = None
+    lines: tuple[str, ...] = ()  # what uv is given, where that is not the requirement alone
 
 
-def _mirrored(store: Store, name: str) -> dict[Version, list[tuple[File, str]]]:
-    """Files of a project the mirror serves, by version, each with its hash."""
+def _named(requirement: Requirement) -> Version | None:
+    """The one version this requirement names, for which a client reads a withdrawn file.
+
+    PEP 592 lets a client do so for a requirement that pins one version, with `==` and no
+    wildcard, or with `===`. uv does when that is the whole of the requirement: for
+    `radio==1.0`, and not for `radio==1.0,>=0.5`, `radio==1.*` or `radio>=1.0,<=1.0`. It
+    reads withdrawn files of that very version only: `radio==1.0` accepts 1.0+cu1 where
+    that stands, and not where it is withdrawn.
+    """
+    specifiers = list(requirement.specifier)
+    if len(specifiers) != 1:
+        return None
+    (only,) = specifiers
+    if only.operator not in ("==", "===") or only.version.endswith(".*"):
+        return None
+    try:
+        return Version(only.version)
+    except InvalidVersion:  # `===` can name what is not a version
+        return None
+
+
+def _mirrored(
+    store: Store, name: str, named: Iterable[Version | None] = ()
+) -> dict[Version, list[tuple[File, str]]]:
+    """Files of a project the mirror serves, by version, each with its hash.
+
+    A withdrawn file is among them only if its version is one of `named`, those that the
+    requirements being checked name: a client passes over every other.
+    """
+    named = set(named)
     out: dict[Version, list[tuple[File, str]]] = {}
     for e in store.entries(name):
         f = File(
@@ -75,7 +104,7 @@ def _mirrored(store: Store, name: str) -> dict[Version, list[tuple[File, str]]]:
             e["yanked"],
             e["core-metadata"],
         )
-        if (version := file_version(f)) and not f.yanked:
+        if (version := file_version(f)) and (not f.yanked or version in named):
             out.setdefault(version, []).append((f, e["hashes"]["sha256"]))
     return out
 
@@ -114,6 +143,10 @@ def _together(
     Each can be met by a different version and so pass by itself, while a client that has
     to meet them all finds nothing. Planning treats them as one limit, by `limit_on`, and so
     does this.
+
+    uv is given them one to a line, as a client would be, and not the limit they come to:
+    `radio==1.0` beside `radio>=0.5` lets uv read a withdrawn wheel of 1.0, and
+    `radio==1.0,>=0.5` does not.
     """
     named: dict[str, dict[str, Requirement]] = {}
     for text in packages:
@@ -121,7 +154,6 @@ def _together(
         named.setdefault(canonicalize_name(r.name), {})[text] = r
     out = []
     for name, written in named.items():
-        mirrored = _mirrored(store, name)
         for t in targets:
             applying = [r for r in written.values() if wanted_on(r, t)]
             limit = limit_on(written.values(), t)
@@ -129,12 +161,13 @@ def _together(
                 continue
             extras = sorted({canonicalize_name(e) for r in applying for e in r.extras})
             both = f"{name}{'[' + ','.join(extras) + ']' if extras else ''}{limit}"
+            mirrored = _mirrored(store, name, map(_named, applying))
             met = any(
                 limit.contains(version, prereleases=True) and any(fits(f, [t]) for f, _ in files)
                 for version, files in mirrored.items()
             )
             if met:
-                out.append(Case(upstream, both, t))
+                out.append(Case(upstream, both, t, lines=tuple(str(r) for r in applying)))
             elif any(str(t) in unavailable.get(text, []) for text in written):
                 out.append(Case(upstream, both, t, skipped=UPSTREAM))
             else:
@@ -151,6 +184,8 @@ def cases(
     The requirement itself is handed to uv as written, so uv picks the version a client would.
     Extras are checked on the newest version the target can install. With `versions`, every
     mirrored version the requirement accepts is checked too, on each target that can install it.
+    A withdrawn file counts as mirrored only for a requirement that names its very version,
+    by `_named`: uv is then asked, and holds the wheel to its dependencies like any other.
     The indexes are read as `stores` has them, or else as one generation has them now.
     """
     stores = stores or snapshot(config.mirror, [u.name for u in config.upstreams])
@@ -163,7 +198,7 @@ def cases(
             name = canonicalize_name(r.name)
             accepted = {
                 version: files
-                for version, files in _mirrored(store, name).items()
+                for version, files in _mirrored(store, name, [_named(r)]).items()
                 if r.specifier.contains(version, prereleases=True)
             }
             for t in config.targets:
@@ -430,7 +465,8 @@ async def resolve(
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
             )
-            _, err = await process.communicate(_unmarked(case.requirement).encode())
+            asked = "\n".join(_unmarked(line) for line in case.lines or (case.requirement,))
+            _, err = await process.communicate(asked.encode())
         return " ".join(err.decode("utf-8", "replace").split()) if process.returncode else None
 
     @functools.cache
