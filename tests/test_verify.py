@@ -775,7 +775,7 @@ def test_a_withdrawn_wheel_for_another_python_is_not_one_the_target_has(tmp_path
 
 
 @needs_uv
-def test_a_local_version_that_is_withdrawn_is_left_to_uv_to_refuse(tmp_path):
+def test_a_withdrawn_local_version_counts_only_where_it_is_named_in_full(tmp_path):
     """`==1.0` accepts 1.0+cu1 where it stands. Withdrawn, uv reads it only for `==1.0+cu1`."""
     index = Index("pypi.test")
     gone = wheel("radio", "1.0+cu1", tag="cp313-cp313-manylinux_2_40_x86_64")
@@ -788,9 +788,30 @@ def test_a_local_version_that_is_withdrawn_is_left_to_uv_to_refuse(tmp_path):
     index.yanked.add(gone[0])
     sync(replace(cfg, state=tmp_path / "again"), index)
     assert not uv_itself(cfg, tmp_path, "radio==1.0")
-    assert uv_itself(cfg, tmp_path, "radio==1.0+cu1")
     (case,) = asyncio.run(resolve(cfg))
-    assert case.problem and "yanked" in case.problem
+    assert case.problem == NOTHING
+    assert uv_itself(cfg, tmp_path, "radio==1.0+cu1")
+    named = replace(cfg, upstreams=[replace(cfg.upstreams[0], packages=["radio==1.0+cu1"])])
+    assert set(outcome(named).values()) == {"ok"}
+
+
+@needs_uv
+def test_an_extra_is_not_checked_on_a_withdrawn_version_the_requirement_does_not_name(tmp_path):
+    """`radio==1.0` resolves to 1.0, which stands. The withdrawn 1.0+cu1 is newer and its
+    extra needs `ghost`, but no client with this requirement is given it."""
+    index = Index("pypi.test")
+    gone = wheel("radio", "1.0+cu1", ["ghost ; extra == 'x'"], extras=["x"])
+    index.add("radio", wheel("radio", "1.0", extras=["x"]), gone)
+    index.yanked.add(gone[0])
+    cfg = newer_glibc(tmp_path, '"radio==1.0"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    sync(cfg, index)
+    assert uv_itself(cfg, tmp_path, "radio==1.0") and uv_itself(cfg, tmp_path, "radio[x]==1.0")
+    assert not uv_itself(cfg, tmp_path, "radio[x]==1.0+cu1")
+    assert outcome(cfg) == {
+        ("radio==1.0", "3.13", "manylinux_2_40_x86_64"): "ok",
+        ("radio[x]==1.0", "3.13", "manylinux_2_40_x86_64"): "ok",
+    }
 
 
 @needs_uv

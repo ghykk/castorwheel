@@ -38,7 +38,7 @@ from urllib.parse import quote
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name, parse_wheel_filename
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 from castorwheel.config import Config
 from castorwheel.dists import parse_metadata
@@ -63,28 +63,36 @@ class Case:
     lines: tuple[str, ...] = ()  # what uv is given, where that is not the requirement alone
 
 
-def _names_a_version(requirement: Requirement) -> bool:
-    """Whether a client reads a withdrawn file for this requirement.
+def _named(requirement: Requirement) -> Version | None:
+    """The one version this requirement names, for which a client reads a withdrawn file.
 
     PEP 592 lets a client do so for a requirement that pins one version, with `==` and no
     wildcard, or with `===`. uv does when that is the whole of the requirement: for
-    `radio==1.0`, and not for `radio==1.0,>=0.5`, `radio==1.*` or `radio>=1.0,<=1.0`.
+    `radio==1.0`, and not for `radio==1.0,>=0.5`, `radio==1.*` or `radio>=1.0,<=1.0`. It
+    reads withdrawn files of that very version only: `radio==1.0` accepts 1.0+cu1 where
+    that stands, and not where it is withdrawn.
     """
     specifiers = list(requirement.specifier)
     if len(specifiers) != 1:
-        return False
+        return None
     (only,) = specifiers
-    return only.operator == "===" or (only.operator == "==" and not only.version.endswith(".*"))
+    if only.operator not in ("==", "===") or only.version.endswith(".*"):
+        return None
+    try:
+        return Version(only.version)
+    except InvalidVersion:  # `===` can name what is not a version
+        return None
 
 
 def _mirrored(
-    store: Store, name: str, withdrawn: bool = False
+    store: Store, name: str, named: Iterable[Version | None] = ()
 ) -> dict[Version, list[tuple[File, str]]]:
     """Files of a project the mirror serves, by version, each with its hash.
 
-    Withdrawn files are among them only with `withdrawn`: a client passes them over, except
-    for a requirement that names their version.
+    A withdrawn file is among them only if its version is one of `named`, those that the
+    requirements being checked name: a client passes over every other.
     """
+    named = set(named)
     out: dict[Version, list[tuple[File, str]]] = {}
     for e in store.entries(name):
         f = File(
@@ -96,7 +104,7 @@ def _mirrored(
             e["yanked"],
             e["core-metadata"],
         )
-        if (version := file_version(f)) and (withdrawn or not f.yanked):
+        if (version := file_version(f)) and (not f.yanked or version in named):
             out.setdefault(version, []).append((f, e["hashes"]["sha256"]))
     return out
 
@@ -146,8 +154,6 @@ def _together(
         named.setdefault(canonicalize_name(r.name), {})[text] = r
     out = []
     for name, written in named.items():
-        standing = _mirrored(store, name)
-        every = _mirrored(store, name, withdrawn=True)
         for t in targets:
             applying = [r for r in written.values() if wanted_on(r, t)]
             limit = limit_on(written.values(), t)
@@ -155,7 +161,7 @@ def _together(
                 continue
             extras = sorted({canonicalize_name(e) for r in applying for e in r.extras})
             both = f"{name}{'[' + ','.join(extras) + ']' if extras else ''}{limit}"
-            mirrored = every if any(_names_a_version(r) for r in applying) else standing
+            mirrored = _mirrored(store, name, map(_named, applying))
             met = any(
                 limit.contains(version, prereleases=True) and any(fits(f, [t]) for f, _ in files)
                 for version, files in mirrored.items()
@@ -178,8 +184,8 @@ def cases(
     The requirement itself is handed to uv as written, so uv picks the version a client would.
     Extras are checked on the newest version the target can install. With `versions`, every
     mirrored version the requirement accepts is checked too, on each target that can install it.
-    A withdrawn file counts as mirrored only for a requirement that names its version: uv is
-    then asked, and decides as it would for a client, by its dependencies as for any wheel.
+    A withdrawn file counts as mirrored only for a requirement that names its very version,
+    by `_named`: uv is then asked, and holds the wheel to its dependencies like any other.
     The indexes are read as `stores` has them, or else as one generation has them now.
     """
     stores = stores or snapshot(config.mirror, [u.name for u in config.upstreams])
@@ -192,7 +198,7 @@ def cases(
             name = canonicalize_name(r.name)
             accepted = {
                 version: files
-                for version, files in _mirrored(store, name, _names_a_version(r)).items()
+                for version, files in _mirrored(store, name, [_named(r)]).items()
                 if r.specifier.contains(version, prereleases=True)
             }
             for t in config.targets:
