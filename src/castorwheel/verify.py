@@ -84,17 +84,22 @@ def _named(requirement: Requirement) -> Version | None:
         return None
 
 
-def _held(pin: str, version: Version, named: Version | None) -> tuple[str, ...]:
+def _held(what: str, version: Version, named: Version | None) -> tuple[str, ...]:
     """What uv is given for a pin that this check makes of a configured requirement.
 
-    The pin holds uv to one version, to check an extra there or that version itself. Handed
-    over as it is, it would also name the version, and uv would read withdrawn wheels of it
-    that the configured requirement gives no client: the check then fails on what a
-    withdrawn wheel needs although every client is served another wheel. So unless the
-    configured requirement names this version itself, the pin goes with a second limit that
-    every version it accepts meets. uv then no longer takes it as naming a version.
+    The pin holds uv to one version, to check an extra there or that version itself. It is
+    reported with `==`, and goes to uv with `===`: to uv `==1.0` takes 1.0+cu1 as well and,
+    that being the higher, would check the local build in the place of 1.0. `===1.0` is
+    that one version.
+
+    Alone, it would also name the version, and uv would read withdrawn wheels of it that the
+    configured requirement gives no client: the check then fails on what a withdrawn wheel
+    needs although every client is served another wheel. So unless the configured
+    requirement names this version itself, the pin goes with a second limit that the
+    version meets. uv then no longer takes it as naming a version.
     """
-    return () if version == named else (f"{pin},>={version.public}",)
+    exact = f"{what}==={version}"
+    return (exact if version == named else f"{exact},>={version.public}",)
 
 
 def _mirrored(
@@ -235,10 +240,11 @@ def cases(
                 for version in usable if versions else finals[-1:]:
                     installable = [x for x in accepted[version] if fits(x[0], [t])]
                     extras = _extras(store, installable, config.skip_extras)
-                    pins = [f"{name}=={version}"] if versions else []
-                    pins += [f"{name}[{x}]=={version}" for x in extras]
+                    asked: list[str] = [name] if versions else []
+                    asked += [f"{name}[{x}]" for x in extras]
                     out += [
-                        Case(u.name, pin, t, lines=_held(pin, version, _named(r))) for pin in pins
+                        Case(u.name, f"{of}=={version}", t, lines=_held(of, version, _named(r)))
+                        for of in asked
                     ]
         out += _together(u.name, u.packages, store, unavailable, config.targets)
     return out

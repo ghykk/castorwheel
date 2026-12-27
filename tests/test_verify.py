@@ -927,6 +927,68 @@ def test_a_pin_that_names_no_version_to_uv_still_holds_it_to_that_version(tmp_pa
     assert said[f"radio[y]=={version}", "3.13", "manylinux_2_40_x86_64"] == "failed"
 
 
+def beside_a_local_build(tmp_path, packages, pythons, extra, withdrawn=False):
+    """`radio` 1.0 cannot be installed: it needs `lib==1`, and `plug`, which needs `lib==2`,
+    for its extra `x` or else always. 1.0+cu1 needs nothing. Everything needed is mirrored."""
+    cfg = newer_glibc(tmp_path, packages)
+    cfg = replace(cfg, targets=targets.build(pythons, ["manylinux_2_40_x86_64"]))
+    index = Index("pypi.test")
+    index.add("lib", wheel("lib", "1"), wheel("lib", "2"))
+    index.add("plug", wheel("plug", "1", ["lib==2"]))
+    extras = ["x"] if extra else []
+    public = wheel("radio", "1.0", ["lib==1", "plug ; extra == 'x'" if extra else "plug"], extras)
+    index.add("radio", public, wheel("radio", "1.0+cu1", extras=extras))
+    if withdrawn:
+        index.yanked.add(public[0])
+    mirror, report = sync(cfg, index)
+    assert not report.failed and not mirror.walk.gaps()
+    return cfg
+
+
+@needs_uv
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_a_pin_made_to_check_an_extra_is_not_met_by_a_local_build_of_the_version(
+    tmp_path, withdrawn
+):
+    """Review of pull request 24. To uv `radio[x]==1.0` takes 1.0+cu1 too, and prefers it.
+    The requirement here is for 1.0 alone, whose extra cannot be installed."""
+    packages = "\"radio===1.0.0 ; python_version == '3.13'\", "
+    packages += "\"radio==1.0+cu1 ; python_version == '3.12'\""
+    cfg = beside_a_local_build(tmp_path, packages, ["3.12", "3.13"], True, withdrawn)
+    assert uv_itself(cfg, tmp_path, "radio===1.0.0")
+    assert not uv_itself(cfg, tmp_path, "radio[x]===1.0.0")
+    assert uv_itself(cfg, tmp_path, "radio[x]==1.0")  # the local build
+    said = {(c.requirement, c.target.python): c.problem for c in asyncio.run(resolve(cfg))}
+    assert said["radio[x]==1.0+cu1", "3.12"] is None
+    assert said["radio===1.0.0 ; python_version == '3.13'", "3.13"] is None
+    assert "lib" in (said["radio[x]==1.0", "3.13"] or "")
+
+
+@needs_uv
+def test_every_version_checks_a_version_and_its_local_build_each_by_itself(tmp_path):
+    cfg = beside_a_local_build(tmp_path, '"radio>=1"', ["3.13"], False)
+    assert uv_itself(cfg, tmp_path, "radio>=1")
+    assert uv_itself(cfg, tmp_path, "radio==1.0,>=1.0")  # the local build
+    assert not uv_itself(cfg, tmp_path, "radio===1.0,>=1.0")
+    said = {c.requirement: c.problem for c in asyncio.run(resolve(cfg, versions=True))}
+    assert said["radio>=1"] is None and said["radio==1.0+cu1"] is None
+    assert "lib" in (said["radio==1.0"] or "")
+
+
+def test_a_pin_the_check_makes_goes_to_uv_as_one_version_and_is_reported_as_written(tmp_path):
+    index = Index("pypi.test")
+    index.add("radio", wheel("radio", "1.0", extras=["x"]), wheel("radio", "2.0", extras=["x"]))
+    cfg = config(tmp_path, '"radio>=1", "radio==2.0 ; sys_platform == \'linux\'"')
+    sync(cfg, index)
+    made = {(c.requirement, c.lines) for c in cases(cfg, versions=True)}
+    assert ("radio==1.0", ("radio===1.0,>=1.0",)) in made
+    assert ("radio[x]==1.0", ("radio[x]===1.0,>=1.0",)) in made
+    assert ("radio==2.0", ("radio===2.0,>=2.0",)) in made  # made of `radio>=1`
+    assert ("radio==2.0", ("radio===2.0",)) in made  # made of the requirement that names 2.0
+    assert ("radio[x]==2.0", ("radio[x]===2.0",)) in made
+    assert ("radio>=1", ()) in made  # a configured requirement goes as it is written
+
+
 SPELLED = {  # what uv 0.14.0 says of `===` on these versions, which the check has to say too
     "radio": ("1.0", ["1", "1.0", "1.0.0", "1.0.0.0", "1.00", "v1.0"], ["1.0.post0", "1.0+x"]),
     "local": ("1.0+cu1", ["1.0+cu1", "1.0.0+cu1", "1.0+CU1"], ["1.0", "1.0+cu.1"]),
