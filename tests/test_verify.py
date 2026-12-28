@@ -1461,17 +1461,18 @@ def test_the_first_release_after_a_bound_is_the_same_however_the_bound_is_writte
 
 
 class Bounded(Index):
-    """An index that gives a Requires-Python for every file, as PyPI does."""
+    """An index that gives a Requires-Python for every file, as PyPI does, or for some."""
 
-    def __init__(self, host, bound):
+    def __init__(self, host, bound, only=""):
         super().__init__(host)
-        self.bound = bound
+        self.bound, self.only = bound, only
 
     def page(self, project):
         kind, body = super().page(project)
         data = json.loads(body)
         for f in data["files"]:
-            f["requires-python"] = self.bound
+            if f["filename"].endswith(self.only):
+                f["requires-python"] = self.bound
         return kind, json.dumps(data).encode()
 
 
@@ -1491,6 +1492,19 @@ def test_a_wheel_for_the_middle_patch_releases_is_mirrored_and_passes(tmp_path, 
     assert uv_itself(cfg, tmp_path, written, python="3.13.2")
     (case,) = asyncio.run(resolve(cfg))
     assert case.patch == 2 and not case.problem and not case.skipped
+
+
+def test_a_source_archive_is_mirrored_for_the_patch_releases_its_wheel_leaves_out(tmp_path):
+    """Review of #37. The wheel is for 3.13.1 to 3.13.3 and the archive for any release, so
+    a client on 3.13.0 or 3.13.4 has the archive alone."""
+    bound = ">=3.13.1,<3.13.4"
+    cfg = one_python_on_linux(tmp_path, "app")
+    index = Bounded("pypi.test", bound, only=".whl")
+    archive = sdist("app", "1", {"PKG-INFO": "Metadata-Version: 2.2\n"})
+    index.add("app", wheel("app", "1", python=bound), archive)
+    _, done = sync(cfg, index)
+    assert not done.failed
+    assert sorted(listed(cfg, "app")) == ["app-1-py3-none-any.whl", "app-1.tar.gz"]
 
 
 @needs_uv

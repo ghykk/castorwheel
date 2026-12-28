@@ -387,17 +387,26 @@ def has_lower_limit(spec: SpecifierSet) -> bool:
 
 
 @lru_cache(None)
-def admits(bound: str, python: str) -> bool:
-    """Whether some release of this Python version, such as 3.13, meets a `Requires-Python`.
+def releases(bound: str, python: str) -> frozenset[int]:
+    """The patch releases of this Python version, such as 3.13, that meet a `Requires-Python`.
 
-    Every patch release is asked. A file for 3.13.1 to 3.13.3 alone is one that a client
-    on 3.13 can install, though neither the first release nor a late one can. A bound
-    that cannot be read excludes nothing.
+    Every patch release is asked. A bound that cannot be read excludes nothing.
     """
     spec = _specifier(bound)
-    if spec is None:
-        return True
-    return any(spec.contains(f"{python}.{patch}", prereleases=True) for patch in range(LAST + 1))
+    return frozenset(
+        patch
+        for patch in range(LAST + 1)
+        if spec is None or spec.contains(f"{python}.{patch}", prereleases=True)
+    )
+
+
+def admits(bound: str, python: str) -> bool:
+    """Whether some release of this Python version meets a `Requires-Python`.
+
+    A file for 3.13.1 to 3.13.3 alone is one that a client on 3.13 can install, though
+    neither the first release nor a late one can.
+    """
+    return bool(releases(bound, python))
 
 
 def fits(f: File, targets: list[Target]) -> frozenset[Target]:
@@ -413,7 +422,9 @@ def select(page: Page, targets: list[Target], sdists: str) -> dict[Version, list
     """Files worth having, by version.
 
     `sdists` is "always", "never" or "missing": keep a source archive only when some target
-    that could use the version has no wheel for it.
+    that could use the version has no wheel for it. That is asked of each patch release of
+    the target's Python, by `_left`: a wheel that only some of them can install is no wheel
+    for the others.
 
     A withdrawn wheel is no wheel in that sense. A client reads it only for a requirement
     that names its very version, so for every other requirement the target is left with
@@ -428,18 +439,36 @@ def select(page: Page, targets: list[Target], sdists: str) -> dict[Version, list
             groups.setdefault(version, []).append((f, match))
     out = {}
     for version, files in groups.items():
-        covered = frozenset[Target]().union(*(m for f, m in files if f.is_wheel))
-        standing = frozenset[Target]().union(*(m for f, m in files if f.is_wheel and not f.yanked))
+        wheels = [(f, m) for f, m in files if f.is_wheel]
+        standing = [(f, m) for f, m in wheels if not f.yanked]
         keep = [
             f
             for f, m in files
             if f.is_wheel
             or sdists == "always"
-            or (sdists == "missing" and m - (covered if f.yanked else standing))
+            or (sdists == "missing" and _left(f, m, wheels if f.yanked else standing))
         ]
         if keep:
             out[version] = sorted(keep, key=lambda f: f.filename)
     return dict(sorted(out.items()))
+
+
+def _left(
+    archive: File, match: frozenset[Target], wheels: list[tuple[File, frozenset[Target]]]
+) -> bool:
+    """Whether some client that could use this source archive has none of these wheels.
+
+    A client is a target on one patch release of its Python. A wheel for 3.13.1 to 3.13.3
+    leaves 3.13.0 and 3.13.4 to the archive, where the archive is for those as well.
+    """
+    for t in match:
+        left = releases(archive.requires_python or "", t.python)
+        for f, fitting in wheels:
+            if t in fitting:
+                left -= releases(f.requires_python or "", t.python)
+        if left:
+            return True
+    return False
 
 
 class Walk:

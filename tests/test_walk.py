@@ -535,6 +535,32 @@ def test_a_withdrawn_wheel_does_not_stand_in_for_a_source_archive():
     assert chosen([archive]) == [old, new]
 
 
+def test_a_wheel_for_some_patch_releases_leaves_the_source_archive_to_the_others():
+    """Review of #37. The wheel is for 3.13.1 to 3.13.3. A client on 3.13.0 or 3.13.4 has
+    the archive alone, so it is kept, unless the wheels have every release it is for."""
+    middle, plain, built, archive = (
+        ">=3.13.1,<3.13.4",
+        "lib-1-py3-none-any.whl",
+        "lib-1-cp313-cp313-manylinux_2_28_x86_64.whl",
+        "lib-1.tar.gz",
+    )
+
+    def chosen(bounds, sdists="missing"):
+        files = [File(n, f"https://f/{n}", requires_python=b) for n, b in bounds.items()]
+        found = select(Page("lib", files), LINUX[1:], sdists)
+        return [f.filename for f in found[Version("1")]]
+
+    assert chosen({plain: middle, archive: None}) == [plain, archive]
+    assert chosen({plain: middle, archive: ">=3.13"}) == [plain, archive]
+    assert chosen({plain: middle, archive: None}, "never") == [plain]
+    assert chosen({plain: middle, archive: middle}) == [plain]
+    assert chosen({plain: middle, archive: "==3.13.2"}) == [plain]
+    assert chosen({plain: ">=3.13", archive: None}) == [plain]
+    # Two wheels can have every release between them.
+    assert chosen({plain: "<3.13.2", built: ">=3.13.2", archive: None}) == [built, plain]
+    assert chosen({plain: "<3.13.2", built: ">=3.13.3", archive: None}) == [built, plain, archive]
+
+
 def test_names_owned_by_an_index_are_only_ever_served_from_it():
     """This stops pip's --extra-index-url from picking PyPI's torch: PyPI's mirror has none."""
     cu1, cu2 = (
