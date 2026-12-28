@@ -12,6 +12,7 @@ import random
 from datetime import date
 
 import pytest
+from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.tags import parse_tag
 from packaging.version import Version
@@ -19,7 +20,17 @@ from packaging.version import Version
 from castorwheel.dists import Info
 from castorwheel.pages import File, Page
 from castorwheel.targets import Platform, Target, build, supported
-from castorwheel.walk import Key, Upstream, Walk, WantPage, accepts, builds, fits, select
+from castorwheel.walk import (
+    Key,
+    Upstream,
+    Walk,
+    WantPage,
+    accepts,
+    builds,
+    fits,
+    limits_on,
+    select,
+)
 
 LINUX = build(["3.12", "3.13"], ["ubuntu-24.04-x86_64"])
 
@@ -260,6 +271,64 @@ def test_requirements_that_contradict_each_other_on_one_target_are_reported():
     ]
     walk = run(["lib<2", "lib>=2; python_version >= '3.13'"], index)
     assert kept(walk, "lib") == ["1"]  # what Python 3.12 was promised still arrives
+    assert [(str(k), s, why) for k, s, why in walk.gaps()] == [
+        ("pypi/lib", "<2,>=2", "the configuration for python 3.13 on ubuntu-24.04-x86_64")
+    ]
+
+
+MIDDLE = "python_full_version >= '3.13.1' and python_full_version < '3.13.4'"
+
+
+def test_a_marker_that_holds_only_between_two_patch_releases_is_not_passed_over():
+    """Issue 31. Neither 3.13.0 nor the last 3.13 meets it, and 3.13.1 to 3.13.3 do."""
+    walk = run([f"lib; {MIDDLE}"], {"lib": {"1": Info()}})
+    assert kept(walk, "lib") == ["1"] and not walk.idle and not walk.gaps()
+    walk = run(["a"], {"a": {"1": Info([f"lib; {MIDDLE}"])}, "lib": {"1": Info()}})
+    assert kept(walk, "lib") == ["1"]
+    # A Python that is no target is still none, whichever of its patch releases is named.
+    elsewhere = "lib; python_full_version >= '3.11.1' and python_full_version < '3.11.4'"
+    walk = run([elsewhere], {"lib": {"1": Info()}})
+    assert kept(walk, "lib") is None and walk.idle == [("pypi", elsewhere)]
+
+
+@pytest.mark.parametrize(
+    "marker, patches",
+    [
+        ("python_version >= '3.13'", (0, 99)),
+        ("python_full_version >= '3.12.5'", (0, 99)),  # of another Python: nothing to tell apart
+        ("python_full_version == '3.13.0'", (0, 1, 99)),
+        (MIDDLE, (0, 1, 2, 3, 4, 5, 99)),
+        ("python_full_version == '3.13.99'", (0, 98, 99, 100)),
+        ("platform_release >= '6.13.7'", (0, 99)),
+    ],
+)
+def test_a_marker_is_tried_around_each_patch_release_it_names(marker, patches):
+    (target,) = build(["3.13"], ["windows-amd64"])
+    assert target.patches(marker) == patches
+    assert target.environment(4)["python_full_version"] == "3.13.4"
+    assert target.environments == [target.environment(0), target.environment(99)]
+
+
+def limits(target, *requirements):
+    return [str(limit) for limit in limits_on(map(Requirement, requirements), target)]
+
+
+def test_requirements_are_held_together_only_on_the_patch_releases_they_share():
+    """Issue 31. A client runs one patch release, and meets what applies to that one."""
+    old, new = LINUX
+    split = ["lib==1; python_full_version < '3.13.2'", "lib==2; python_full_version >= '3.13.2'"]
+    assert limits(old, *split) == ["==1"]
+    assert limits(new, *split) == ["==1", "==2"]
+    walk = run(split, {"lib": {"1": Info(), "2": Info(), "3": Info()}})
+    assert kept(walk, "lib") == ["1", "2"] and not walk.gaps()
+    # Where two do share patch releases, they must both hold on those, and only on those.
+    shared = ["lib<3; python_full_version < '3.13.5'", "lib>=2; python_full_version >= '3.13.2'"]
+    assert limits(new, *shared) == ["<3", "<3,>=2", ">=2"]
+    assert limits(new, "lib<3", "lib>=2", "lib!=2.5; sys_platform == 'win32'") == ["<3,>=2"]
+    assert limits(new, "lib<3; python_version < '3.13'") == []
+    clash = ["lib<2; python_full_version < '3.13.5'", "lib>=2; python_full_version >= '3.13.2'"]
+    walk = run(clash, {"lib": {"1": Info(), "2": Info()}})
+    assert kept(walk, "lib") == ["1", "2"]  # each is still met where it applies alone
     assert [(str(k), s, why) for k, s, why in walk.gaps()] == [
         ("pypi/lib", "<2,>=2", "the configuration for python 3.13 on ubuntu-24.04-x86_64")
     ]

@@ -23,7 +23,9 @@ A minimum in the configuration is a hard stop: nothing else can pull older versi
 A requirement named in the configuration limits the package only on the targets its marker
 applies to. `lib<2; python_version < "3.13"` beside `lib>=2; python_version >= "3.13"` asks
 for old versions on one Python and new ones on the other, and the files of both are kept. Two
-requirements that apply to the same target must both hold there.
+requirements that apply to the same target must both hold there. A marker can also tell
+the patch releases of one Python apart, with python_full_version. Requirements are then held
+together on the releases they share, and each is met by itself on the rest.
 
 With a cool-down, a file counts only once it has been on its index for the time set, as if
 the page were read that much earlier. Three things pass sooner: a file the mirror already
@@ -51,7 +53,7 @@ from packaging.version import InvalidVersion, Version
 
 from castorwheel.dists import Info
 from castorwheel.pages import Advisory, File, Page
-from castorwheel.targets import Target
+from castorwheel.targets import PATCH, Target
 
 # A version that passes its cool-down as a security fix does so with the files of its release:
 # those uploaded within this long of its first one. Of 493 releases of 20 much used packages,
@@ -168,7 +170,8 @@ class WantInfo:
 class Project:
     key: Key
     hard: SpecifierSet  # the configured minimum: for every target
-    limits: dict[Target, SpecifierSet] = field(default_factory=dict)  # configured, where it applies
+    # What is configured, where it applies: a version must meet one of a target's limits.
+    limits: dict[Target, list[SpecifierSet]] = field(default_factory=dict)
     extras: set[str] = field(default_factory=set)
     all_extras: bool = False
     named: bool = False
@@ -217,11 +220,44 @@ def wanted_on(r: Requirement, target: Target) -> bool:
     """Whether a requirement's marker, if it has one, applies to this target.
 
     The one rule for a configured requirement: planning limits a package by it on these
-    targets only, and verification checks it on these targets only.
+    targets only, and verification checks it on these targets only. It applies when it
+    does on any patch release of the target's Python: see `Target.patches`.
     """
-    return r.marker is None or any(
-        r.marker.evaluate({**e, "extra": ""}) for e in target.environments
-    )
+    return bool(together([r], target))
+
+
+def together(requirements: Iterable[Requirement], target: Target) -> list[list[Requirement]]:
+    """The requirements for one package that one client on a target has to meet at once,
+    for each kind of client there is.
+
+    Clients on a target differ in the patch release of their Python, and a marker that
+    compares python_full_version applies to some of them only. `lib==1` for releases
+    before 3.13.2 and `lib==2` from then on are never asked of the same client, so holding
+    them together would report a conflict that no client meets. Each set of requirements
+    that some patch release has applying is given once, in the order of the releases.
+    Releases to which none applies give nothing.
+    """
+    requirements = list(requirements)
+    patches = {p for r in requirements if r.marker for p in target.patches(str(r.marker))}
+    found: dict[tuple[int, ...], list[Requirement]] = {}
+    for patch in sorted(patches or {0}):
+        environment = {**target.environment(patch), "extra": ""}
+        applying = tuple(
+            i
+            for i, r in enumerate(requirements)
+            if r.marker is None or r.marker.evaluate(environment)
+        )
+        if applying and applying not in found:
+            found[applying] = [requirements[i] for i in applying]
+    return list(found.values())
+
+
+def combined(requirements: Iterable[Requirement]) -> SpecifierSet:
+    """What several requirements for one package ask of it when all of them must hold."""
+    limit = SpecifierSet()
+    for r in requirements:
+        limit &= r.specifier
+    return limit
 
 
 def builds(upstreams: Iterable[Upstream], asking: str) -> list[tuple[str, ...]]:
@@ -264,19 +300,19 @@ def builds(upstreams: Iterable[Upstream], asking: str) -> list[tuple[str, ...]]:
     return sorted(grow(first, rest, []))
 
 
-def limit_on(requirements: Iterable[Requirement], target: Target) -> SpecifierSet | None:
-    """What the configured requirements for one package ask of it on one target, together.
+def limits_on(requirements: Iterable[Requirement], target: Target) -> list[SpecifierSet]:
+    """What the configured requirements for one package ask of it on one target.
 
-    Those whose markers apply there must all hold. None when none applies. Planning keeps
-    to this limit and verification checks it, so the two cannot come to differ.
+    Those that apply to the same client must all hold for it, and `together` says which
+    those are. Each such set comes to one limit here, and a version is open to the target
+    when it meets any of them. Empty when no requirement applies. Planning keeps to these
+    limits and verification checks the same sets, so the two cannot come to differ.
     """
-    applying = [r.specifier for r in requirements if wanted_on(r, target)]
-    if not applying:
-        return None
-    limit = SpecifierSet()
-    for specifier in applying:
-        limit &= specifier
-    return limit
+    limits: list[SpecifierSet] = []
+    for applying in together(requirements, target):
+        if (limit := combined(applying)) not in limits:
+            limits.append(limit)
+    return limits
 
 
 def accepts(spec: SpecifierSet, version: Version) -> bool:
@@ -405,9 +441,7 @@ class Walk:
         # it applies, for each set of the extras in play that can decide that.
         self._read: dict[str, tuple[Requirement | None, frozenset[str] | None]] = {}
         self._relevant_memo: dict[tuple[str, frozenset[str]], bool] = {}
-        self._envs = list(
-            {tuple(sorted(e.items())): e for t in targets for e in t.environments}.values()
-        )
+        self._envs = self._environments("")
 
         named: dict[Key, list[Requirement]] = {}
         for u in upstreams:  # every configured limit is known before anything is followed
@@ -427,8 +461,8 @@ class Walk:
             p = self._project(key, "named in the configuration")
             p.all_extras = p.named = True
             for t in targets:
-                if (limit := limit_on(requirements, t)) is not None:
-                    p.limits[t] = limit
+                if limits := limits_on(requirements, t):
+                    p.limits[t] = limits
 
     # -------------------------------------------------------------- the caller's side
     def questions(self) -> Iterator[WantPage | WantInfo]:
@@ -493,8 +527,9 @@ class Walk:
         # That is a PyTorch build that has no torchaudio yet, or two requirements that apply
         # to the same target and contradict each other.
         asked: dict[str, list[Target]] = {}
-        for t, limit in p.limits.items():
-            asked.setdefault(str(limit & p.hard), []).append(t)
+        for t, limits in p.limits.items():
+            for limit in limits:
+                asked.setdefault(str(limit & p.hard), []).append(t)
         for text, wanting in asked.items():
             if not any(accepts(SpecifierSet(text), v) for v in p.available):
                 everywhere = len(wanting) == len(self.targets)
@@ -645,7 +680,11 @@ class Walk:
         """
         if not p.limits:
             return files
-        free = [t for t in self.targets if t not in p.limits or accepts(p.limits[t], version)]
+        free = [
+            t
+            for t in self.targets
+            if t not in p.limits or any(accepts(limit, version) for limit in p.limits[t])
+        ]
         if len(free) == len(self.targets):
             return files
         return [f for f in files if fits(f, free)] if free else []
@@ -740,6 +779,12 @@ class Walk:
         if r := self._relevant(text, extras):
             self._reach(p.key, r, p.requirements[text])
 
+    def _environments(self, marker: str) -> list[dict[str, str]]:
+        """Every marker environment the targets have between them that this marker could
+        tell apart: each target on each of `Target.patches`, and each environment once."""
+        found = (t.environment(patch) for t in self.targets for patch in t.patches(marker))
+        return list({tuple(sorted(e.items())): e for e in found}.values())
+
     def _relevant(self, text: str, extras: frozenset[str]) -> Requirement | None:
         """The requirement, if it applies on some target with none or one of these extras."""
         if text not in self._read:
@@ -759,8 +804,10 @@ class Walk:
         # that an extra asked for later is tried, and one that cannot matter is not.
         memo = (text, extras if named is None else extras & named)
         if memo not in self._relevant_memo:
+            marker = str(r.marker)
+            envs = self._environments(marker) if PATCH.search(marker) else self._envs
             self._relevant_memo[memo] = any(
-                r.marker.evaluate({**e, "extra": x}) for e in self._envs for x in ("", *memo[1])
+                r.marker.evaluate({**e, "extra": x}) for e in envs for x in ("", *memo[1])
             )
         return r if self._relevant_memo[memo] else None
 

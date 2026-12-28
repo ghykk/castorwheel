@@ -1322,3 +1322,44 @@ def test_what_an_extra_needs_is_mirrored_however_its_marker_is_written(tmp_path,
     assert not done.failed and not mirror.walk.gaps()
     assert listed(cfg, "lib")
     assert uv_itself(cfg, tmp_path, "app[fast]")
+
+
+def one_python_on_windows(tmp_path, packages, *wheels):
+    cfg = config(tmp_path, packages)
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["windows-amd64"]))
+    index = Index("pypi.test")
+    index.add("app", *wheels)
+    mirror, report = sync(cfg, index)
+    assert not report.failed
+    return cfg, mirror.walk
+
+
+def test_a_requirement_for_the_middle_patch_releases_of_a_python_is_mirrored_and_checked(tmp_path):
+    """Issue 31. 3.13.1 to 3.13.3 need the package, though 3.13.0 and the last 3.13 do not."""
+    marker = "python_full_version >= '3.13.1' and python_full_version < '3.13.4'"
+    cfg, walk = one_python_on_windows(tmp_path, f'"app; {marker}"', wheel("app", "1.0"))
+    assert len(listed(cfg, "app")) == 1 and not walk.idle
+    (case,) = cases(cfg)
+    assert not case.problem and not case.skipped
+
+
+def test_requirements_for_different_patch_releases_are_not_checked_as_one(tmp_path):
+    """Issue 31. No Python release is asked for both pins, so there is no both to fail."""
+    packages = "\"app==1; python_full_version < '3.13.2'\", "
+    packages += "\"app==2; python_full_version >= '3.13.2'\""
+    cfg, walk = one_python_on_windows(tmp_path, packages, wheel("app", "1"), wheel("app", "2"))
+    assert len(listed(cfg, "app")) == 2 and not walk.gaps()
+    found = cases(cfg)
+    assert sorted(c.requirement for c in found) == sorted(cfg.upstreams[0].packages)
+    assert all(not c.problem and not c.skipped for c in found)
+
+
+@needs_uv
+def test_requirements_that_share_some_patch_releases_are_checked_as_one_as_well(tmp_path):
+    packages = "\"app<2; python_full_version < '3.13.5'\", "
+    packages += "\"app>=2; python_full_version >= '3.13.2'\""
+    cfg, walk = one_python_on_windows(tmp_path, packages, wheel("app", "1"), wheel("app", "2"))
+    assert [spec for _, spec, _ in walk.gaps()] == ["<2,>=2"]
+    said = {c.requirement: c.problem for c in asyncio.run(resolve(cfg))}
+    assert len(said) == 3 and [r for r, problem in said.items() if problem] == ["app<2,>=2"]
+    assert verify.TOGETHER in said["app<2,>=2"]

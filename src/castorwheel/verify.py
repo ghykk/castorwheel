@@ -45,7 +45,7 @@ from castorwheel.dists import parse_metadata
 from castorwheel.pages import File, render
 from castorwheel.store import PAGES, Store, generation, snapshot
 from castorwheel.targets import UV_GLIBC, Target
-from castorwheel.walk import accepts, builds, file_version, fits, limit_on, wanted_on
+from castorwheel.walk import accepts, builds, combined, file_version, fits, together, wanted_on
 
 NOTHING = "nothing in the mirror satisfies it for this target"
 UPSTREAM = "the upstream index had nothing for this target at the last sync"
@@ -159,8 +159,10 @@ def _together(
     """Requirements for one package that apply on the same target, checked as one.
 
     Each can be met by a different version and so pass by itself, while a client that has
-    to meet them all finds nothing. Planning treats them as one limit, by `limit_on`, and so
-    does this.
+    to meet them all finds nothing. Planning treats them as one limit, by `limits_on`, and
+    so does this. Which of them one client meets at once is for `together` to say: markers
+    that tell the patch releases of a Python apart can give a target several such sets, and
+    each is a case, or none at all, where no release is asked for two requirements.
 
     uv is given them one to a line, as a client would be, and not the limit they come to:
     `radio==1.0` beside `radio>=0.5` lets uv read a withdrawn wheel of 1.0, and
@@ -173,24 +175,24 @@ def _together(
     out = []
     for name, written in named.items():
         for t in targets:
-            applying = [r for r in written.values() if wanted_on(r, t)]
-            limit = limit_on(written.values(), t)
-            if len(applying) < 2 or limit is None:
-                continue
-            extras = sorted({canonicalize_name(e) for r in applying for e in r.extras})
-            both = f"{name}{'[' + ','.join(extras) + ']' if extras else ''}{limit}"
-            mirrored = _mirrored(store, name, map(_named, applying))
-            met = any(
-                accepts(limit, version) and any(fits(f, [t]) for f, _ in files)
-                for version, files in mirrored.items()
-            )
-            if met:
-                out.append(Case(upstream, both, t, lines=tuple(str(r) for r in applying)))
-            elif any(str(t) in unavailable.get(text, []) for text in written):
-                out.append(Case(upstream, both, t, skipped=UPSTREAM))
-            else:
-                said = " and ".join(f"`{r}`" for r in applying)
-                out.append(Case(upstream, both, t, problem=f"{said} {TOGETHER}"))
+            for applying in together(written.values(), t):
+                if len(applying) < 2:
+                    continue
+                limit = combined(applying)
+                extras = sorted({canonicalize_name(e) for r in applying for e in r.extras})
+                both = f"{name}{'[' + ','.join(extras) + ']' if extras else ''}{limit}"
+                mirrored = _mirrored(store, name, map(_named, applying))
+                met = any(
+                    accepts(limit, version) and any(fits(f, [t]) for f, _ in files)
+                    for version, files in mirrored.items()
+                )
+                if met:
+                    out.append(Case(upstream, both, t, lines=tuple(str(r) for r in applying)))
+                elif any(str(t) in unavailable.get(text, []) for text in written):
+                    out.append(Case(upstream, both, t, skipped=UPSTREAM))
+                else:
+                    said = " and ".join(f"`{r}`" for r in applying)
+                    out.append(Case(upstream, both, t, problem=f"{said} {TOGETHER}"))
     return out
 
 
