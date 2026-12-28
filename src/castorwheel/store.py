@@ -220,8 +220,10 @@ class Store:
 
         The root page is the promise made to clients, so it is read first and every project
         on it must have both of its pages. Going by the pages that happen to be there would
-        pass a copy that lost some on the way. An index nothing was published to has no
-        pages at all, and that is not a fault, unless it holds files: see `unpublished`.
+        pass a copy that lost some on the way. A project that has a page and is not on the
+        root page is held to the same, whichever of its pages it is that is there. An index
+        nothing was published to has no pages at all, and that is not a fault, unless it
+        holds files: see `unpublished`.
 
         A project's two pages must also send a client to the same files. Each can be sound
         by itself and still be of another generation than the other, in a copy that brought
@@ -255,9 +257,15 @@ class Store:
             bad += [f"{here}/{name}/{n} is missing, and the index lists {name}" for n in lost]
             if PAGES[0] not in lost:
                 complete.append(name)
-        for name in sorted(set(self.projects()) - set(listed)):
+        # Either page makes a project one that a client who asks for it by name is given,
+        # so a directory with only its HTML page is no less the index's to answer for.
+        held = {page.parent.name for n in PAGES for page in simple.glob(f"*/{n}")}
+        for name in sorted(held - set(listed)):
             bad.append(f"{here}/{name} has pages, but the index does not list {name}")
-            complete.append(name)
+            lost = [n for n in PAGES if not (simple / name / n).is_file()]
+            bad += [f"{here}/{name}/{n} is missing" for n in lost]
+            if PAGES[0] not in lost:
+                complete.append(name)
         readable = []
         for name in sorted(complete):
             try:
