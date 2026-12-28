@@ -22,6 +22,7 @@ import httpx
 
 from castorwheel.output import LOG
 from castorwheel.store import aread, awrite
+from castorwheel.store import digest as file_digest
 
 RETRY = {408, 425, 429, 500, 502, 503, 504}
 FRESH = 600  # seconds a cached page is used without asking again; PyPI and PyTorch both allow 600
@@ -67,6 +68,7 @@ class Net:
             float
         )  # a host that said "slow down" is left alone until then
         self.requests = 0
+        self._whole: dict[Path, str] = {}  # the hash of each download this run fetched or checked
         self.client = httpx.AsyncClient(
             http2=transport is None,
             transport=transport,
@@ -130,8 +132,14 @@ class Net:
                 await asyncio.sleep(self.backoff * 2**attempt)
         raise FetchError(f"{url}: {problem}")
 
-    def _slot(self, kind: str, url: str) -> Path:
-        name = hashlib.sha256(url.encode()).hexdigest()
+    def _slot(self, kind: str, url: str, content: str | None = None) -> Path:
+        """Where the cache keeps something that was fetched from an address or read out of it.
+
+        An index can put other content at an address it has used. `content` is the hash it
+        gives for what is there now: what was kept of the old content is then not found, and
+        so never taken for the new. Without one there is only the address to go by.
+        """
+        name = hashlib.sha256((f"{url}#sha256={content}" if content else url).encode()).hexdigest()
         return self.cache / kind / name[:2] / name
 
     async def page(self, url: str, accept: str) -> Reply:
@@ -163,13 +171,22 @@ class Net:
         slot.touch()
         return Reply(r.status_code, str(head["type"]), str(r.url), r.content)
 
-    async def constant(self, url: str, sha256: str | None = None) -> bytes | None:
-        """Something that never changes at its address, such as a metadata file.
+    async def constant(
+        self, url: str, sha256: str | None = None, content: str | None = None
+    ) -> bytes | None:
+        """Something that stays as it is while the index says the same of it, such as a
+        metadata file.
+
+        `sha256` is the hash the index gives for it. A copy kept from before is used only if
+        it still matches: the index may have put another file at the address since. Where
+        there is no such hash, `content` is the hash of the file it belongs to, and the copy
+        is kept for that file alone.
 
         None when absent or not as advertised.
         """
-        slot = self._slot("constant", url)
-        if (cached := await aread(slot)) is not None:
+        slot = self._slot("constant", url, None if sha256 else content)
+        cached = await aread(slot)
+        if cached is not None and (not sha256 or hashlib.sha256(cached).hexdigest() == sha256):
             return cached
         r = await self._request("GET", url)
         if r.status_code != 200 or (sha256 and hashlib.sha256(r.content).hexdigest() != sha256):
@@ -177,8 +194,9 @@ class Net:
         await awrite(slot, r.content)
         return r.content
 
-    async def size(self, url: str) -> int | None:
-        slot = self._slot("size", url)
+    async def size(self, url: str, content: str | None = None) -> int | None:
+        """A file's size, asked for once. `content` is the hash the index gives for the file."""
+        slot = self._slot("size", url, content)
         if (cached := await aread(slot)) is not None:
             return int(cached)
         r = await self._request("HEAD", url, {"Accept-Encoding": "identity"})
@@ -196,6 +214,22 @@ class Net:
         if len(r.content) != stop - start:
             raise FetchError(f"{url}: asked for {stop - start} bytes, got {len(r.content)}")
         return r.content
+
+    async def file(self, url: str, sha256: str | None) -> tuple[Path, str, int]:
+        """A whole file in the cache: the download kept from before if there is one, or a new one.
+
+        Returns (path, sha256, size). A download an earlier run left is hashed before it is
+        used, once a run. If the index now advertises another hash, another file has been
+        put at the address, and that one is fetched in its place.
+        """
+        kept = self._slot("incoming", url)
+        if not kept.is_file():
+            self._whole.pop(kept, None)
+        elif kept not in self._whole:
+            self._whole[kept] = await asyncio.to_thread(file_digest, kept)
+        if (have := self._whole.get(kept)) and (not sha256 or sha256 == have):
+            return kept, have, kept.stat().st_size
+        return await self.download(url, sha256)
 
     async def download(self, url: str, sha256: str | None) -> tuple[Path, str, int]:
         """Fetch a file into the cache, continuing where a dropped connection stopped.
@@ -247,4 +281,5 @@ class Net:
             part.unlink()
             raise FetchError(f"{url}: the content does not match its advertised hash")
         part.replace(dest)
+        self._whole[dest] = digest.hexdigest()
         return dest, digest.hexdigest(), done

@@ -32,7 +32,6 @@ from castorwheel.store import (
     aread,
     awrite,
     carried,
-    digest,
     generation,
     retired,
     switch,
@@ -234,11 +233,13 @@ class Mirror:
                 return data
         if data := await self._metadata_file(f):
             return data
-        slot = self.net._slot("extracted", f.url)
+        # What an earlier run read out of the wheel is kept under the wheel's hash as well as
+        # its address: an index can put another wheel there, which requires what it likes.
+        slot = self.net._slot("extracted", f.url, f.hashes.get("sha256"))
         if (data := await aread(slot)) is not None:
             return data
         try:
-            size = f.size or await self.net.size(f.url)
+            size = f.size or await self.net.size(f.url, f.hashes.get("sha256"))
             if size is None:
                 raise FetchError(f"{f.url}: unknown size")
             reader = dists.remote_wheel_metadata(size)
@@ -267,7 +268,7 @@ class Mirror:
             return None
         sha = f.metadata.get("sha256") if isinstance(f.metadata, dict) else None
         try:
-            return await self.net.constant(f.url + ".metadata", sha)
+            return await self.net.constant(f.url + ".metadata", sha, f.hashes.get("sha256"))
         except FetchError as e:
             LOG.warning("%s. Reading the wheel itself instead", e)
             return None
@@ -279,11 +280,7 @@ class Mirror:
             path = store.path(sha, f.filename)
             f.hashes["sha256"], f.size = sha, path.stat().st_size
             return path
-        waiting = self.net._slot("incoming", f.url)
-        if not waiting.is_file():
-            await self.net.download(f.url, f.hashes.get("sha256"))
-        f.hashes["sha256"] = f.hashes.get("sha256") or await asyncio.to_thread(digest, waiting)
-        f.size = waiting.stat().st_size
+        waiting, f.hashes["sha256"], f.size = await self.net.file(f.url, f.hashes.get("sha256"))
         return waiting
 
     # ---------------------------------------------------------------- what a sync would do
@@ -297,7 +294,7 @@ class Mirror:
         unsized = [f for files in out.values() for f in files if f.size is None]
 
         async def measure(f: File) -> None:
-            f.size = await self.net.size(f.url)
+            f.size = await self.net.size(f.url, f.hashes.get("sha256"))
 
         await asyncio.gather(*(measure(f) for f in unsized))
         return out
