@@ -125,14 +125,18 @@ def _of_release(f: File, released: datetime | None) -> bool:
 
 
 def uploaded(f: File) -> datetime | None:
-    """When the index says the file arrived. None when it does not say, or not readably."""
+    """When the index says the file arrived. None when it does not say, or not readably.
+
+    Always in UTC, whatever zone the index wrote it in: every time worked out from this one
+    is shown to a person as UTC, down to the day a wait ends on.
+    """
     if not isinstance(f.upload_time, str):  # a page can put anything there, such as a number
         return None
     try:
         at = datetime.fromisoformat(f.upload_time)
     except ValueError:
         return None
-    return at if at.tzinfo else at.replace(tzinfo=UTC)
+    return at.astimezone(UTC) if at.tzinfo else at.replace(tzinfo=UTC)
 
 
 @dataclass(frozen=True)

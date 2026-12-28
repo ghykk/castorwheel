@@ -65,10 +65,13 @@ def _waiting(walk: Walk) -> tuple[list[str], list[str], list[str]]:
         for version, files in sorted(p.cooling.items()):
             if p.floor is not None and version < p.floor:
                 continue
-            if (due := walk.due(p.key, files)) is None:
-                blind += sum(uploaded(f) is None for f in files)
+            # A file the index gives no time for has no day to name. The others of its
+            # version still have theirs, and are said to wait until then.
+            dated = [f for f in files if uploaded(f) is not None]
+            blind += len(files) - len(dated)
+            if (due := walk.due(p.key, dated)) is None:
                 continue
-            count = f"{len(files)} file{'s' if len(files) != 1 else ''}"
+            count = f"{len(dated)} file{'s' if len(dated) != 1 else ''}"
             waiting.append(f"{p.key} {version}: {count}, until {due:%Y-%m-%d %H:%M} UTC")
         if blind:
             undated.append(f"{p.key}: {blind} file{'s' if blind != 1 else ''}")

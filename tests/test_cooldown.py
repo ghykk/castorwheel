@@ -575,6 +575,39 @@ def test_plan_and_sync_say_what_is_waiting_and_until_when(run):  # noqa: F811
     ]
 
 
+def test_a_dated_file_is_said_to_wait_beside_one_the_index_gives_no_time_for(tmp_path):
+    """Issue 34. The wheel with a date has a day it is through, whatever the other lacks."""
+    cfg = config(tmp_path, '"lib"', WEEK)
+    index = pypi()
+    index.add("lib", wheel("lib", "1.1", tag="cp313-cp313-win_amd64"))
+    mirror, _ = sync(cfg, index)
+    notes = report.notes(mirror.walk)
+    undated = next(
+        lines for heading, lines in notes.items() if heading.startswith("Waiting because")
+    )
+    assert undated == ["pypi/lib: 1 file"]
+    assert notes["Waiting for the cool-down"] == [
+        "pypi/lib 1.1: 1 file, until 2027-01-02 12:00 UTC"
+    ]
+
+
+def test_a_deadline_is_said_in_utc_whatever_zone_the_index_wrote_the_upload_in(tmp_path):
+    """Issue 34. Eight in the evening at +08:00 is noon, and noon is what is called UTC."""
+    cfg = config(tmp_path, '"lib"', WEEK)
+    index = pypi()
+    index.uploaded[named("lib", "1.1")] = "2026-12-26T20:00:00+08:00"
+    mirror, _ = sync(cfg, index)
+    assert report.notes(mirror.walk)["Waiting for the cool-down"] == [
+        "pypi/lib 1.1: 1 file, until 2027-01-02 12:00 UTC"
+    ]
+    # The day a gap closes is a day in UTC too: at +08:00 this upload is on the 27th.
+    walk = Walk(LINUX, [Upstream("pypi", "https://p/", ("lib>=2",))], cooldown=Cooldown(7), now=NOW)
+    (q,) = walk.questions()
+    late = File(named("lib", "2"), "https://f/2", upload_time="2026-12-27T07:00:00+08:00")
+    walk.feed_page(q.key, Page("lib", [late]))
+    assert walk.gaps()[0][2].endswith("inside its cool-down until 2027-01-02")
+
+
 def test_a_long_history_with_no_upload_times_is_read_in_one_pass(monkeypatch):
     """Each version's first usable file is found from its own files, not from the whole page."""
     calls = 0
