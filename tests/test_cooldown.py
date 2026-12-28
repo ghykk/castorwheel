@@ -393,6 +393,32 @@ def test_what_was_mirrored_stays_and_is_still_followed_when_the_cool_down_is_rai
     assert sorted(map(str, m.walk.projects[Key("pypi", "lib")].kept)) == ["1.0", "1.1"]
 
 
+def test_a_file_put_under_a_name_the_mirror_serves_is_a_new_upload_and_waits(tmp_path):
+    """Some indexes let a file be replaced. The mirror keeps serving the one it has."""
+    cfg, index = config(tmp_path, '"lib"', WEEK), pypi((("1.0", 400),))
+    sync(cfg, index)
+    before = listed(cfg, "lib")[named("lib", "1.0")]
+    index.add("lib", wheel("lib", "1.0", pad=64))  # other content, same name
+    index.uploaded[named("lib", "1.0")] = ago(1)
+    stale(cfg)
+    index.log.clear()
+    m, outcome = sync(cfg, index)
+    assert listed(cfg, "lib")[named("lib", "1.0")] == before and outcome.downloaded == 0
+    assert not any(line.startswith("GET /lib/") for line in index.log)
+    assert [str(v) for v in m.walk.projects[Key("pypi", "lib")].cooling] == ["1.0"]
+
+
+def test_an_upload_time_that_is_not_text_is_no_upload_time():
+    """A page can hold anything there. Without a cool-down it must not matter at all."""
+    odd = Page("lib", [File(named("lib", "1"), "https://f/1", upload_time=1798441759)])  # type: ignore[arg-type]
+    for cooldown, expected in ((Cooldown(), ["1"]), (Cooldown(7), [])):
+        walk = Walk(LINUX, [Upstream("pypi", "https://p/", ("lib",))], cooldown=cooldown, now=NOW)
+        for q in walk.questions():
+            walk.feed_page(q.key, odd)
+            break
+        assert [str(v) for v in walk.projects[Key("pypi", "lib")].available] == expected
+
+
 def test_an_index_and_a_package_can_have_a_cool_down_of_their_own(tmp_path):
     more = PYTORCH + "cooldown-days = 0\n" + WEEK + "[cooldown.packages]\nOwn_Lib = 0\n"
     cfg = config(tmp_path, '"lib", "own-lib"', more)

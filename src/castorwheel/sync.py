@@ -127,9 +127,16 @@ class Mirror:
         fixes: dict[Version, str] = {}
         if self.walk.cooldown.wait(q.key):
             # What the mirror serves has been through the cool-down, or was mirrored before
-            # there was one, and a sync never takes anything back.
+            # there was one, and a sync never takes anything back. That is said of the
+            # content and not of the name: where an index puts another file under a name
+            # the mirror serves, the new one is a new upload, and waits while the old stays.
             entries = await asyncio.to_thread(self.stores[q.key.upstream].entries, q.key.name)
-            held = frozenset(e["filename"] for e in entries)
+            served = {e["filename"]: e["hashes"]["sha256"] for e in entries}
+            held = frozenset(
+                f.filename
+                for f in page.files
+                if f.filename in served and f.hashes.get("sha256") in (None, served[f.filename])
+            )
             if self.walk.cooldown.security_fixes and upstream.advisories:
                 fixes = await self._security_fixes(q.key, page, held)
         self.walk.feed_page(q.key, page, held, fixes)

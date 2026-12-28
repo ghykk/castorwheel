@@ -124,8 +124,10 @@ def _of_release(f: File, released: datetime | None) -> bool:
 
 def uploaded(f: File) -> datetime | None:
     """When the index says the file arrived. None when it does not say, or not readably."""
+    if not isinstance(f.upload_time, str):  # a page can put anything there, such as a number
+        return None
     try:
-        at = datetime.fromisoformat(f.upload_time or "")
+        at = datetime.fromisoformat(f.upload_time)
     except ValueError:
         return None
     return at if at.tzinfo else at.replace(tzinfo=UTC)
