@@ -61,6 +61,20 @@ from castorwheel.targets import Target
 RELEASE = timedelta(hours=6)
 
 EXTRA = re.compile(r"""extra\s*==\s*["']([^"']+)["']|["']([^"']+)["']\s*==\s*extra""")
+QUOTED = re.compile(r"""'[^']*'|"[^"]*\"""")
+
+
+def _extras_named(marker: str) -> frozenset[str] | None:
+    """The extras a marker asks about by name, or None when it does not say which.
+
+    `extra == "fast"` can only be decided by the extra `fast`, so no other needs trying,
+    and most markers are of that kind. Asked any other way, as in `"fast" in extra`, the
+    marker does not show which extras it holds for, and each one in play has to be tried.
+    """
+    left = QUOTED.sub("", EXTRA.sub("", marker))
+    if re.search(r"\bextra\b", left):
+        return None
+    return frozenset(canonicalize_name(a or b) for a, b in EXTRA.findall(marker))
 
 
 @dataclass(frozen=True)
@@ -387,7 +401,10 @@ class Walk:
         self._unanswered = 0
         self._open_ended: list[tuple[Project, SpecifierSet]] = []
         self._files: dict[tuple[Key, str], File] = {}
-        self._relevant_memo: dict[tuple[str, frozenset[str]], Requirement | None] = {}
+        # Each requirement as read, once, with `_extras_named` of its marker. Then whether
+        # it applies, for each set of the extras in play that can decide that.
+        self._read: dict[str, tuple[Requirement | None, frozenset[str] | None]] = {}
+        self._relevant_memo: dict[tuple[str, frozenset[str]], bool] = {}
         self._envs = list(
             {tuple(sorted(e.items())): e for t in targets for e in t.environments}.values()
         )
@@ -724,20 +741,28 @@ class Walk:
             self._reach(p.key, r, p.requirements[text])
 
     def _relevant(self, text: str, extras: frozenset[str]) -> Requirement | None:
-        named = {canonicalize_name(a or b) for a, b in EXTRA.findall(text)}
-        memo = (text, frozenset(extras & named))
-        if memo not in self._relevant_memo:
-            result = None
+        """The requirement, if it applies on some target with none or one of these extras."""
+        if text not in self._read:
             try:
-                r = Requirement(text)
-                if r.marker is None or any(
-                    r.marker.evaluate({**e, "extra": x}) for e in self._envs for x in ("", *memo[1])
-                ):
-                    result = r
+                read = Requirement(text)
+                self._read[text] = (
+                    read,
+                    _extras_named(str(read.marker)) if read.marker else frozenset(),
+                )
             except InvalidRequirement as e:
                 self.invalid[text] = str(e).splitlines()[0]
-            self._relevant_memo[memo] = result
-        return self._relevant_memo[memo]
+                self._read[text] = None, frozenset()
+        r, named = self._read[text]
+        if r is None or r.marker is None:
+            return r
+        # Only the extras that can change the answer are part of what is remembered, so
+        # that an extra asked for later is tried, and one that cannot matter is not.
+        memo = (text, extras if named is None else extras & named)
+        if memo not in self._relevant_memo:
+            self._relevant_memo[memo] = any(
+                r.marker.evaluate({**e, "extra": x}) for e in self._envs for x in ("", *memo[1])
+            )
+        return r if self._relevant_memo[memo] else None
 
     # -------------------------------------------------------------- results
     def unavailable(self) -> dict[str, dict[str, list[str]]]:

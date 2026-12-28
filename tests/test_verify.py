@@ -1307,3 +1307,18 @@ def test_a_source_archive_is_mirrored_where_the_only_wheel_is_withdrawn(tmp_path
     assert set(listed(cfg, "app")) == {binary[0], source[0]}
     assert uv_itself(cfg, tmp_path, "app==1.0")
     assert uv_itself(cfg, tmp_path, "app")
+
+
+@needs_uv
+@pytest.mark.parametrize("marker", ["extra == 'fast'", "'fast' in extra"])
+def test_what_an_extra_needs_is_mirrored_however_its_marker_is_written(tmp_path, marker):
+    """Issue 32. uv takes both forms for the extra `fast`, so the mirror has to hold `lib`."""
+    cfg = config(tmp_path, '"app[fast]"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    index = Index("pypi.test")
+    index.add("app", wheel("app", "1", [f"lib ; {marker}"], extras=["fast"]))
+    index.add("lib", wheel("lib", "1"))
+    mirror, done = sync(cfg, index)
+    assert not done.failed and not mirror.walk.gaps()
+    assert listed(cfg, "lib")
+    assert uv_itself(cfg, tmp_path, "app[fast]")

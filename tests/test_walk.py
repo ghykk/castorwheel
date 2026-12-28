@@ -318,6 +318,24 @@ def test_an_extra_spelled_differently_still_matches():
     assert kept(walk, "lib") == ["1"]
 
 
+@pytest.mark.parametrize("marker", ["extra == 'fast'", "'fast' in extra"])
+def test_an_extra_is_followed_however_its_marker_asks_about_it(marker):
+    """Issue 32. `'fast' in extra` holds for the extra `fast` as `extra == 'fast'` does."""
+    index = {
+        "a": {"1": Info(["b"])},
+        "c": {"1": Info(["b[fast]"])},
+        "b": {"1": Info([f"lib; {marker}"], ["fast", "slow"])},
+        "lib": {"1": Info()},
+    }
+    assert kept(run(["a"], index), "lib") is None
+    assert kept(run(["a"], index | {"a": {"1": Info(["b[slow]"])}}), "lib") is None
+    assert kept(run(["a"], index | {"a": {"1": Info(["b[fast]"])}}), "lib") == ["1"]
+    # asked for later, by another package, when the requirement has been judged once
+    assert kept(run(["a", "c"], index), "lib") == ["1"]
+    assert kept(run(["a", "c"], index, flip=True), "lib") == ["1"]
+    assert kept(run(["b"], index), "lib") == ["1"]  # named, so with every extra it declares
+
+
 def test_skipped_extras_are_not_followed():
     walk = run(
         ["a"],
