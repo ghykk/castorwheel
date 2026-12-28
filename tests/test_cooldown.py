@@ -21,6 +21,7 @@ from test_mirror import PYTORCH, TOML, config, listed
 from test_walk import LINUX, kept
 
 from castorwheel import report
+from castorwheel import walk as walk_module
 from castorwheel.config import ConfigError, load
 from castorwheel.dists import Info
 from castorwheel.net import Net
@@ -246,6 +247,12 @@ def test_a_file_added_to_a_fix_after_its_release_waits_like_any_new_file():
     p = walk.projects[key]
     assert [f.filename for f in p.available[Version("1.1")]] == [wheel_, sdist_]
     assert [f.filename for f in p.cooling[Version("1.1")]] == [late]
+    # The source archive passes with its release even where a wheel for every target came
+    # too late to, and a source archive would not be mirrored beside such a wheel.
+    ages = {"1.0": 400, sdist_: 3, wheel_: 2}
+    assert fixes(ages, known) == ({"1.1": "CVE-2026-1 in 1.0"}, ["1.0"])
+    walk = walked(["lib"], {"lib": ages}, Cooldown(7), fixes={Version("1.1"): "CVE-2026-1 in 1.0"})
+    assert [f.filename for f in walk.projects[key].kept[Version("1.1")]] == [sdist_]
     # Long after the release nothing is even asked: the version has no file of it waiting.
     assert fixes({"1.0": 400, sdist_: 60, wheel_: 60, late: 1}, known) == ({}, [])
     assert fixes({"1.0": 400, sdist_: 60, wheel_: 60, late: None}, known) == ({}, [])
@@ -468,3 +475,20 @@ def test_plan_and_sync_say_what_is_waiting_and_until_when(run):  # noqa: F811
     assert sorted(p.name for p in (run.mirror / "pypi" / "files").glob("*/*/*.whl")) == [
         named("lib", "1.0")
     ]
+
+
+def test_a_long_history_with_no_upload_times_is_read_in_one_pass(monkeypatch):
+    """Each version's first usable file is found from its own files, not from the whole page."""
+    calls = 0
+    real = walk_module.file_version
+
+    def counting(f):
+        nonlocal calls
+        calls += 1
+        return real(f)
+
+    monkeypatch.setattr(walk_module, "file_version", counting)
+    ages = {f"{n}.0": None for n in range(1, 201)}
+    walk = walked(["lib"], {"lib": ages}, Cooldown(7))
+    assert len(walk.projects[Key("pypi", "lib")].cooling) == 200
+    assert calls < 20 * len(ages)  # a few passes over the page, not one for each version

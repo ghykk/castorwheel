@@ -438,8 +438,10 @@ class Walk:
             page = Page(page.name, ready, page.status)
         for version, files in self._open(p, page).items():
             p.available[version] = files
-        for version in p.cooling.keys() - p.available.keys():
-            p.opens[version] = self._opens(key, everything, version, held)
+        if unopened := p.cooling.keys() - p.available.keys():
+            usable = self._open(p, everything, every=True)
+            for version in unopened:
+                p.opens[version] = self._opens(key, usable.get(version, []), held)
         if p.named and p.available:
             self._keep_from(p, next(iter(p.available)), "the configuration")
         # What the configuration asks for and no version meets is said, and the rest goes on.
@@ -503,9 +505,11 @@ class Walk:
         on 6.0 are waiting for is the next 6.0 release.
         """
         p, released = self.projects[key], _released(page)
+        # Every usable file counts here, before a source archive is weighed against the
+        # wheels: one that came with the release passes while a wheel added later waits.
         waiting = sorted(
             version
-            for version, files in self._open(p, page).items()
+            for version, files in self._open(p, page, every=True).items()
             if not version.is_prerelease
             and any(
                 self._too_new(key, f, held) and _of_release(f, released[version]) for f in files
@@ -553,10 +557,8 @@ class Walk:
             return None
         return max(t for t in times if t is not None) + self.cooldown.wait(key)
 
-    def _opens(
-        self, key: Key, page: Page, version: Version, held: Collection[str]
-    ) -> datetime | None:
-        """When a version first has a file some target can use and the cool-down lets by.
+    def _opens(self, key: Key, usable: list[File], held: Collection[str]) -> datetime | None:
+        """When a version first has a file the cool-down lets by, given all its usable files.
 
         That can be well before all of it is through: a source archive uploaded days
         before the wheels stands in for them from the day it passes.
@@ -564,19 +566,20 @@ class Walk:
         wait = self.cooldown.wait(key)
         times = [
             at + wait
-            for f in page.files
-            if file_version(f) == version
-            and (f.is_wheel or self.sdists != "never")
-            and self._too_new(key, f, held)
-            and fits(f, self.targets)
-            and (at := uploaded(f)) is not None
+            for f in usable
+            if self._too_new(key, f, held) and (at := uploaded(f)) is not None
         ]
         return min(times, default=None)
 
-    def _open(self, p: Project, page: Page) -> dict[Version, list[File]]:
-        """The files of a page that the targets can use and the configuration leaves open."""
+    def _open(self, p: Project, page: Page, every: bool = False) -> dict[Version, list[File]]:
+        """The files of a page that the targets can use and the configuration leaves open.
+
+        With `every`, a source archive is among them even where wheels make it unneeded,
+        unless source archives are never mirrored.
+        """
+        sdists = "always" if every and self.sdists != "never" else self.sdists
         out = {}
-        for version, files in select(page, self.targets, self.sdists).items():
+        for version, files in select(page, self.targets, sdists).items():
             if accepts(p.hard, version) and (allowed := self._allowed(p, version, files)):
                 out[version] = allowed
         return out
