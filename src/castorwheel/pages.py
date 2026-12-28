@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Read and write simple repository API project pages. No I/O."""
+"""Read and write simple repository API project pages, and read advisories. No I/O."""
 
 import html
 import json
@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import unquote, urljoin, urlsplit
 
 from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
 
 ACCEPT = (
     "application/vnd.pypi.simple.v1+json, "
@@ -49,6 +50,45 @@ class Page:
     name: str
     files: list[File]
     status: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class Advisory:
+    """A published vulnerability, as far as it matters here: its names and what fixes it."""
+
+    id: str
+    aliases: tuple[str, ...]
+    fixed_in: frozenset[Version]
+
+    @property
+    def name(self) -> str:
+        """The CVE number where there is one, as that is the name people look up."""
+        return next((a for a in (self.id, *self.aliases) if a.startswith("CVE-")), self.id)
+
+
+def parse_advisories(body: bytes) -> list[Advisory]:
+    """The vulnerabilities of one release, from the reply of PyPI's JSON API for that release.
+
+    An advisory that was withdrawn is left out, and so is anything not in the expected
+    form: what cannot be read lets nothing through a cool-down.
+    """
+    try:
+        listed = json.loads(body).get("vulnerabilities") or []
+    except (ValueError, AttributeError):
+        return []
+    out = []
+    for entry in listed if isinstance(listed, list) else []:
+        if not isinstance(entry, dict) or entry.get("withdrawn") or not entry.get("id"):
+            continue
+        fixed = set()
+        for text in entry.get("fixed_in") or []:
+            try:
+                fixed.add(Version(str(text)))
+            except InvalidVersion:
+                continue
+        aliases = tuple(str(a) for a in entry.get("aliases") or [])
+        out.append(Advisory(str(entry["id"]), aliases, frozenset(fixed)))
+    return out
 
 
 def safe_filename(name: str) -> bool:

@@ -16,7 +16,10 @@ import threading
 import zlib
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
+
+from packaging.version import Version
 
 from castorwheel import dists, pages
 from castorwheel.config import Config
@@ -64,7 +67,7 @@ def _moves(project: str, index: str, owners: list[str], ready: bool) -> str:
 
 
 class Mirror:
-    def __init__(self, config: Config, net: Net) -> None:
+    def __init__(self, config: Config, net: Net, now: datetime | None = None) -> None:
         self.config, self.net = config, net
         self.stores = {u.name: Store(config.mirror, u.name) for u in config.upstreams}
         self._listed: dict[Key, dict[str, str]] = {}  # what a project's page already serves
@@ -80,6 +83,8 @@ class Mirror:
             build_tools=config.build_tools,
             minimums=config.minimums,
             skip_extras=config.skip_extras,
+            cooldown=config.cooldown,
+            now=now,
         )
 
     # ---------------------------------------------------------------- finding out what to mirror
@@ -114,11 +119,45 @@ class Mirror:
     async def _page(self, q: WantPage) -> None:
         upstream = self.walk.upstreams[q.key.upstream]
         reply = await self.net.page(f"{upstream.url}{q.key.name}/", pages.ACCEPT)
-        found = reply.status == 200
-        self.walk.feed_page(
-            q.key,
-            pages.parse(reply.body, reply.content_type, reply.url, q.key.name) if found else None,
-        )
+        if reply.status != 200:
+            self.walk.feed_page(q.key, None)
+            return
+        page = pages.parse(reply.body, reply.content_type, reply.url, q.key.name)
+        held: frozenset[str] = frozenset()
+        fixes: dict[Version, str] = {}
+        if self.walk.cooldown.wait(q.key):
+            # What the mirror serves has been through the cool-down, or was mirrored before
+            # there was one, and a sync never takes anything back.
+            entries = await asyncio.to_thread(self.stores[q.key.upstream].entries, q.key.name)
+            held = frozenset(e["filename"] for e in entries)
+            if self.walk.cooldown.security_fixes and upstream.advisories:
+                fixes = await self._security_fixes(q.key, page, held)
+        self.walk.feed_page(q.key, page, held, fixes)
+
+    async def _security_fixes(
+        self, key: Key, page: pages.Page, held: frozenset[str]
+    ) -> dict[Version, str]:
+        """Ask the index about the versions `Walk.security_fixes` wants to know about.
+
+        An answer that cannot be had lets nothing through: the version waits like any other,
+        and the next sync asks again.
+        """
+        base = self.walk.upstreams[key.upstream].advisories
+        asking = self.walk.security_fixes(key, page, held)
+        try:
+            version = next(asking)
+            while True:
+                url = f"{base}{key.name}/{version}/json"
+                try:
+                    reply = await self.net.page(url, "application/json")
+                    known = pages.parse_advisories(reply.body) if reply.status == 200 else []
+                except FetchError as e:
+                    LOG.warning("%s. No version of %s skips its cool-down for now", e, key)
+                    known = []
+                version = asking.send(known)
+        except StopIteration as done:
+            fixes: dict[Version, str] = done.value
+            return fixes
 
     def _one(self, f: File) -> asyncio.Lock:
         """Held while a file's download is fetched and used.

@@ -84,6 +84,42 @@ Results go to standard output, and the log goes to standard error. Give `-c FILE
 
 New names deserve a look before they cross the airgap: old releases sometimes depend on misspelled or abandoned names that anyone could register.
 
+## Cool-down
+
+Most malicious releases, whether of a new package or slipped into a known one, are noticed and taken down within days. A cool-down keeps the mirror that far behind its indexes:
+
+    [cooldown]
+    days = 7
+    security-fixes = true
+
+    [cooldown.packages]
+    my-own-package = 0
+
+A file is mirrored only once it has been on its index for that long, going by the upload time the index gives for it. The mirror is planned as if every page had been read that many days ago: a release that is newer is not there yet, and neither is a wheel that was added last night to a release from last year. Nothing of such a file is fetched. `plan` and `sync` list what is waiting and until when, and the next sync after that takes it. Without `[cooldown]`, or with `days = 0`, nothing waits.
+
+- **What the mirror already serves stays.** Raising the cool-down later takes nothing back.
+- **A package or an index can have its own.** `[cooldown.packages]` gives days for single packages, and `cooldown-days` in an `[upstream.NAME]` or in `[pytorch]` gives them for an index. The package's setting wins over the index's, and that over the general one.
+- **A file without an upload time waits.** It cannot be shown to be old enough. This is what uv's `exclude-newer` does too. PyPI gives the time for every file, and PyTorch's indexes give it for torch, torchvision and torchaudio, though not for the copies of other packages they carry. An index that gives none, or a server that answers with HTML that leaves it out, has everything new held back, and `plan` says so under its own heading. Set `cooldown-days = 0` for such an index if you trust it as it is.
+- **The pages the mirror serves keep each file's upload time**, so a client can apply an `exclude-newer` of its own on top.
+
+A requirement that only a waiting version can meet, such as `flask>=3.3` three days after 3.3 came out, is reported by `plan` as a gap, with the date the version is through. `verify --resolve` fails on it until then, because the mirror does not hold what the configuration asks for.
+
+### Security fixes
+
+Waiting a week for every release also means waiting a week for the fix to a vulnerability that is already public. With `security-fixes = true`, which is the default, such a fix is taken at once.
+
+No index marks a release as a security fix, and nothing in a package's own metadata does. What exists is the advisory: PyPI lists, for each release, the published vulnerabilities that affect it, and each of those names the versions it was fixed in. The data is that of [OSV](https://osv.dev/), which gathers GitHub's reviewed advisories and those of the [PyPA advisory database](https://github.com/pypa/advisory-database). So for a version inside its cool-down, castorwheel asks PyPI about the newest earlier release that is not waiting, and lets the new one through only if an advisory against that earlier version names exactly this version as its fix. One request is made for each such version, to `https://pypi.org/pypi/<project>/<version>/json`, and `plan` and `sync` list every version let through with the CVE it fixes.
+
+What this does and does not give:
+
+- **The advisory decides, not the release.** A release cannot declare itself a fix. Someone who has taken over a package's upload rights would also need an advisory published against the package that names their release, and an upload cannot bring that about.
+- **It covers fixes whose advisory is out.** In a sample of 131 fixes in 15 widely used packages, GitHub published the advisory within a day of the release for half, and within seven days for three quarters. The rest came later than a week, and those wait out the cool-down like any other release. A fix that is never given an advisory waits too. Each sync asks again, so a fix passes on the first sync after its advisory appears.
+- **Only the named version passes.** A release that follows a fix waits, unless it is itself named as the fix for something in the one before.
+- **Pre-releases stay out of it.** One never passes, and no release is measured against one. A new 6.1 that an advisory names beside 6.0.8 therefore waits, since 6.0.8 is the fix for whoever has 6.0. It passes only when no earlier line has a fix of its own.
+- **Every file of a version that passes is taken,** including one uploaded to it later, for as long as the version is inside the cool-down.
+- **What a fix needs is not let through with it.** If it requires a version of another package that is still waiting, `plan` reports the gap.
+- **Only PyPI is asked.** The question carries the package's name, so no other index is asked unless you give an address for it: `advisories = "https://host/pypi/"` in its `[upstream.NAME]`, for a proxy that passes PyPI's JSON API on. `advisories = ""` asks nothing for an index. An answer that cannot be fetched lets nothing through and fails nothing.
+
 ## Several indexes
 
 Each `[upstream.*]` becomes its own directory and its own index. Names under `owns` are served from that index and never from the others. Everything else goes to the one upstream without an `owns` list.

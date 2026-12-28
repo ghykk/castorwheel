@@ -86,6 +86,9 @@ class Index:
             str, int
         ] = {}  # filename -> cut the first reply off after so many bytes
         self.corrupt: set[str] = set()
+        self.uploaded: dict[str, str] = {}  # file name -> when it arrived, where the index says
+        # (project, version) -> the vulnerabilities PyPI's JSON API would list for that release
+        self.advisories: dict[tuple[str, str], list[dict[str, object]]] = {}
         self.refuse: dict[str, int] = {}  # file name -> answer so many requests with HTTP 503
         self.short: set[str] = set()  # file names whose byte ranges come back cut off
 
@@ -99,7 +102,8 @@ class Index:
             for n, d in files.items():
                 digest = "#sha256=" + hashlib.sha256(d).hexdigest() if self.hashes else ""
                 href = f"https://files.{self.files}/{project}/{quote(n)}{digest}"
-                rows.append(f'<a href="{href}">{escape(n)}</a>')
+                when = f' data-upload-time="{self.uploaded[n]}"' if n in self.uploaded else ""
+                rows.append(f'<a href="{href}"{when}>{escape(n)}</a>')
             return "text/html", (
                 "<html><body>" + "\n".join(rows + rows[:1]) + "</body></html>"
             ).encode()
@@ -119,6 +123,7 @@ class Index:
                     "size": len(d),
                     "yanked": n in self.yanked,
                     "core-metadata": meta,
+                    **({"upload-time": self.uploaded[n]} if n in self.uploaded else {}),
                 }
             )
         return "application/vnd.pypi.simple.v1+json", json.dumps(
@@ -128,6 +133,12 @@ class Index:
     def handle(self, request: httpx.Request) -> httpx.Response:
         parts = request.url.path.strip("/").split("/")
         self.log.append(f"{request.method} {request.url.path}")
+        if request.url.host == self.host and parts[0] == "pypi" and parts[-1] == "json":
+            if self.refuse.get("advisories", 0) > 0:
+                self.refuse["advisories"] -= 1
+                return httpx.Response(503)
+            known = self.advisories.get((parts[1], parts[2]), [])
+            return httpx.Response(200, json={"info": {}, "vulnerabilities": known})
         if request.url.host == self.host:
             if parts[-1] not in self.projects:
                 return httpx.Response(404)
