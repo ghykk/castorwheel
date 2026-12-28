@@ -967,6 +967,52 @@ def test_a_project_whose_two_pages_are_of_different_generations_is_not_gone_by(
     assert sorted(p.name for p in (run.mirror / "generations").iterdir()) == ["000001", "000002"]
 
 
+@pytest.mark.parametrize("arrived", ["index.html", "index.json"])
+def test_a_project_of_which_one_page_arrived_and_no_list_names_it_is_not_passed_over(
+    run, tmp_path, monkeypatch, arrived
+):
+    """A copy can bring a new project's files and one of its two pages, and neither of the
+    index's lists that name it. A client that asks for the project by name is still given
+    that page, so the project is the index's to answer for, and its files are not unlisted."""
+    index, both = pypi(), '"app>=1", "radio"'
+    assert run("sync", index=index).exit_code == 0
+    simple = run.mirror / "current/pypi/simple"
+    lists = {name: (simple / name).read_bytes() for name in ("index.html", "index.json")}
+    radio = wheel("radio", "1")
+    index.add("radio", radio)
+    assert run("sync", packages=both, index=index).exit_code == 0
+    whole = run("verify", "--hashes", packages=both)
+    assert whole.exit_code == 0 and "pypi: 5 files checked, 0 problems" in whole.stdout
+    for name, data in lists.items():
+        put(simple / name, data)
+    lost = "index.json" if arrived == "index.html" else "index.html"
+    (simple / "radio" / lost).rename(tmp_path / "elsewhere")
+    assert radio[0] in (simple / "radio" / arrived).read_text()
+    files = {p for p in (run.mirror / "pypi/files").rglob("*") if p.is_file()}
+    assert len(files) == 10
+    candidates = []
+    monkeypatch.setattr(prune_module, "discard", candidates.extend)
+    checked = run("verify", "--hashes", packages=both)
+    preview = run("prune", packages=both)
+    removal = run("prune", "--delete", packages=both)
+    assert all(p.is_file() for p in files)
+    assert (checked.exit_code, preview.exit_code, removal.exit_code, candidates) == (
+        1,
+        1,
+        1,
+        [],
+    ), (checked.stdout, [p.name for p in candidates])
+    assert "pypi/simple/radio has pages, but the index does not list radio" in checked.stdout
+    assert f"pypi/simple/radio/{lost} is missing" in checked.stdout
+    # the files of a page that is there are checked, and those of one that is not cannot be
+    count = 5 if arrived == "index.json" else 4
+    assert f"pypi: {count} files checked, 2 problems" in checked.stdout
+    for refused in (preview, removal):
+        said = " ".join(refused.stderr.split())
+        assert "pages of pypi are damaged" in said and "nothing can be pruned" in said
+    assert sorted(p.name for p in (run.mirror / "generations").iterdir()) == ["000001", "000002"]
+
+
 @pytest.mark.parametrize("differs", ["/{sha}/", "#sha256={sha}"], ids=["address", "hash"])
 def test_two_pages_that_send_a_client_to_different_files_of_one_name_disagree(
     run, monkeypatch, differs
