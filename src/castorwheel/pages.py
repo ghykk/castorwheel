@@ -218,11 +218,39 @@ def address(entry: dict[str, Any]) -> str:
     return f"{entry['url']}#sha256={entry['hashes']['sha256']}"
 
 
-def linked(page: bytes) -> set[str]:
-    """Where an HTML project page sends a client: the address of each of its links."""
+# What a link of the HTML page says of its file besides where it is, and how to speak of
+# it. Under each of these the JSON page says something too, and a client is told the one or
+# the other, by the page it asks for.
+SAID = {
+    "data-requires-python": "the Python that {} requires",
+    "data-core-metadata": "the metadata of {}",
+    "data-dist-info-metadata": "the metadata of {}",
+    "data-yanked": "whether {} is withdrawn",
+}
+
+
+def said(entry: dict[str, Any]) -> dict[str, str]:
+    """What the HTML page says of an entry's file: the attributes `render` gives its link."""
+    out = {}
+    if entry.get("requires-python"):
+        out["data-requires-python"] = entry["requires-python"]
+    if entry["core-metadata"]:
+        value = "=".join(next(iter(entry["core-metadata"].items())))
+        out["data-core-metadata"] = out["data-dist-info-metadata"] = value
+    if entry["yanked"] is not False:
+        out["data-yanked"] = entry["yanked"] if isinstance(entry["yanked"], str) else ""
+    return out
+
+
+def linked(page: bytes) -> dict[str, dict[str, str | None]]:
+    """Where an HTML project page sends a client, and what it says of each file.
+
+    That is the address of each of its links, with those of the link's attributes that
+    `said` gives, so that the two can be set against each other.
+    """
     parser = _Links()
     parser.feed(page.decode("utf-8", "replace"))
-    return {a["href"] or "" for a in parser.links}
+    return {a["href"] or "": {key: a[key] for key in SAID if key in a} for a in parser.links}
 
 
 def filename(address: str) -> str:
@@ -264,16 +292,7 @@ def render(
         data["project-status"] = status
     rows = []
     for e in entries:
-        attrs = ""
-        if e.get("requires-python"):
-            attrs += f' data-requires-python="{html.escape(e["requires-python"])}"'
-        if e["core-metadata"]:
-            value = "=".join(next(iter(e["core-metadata"].items())))
-            attrs += f' data-core-metadata="{value}" data-dist-info-metadata="{value}"'
-        if e["yanked"] is not False:
-            attrs += (
-                f' data-yanked="{html.escape(e["yanked"] if isinstance(e["yanked"], str) else "")}"'
-            )
+        attrs = "".join(f' {key}="{html.escape(value)}"' for key, value in said(e).items())
         link = address(e)
         rows.append(f'<a href="{html.escape(link)}"{attrs}>{html.escape(e["filename"])}</a><br/>')
     head = f'<meta name="pypi:repository-version" content="{API_VERSION}">'

@@ -312,7 +312,10 @@ class Store:
 
         The two pages must then send a client to the same files. The address counts and
         the hash, not the name alone: a file put in the place of another has the other's
-        name. A page that is not there is `catalog`'s to say.
+        name. And they must say the same of each file. `prune` reads the Python a file
+        requires from the JSON page, and would remove a file as one that no target can
+        install while the HTML page gives it to the very clients that can. A page that is
+        not there is `catalog`'s to say.
         """
         where = self.live / "simple" / project
         here = f"{self.upstream}/simple/{project}"
@@ -327,11 +330,16 @@ class Store:
             linked = pages.linked((where / PAGES[1]).read_bytes())
         except FileNotFoundError:
             return bad
-        named = {pages.address(e) for e in entries}
-        return bad + [
-            f"{here}/index.html and index.json disagree about {name}"
-            for name in sorted({pages.filename(address) for address in named ^ linked})
-        ]
+        named = {pages.address(e): pages.said(e) for e in entries}
+        apart = {pages.filename(address) for address in named.keys() ^ linked.keys()}
+        for address in named.keys() & linked.keys():
+            apart |= {
+                about.format(pages.filename(address))
+                for key, about in pages.SAID.items()
+                if (key in named[address], named[address].get(key))
+                != (key in linked[address], linked[address].get(key))
+            }
+        return bad + [f"{here}/index.html and index.json disagree about {x}" for x in sorted(apart)]
 
     def unpublished(self) -> str | None:
         """What is wrong when the index holds files and its generation has no pages for it.
