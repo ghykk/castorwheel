@@ -1029,6 +1029,34 @@ def test_a_check_starts_again_when_the_generation_it_reads_is_cleared_away(tmp_p
     assert switched and not (tmp_path / "mirror/generations/000001").exists()
 
 
+def test_a_check_starts_again_when_its_generation_goes_between_two_looks_at_a_project(
+    tmp_path, monkeypatch
+):
+    """The project's pages were there when the index was gone through, and are gone when
+    they are read. That is a generation cleared away, and no fault of the mirror's."""
+
+    def cfg(packages):
+        text = "keep-generations = 1\n" + TOML.format(packages=packages)
+        (tmp_path / "castorwheel.toml").write_text(text)
+        return load(tmp_path / "castorwheel.toml")
+
+    index = pypi()
+    sync(cfg('"app"'), index)
+    real, switched = Path.read_bytes, []
+
+    def switching(self):
+        if self.parent.parent.name == "simple" and self.name == "index.json" and not switched:
+            switched.append(True)  # a sync switches, and keeps no generation but its own
+            index.add("six", wheel("six", "1.0"))
+            sync(cfg('"app", "six"'), index)
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", switching)
+    store = Store(tmp_path / "mirror", "pypi")
+    assert store.check(hashes=True) == (5, [])
+    assert switched and not (tmp_path / "mirror/generations/000001").exists()
+
+
 def test_the_mirror_is_let_go_when_a_sync_ends_however_it_ends(tmp_path):
     cfg, index = config(tmp_path), pypi()
     index.corrupt.add("lib-3.0-py3-none-any.whl")

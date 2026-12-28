@@ -262,6 +262,10 @@ class Store:
         for name in sorted(complete):
             try:
                 bad += self._apart(name)
+            except FileNotFoundError:
+                # It was there a moment ago, so the generation is being cleared away. Said
+                # as a fault and not raised, which is what has `_settled` read again.
+                bad.append(f"{here}/{name}/index.json is missing")
             except (ValueError, KeyError, TypeError):
                 bad.append(f"{here}/{name}/index.json does not hold a list of files")
             else:
