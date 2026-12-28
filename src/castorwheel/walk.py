@@ -111,9 +111,11 @@ def _released(page: Page) -> dict[Version, datetime | None]:
     return out
 
 
-def _begun(page: Page, held: Collection[str]) -> set[Version | None]:
-    """The versions the mirror already serves a file of."""
-    return {file_version(f) for f in page.files if f.filename in held} if held else set()
+def _begun(page: Page, held: Collection[str]) -> set[Version]:
+    """The versions of a page that the mirror already serves a file of."""
+    if not held:
+        return set()
+    return {v for f in page.files if f.filename in held and (v := file_version(f)) is not None}
 
 
 def _of_release(f: File, released: datetime | None) -> bool:
@@ -417,9 +419,10 @@ class Walk:
         page: Page | None,
         held: Collection[str] = (),
         fixes: Mapping[Version, str] | None = None,
+        begun: Collection[Version] = (),
     ) -> None:
         """`held` names the files the mirror already serves, and `fixes` the versions that
-        `security_fixes` found. Neither waits for the cool-down."""
+        `security_fixes` found. Neither waits for the cool-down. `begun` is as there."""
         self._unanswered -= 1
         p = self.projects[key]
         if page is None:
@@ -430,7 +433,8 @@ class Walk:
         # The page as it would be with the newest files not there yet. Choosing among what
         # is left, and not leaving files out of a choice made among all, lets a source
         # archive stand in for a wheel that is still too new.
-        everything, released, begun = page, _released(page), _begun(page, held)
+        everything, released = page, _released(page)
+        begun = {*begun, *_begun(page, held)}
         waits = {
             f.filename
             for f in page.files
@@ -493,7 +497,7 @@ class Walk:
         self.unreadable.append((key, filename, reason))
 
     def security_fixes(
-        self, key: Key, page: Page, held: Collection[str] = ()
+        self, key: Key, page: Page, held: Collection[str] = (), begun: Collection[Version] = ()
     ) -> Generator[Version, list[Advisory], dict[Version, str]]:
         """The versions inside the cool-down that fix a published vulnerability.
 
@@ -513,13 +517,17 @@ class Walk:
 
         It also passes once only. When the mirror serves any file of a version, what it
         took then is the release as far as this mirror goes, and whatever is added to the
-        version afterwards waits, even inside those first hours.
+        version afterwards waits, even inside those first hours. `begun` names the versions
+        the mirror serves a file of, whether or not the page still lists that file: were
+        it left to the page, taking every file of a version down would make the version
+        look new, and the next file put under it would pass as its release.
 
         Pre-releases stay out of it on both sides. An advisory against 6.1a1 that ends
         with 6.1 would otherwise let the whole new 6.1 through, when the fix that people
         on 6.0 are waiting for is the next 6.0 release.
         """
-        p, released, begun = self.projects[key], _released(page), _begun(page, held)
+        p, released = self.projects[key], _released(page)
+        begun = {*begun, *_begun(page, held)}
         # Every usable file counts here, before a source archive is weighed against the
         # wheels: one that came with the release passes while a wheel added later waits.
         waiting = sorted(

@@ -363,6 +363,28 @@ def test_a_security_fix_is_taken_at_once_and_said_to_be_one(tmp_path):
     assert said["Waiting for the cool-down"] == []
 
 
+def test_a_fix_the_mirror_took_does_not_pass_again_when_its_files_are_taken_down(tmp_path):
+    """Taking every file of a version down must not make the version new to the mirror."""
+    cfg, index = config(tmp_path, '"lib"', ADVISORIES + WEEK), pypi()
+    index.advisories["lib", "1.0"] = [{"id": "GHSA-aaaa", "fixed_in": ["1.1"]}]
+    sync(cfg, index)
+    assert named("lib", "1.1") in listed(cfg, "lib")
+    del index.projects["lib"][named("lib", "1.1")]
+    other = "lib-1.1-1-py3-none-any.whl"  # the version again, under a name not used before
+    index.add("lib", (other, wheel("lib", "1.1", pad=64)[1]))
+    index.uploaded[other] = ago(0.01)
+    stale(cfg)
+    index.log.clear()
+    _, outcome = sync(cfg, index, now=NOW + timedelta(hours=1))
+    assert set(listed(cfg, "lib")) == {named("lib", "1.0"), named("lib", "1.1")}
+    assert outcome.downloaded == 0 and not any("/pypi/" in line for line in index.log)
+    # A mirror that never had the version cannot know, and takes it for the release.
+    (tmp_path / "fresh").mkdir()
+    fresh = config(tmp_path / "fresh", '"lib"', ADVISORIES + WEEK)
+    sync(fresh, index, now=NOW + timedelta(hours=1))
+    assert other in listed(fresh, "lib")
+
+
 def test_security_fixes_can_be_made_to_wait_like_everything_else(tmp_path):
     cfg, index = config(tmp_path, '"lib"', ADVISORIES + WEEK + "security-fixes = false\n"), pypi()
     index.advisories["lib", "1.0"] = [{"id": "GHSA-aaaa", "fixed_in": ["1.1"]}]

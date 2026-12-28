@@ -124,6 +124,7 @@ class Mirror:
             return
         page = pages.parse(reply.body, reply.content_type, reply.url, q.key.name)
         held: frozenset[str] = frozenset()
+        begun: frozenset[Version] = frozenset()
         fixes: dict[Version, str] = {}
         if self.walk.cooldown.wait(q.key):
             # What the mirror serves has been through the cool-down, or was mirrored before
@@ -137,12 +138,15 @@ class Mirror:
                 for f in page.files
                 if f.filename in served and f.hashes.get("sha256") in (None, served[f.filename])
             )
+            # Every version the mirror serves a file of, going by the mirror's own pages:
+            # the index may have taken those files down since.
+            begun = frozenset(v for n in served if (v := file_version(File(n, ""))) is not None)
             if self.walk.cooldown.security_fixes and upstream.advisories:
-                fixes = await self._security_fixes(q.key, page, held)
-        self.walk.feed_page(q.key, page, held, fixes)
+                fixes = await self._security_fixes(q.key, page, held, begun)
+        self.walk.feed_page(q.key, page, held, fixes, begun)
 
     async def _security_fixes(
-        self, key: Key, page: pages.Page, held: frozenset[str]
+        self, key: Key, page: pages.Page, held: frozenset[str], begun: frozenset[Version]
     ) -> dict[Version, str]:
         """Ask the index about the versions `Walk.security_fixes` wants to know about.
 
@@ -150,7 +154,7 @@ class Mirror:
         and the next sync asks again.
         """
         base = self.walk.upstreams[key.upstream].advisories
-        asking = self.walk.security_fixes(key, page, held)
+        asking = self.walk.security_fixes(key, page, held, begun)
         try:
             version = next(asking)
             while True:
