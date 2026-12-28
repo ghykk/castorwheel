@@ -188,6 +188,28 @@ def _parse_html(text: str, base: str) -> Page:
     return Page("", files)
 
 
+def named(page: bytes) -> set[str]:
+    """Where a JSON project page sends a client: each file's address, with its hash.
+
+    They are written as `render` writes the links of the HTML page beside it, so `linked`
+    gives the same of that page. A page that is not in the form `render` gives raises
+    ValueError, KeyError or TypeError.
+    """
+    return {f"{e['url']}#sha256={e['hashes']['sha256']}" for e in json.loads(page)["files"]}
+
+
+def linked(page: bytes) -> set[str]:
+    """Where an HTML project page sends a client: the address of each of its links."""
+    parser = _Links()
+    parser.feed(page.decode("utf-8", "replace"))
+    return {a["href"] or "" for a in parser.links}
+
+
+def filename(address: str) -> str:
+    """The name of the file at an address that `named` or `linked` gave."""
+    return unquote(address.partition("#")[0].rsplit("/", 1)[-1])
+
+
 def to_entry(f: File, url: str) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "filename": f.filename,

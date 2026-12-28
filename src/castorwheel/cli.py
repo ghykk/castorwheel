@@ -232,12 +232,20 @@ def verify(
             out.line(f"{link} is missing, so nothing is published from this directory")
             problems += 1
 
+        def checked(store: Store) -> tuple[int, list[str]]:
+            count, bad = store.check(hashes=hashes)
+            # An index that lost its pages is not to be mended by a sync, which is what
+            # comes to mind: the problem is given with the way back that `prune` gives.
+            lost = store.unpublished()
+            way = _without_a_list(config, store.upstream, "Then run `castorwheel verify` again")
+            return count, [f"{b}. {way}" if b == lost else b for b in bad]
+
         async def once(stores: dict[str, Store]) -> tuple[Checked, bool]:
             # The files and what a client can install are checked in one generation. Files
             # of one beside the dependencies of the next can pass where both of them fail.
             files = {}
             for u in config.upstreams:
-                files[u.name] = await asyncio.to_thread(stores[u.name].check, hashes=hashes)
+                files[u.name] = await asyncio.to_thread(checked, stores[u.name])
             results = await resolve(config, stores, versions=every_version) if with_uv else []
             # what would make the command fail, so with --strict a skipped case as well
             faulty = any(bad for _, bad in files.values()) or any(
@@ -327,16 +335,20 @@ async def pruning(config: Config, out: Out, delete: bool, limit: int) -> int:
     return 0
 
 
-def _without_a_list(config: Config, upstream: str) -> str:
+def _without_a_list(
+    config: Config,
+    upstream: str,
+    look: str = "Then run `castorwheel prune` without --delete and read what it lists",
+) -> str:
     """What to do about an index that holds files and has no list of projects.
 
     A sync is not the way back for an index that served packages. It keeps the releases an
     index served by reading the pages that are there, so with the pages gone, a release
     that has since left the upstream index is not listed again, and its files then count
-    as unlisted. The sync also writes the list, so `prune` would no longer refuse.
+    as unlisted. The sync also writes the list, so `prune` would no longer refuse and
+    `verify` would pass. `look` is what to run once the pages are back.
     """
     restore = "restore its pages from a complete copy of this generation"
-    look = "Then run `castorwheel prune` without --delete and read what it lists"
     if upstream not in {u.name for u in config.upstreams}:
         return (
             f"{upstream} is not in the configuration, so no sync writes its pages: "
