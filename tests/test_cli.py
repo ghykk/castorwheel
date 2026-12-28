@@ -1044,6 +1044,63 @@ def test_two_pages_that_send_a_client_to_different_files_of_one_name_disagree(
     assert candidates == []
 
 
+APART = {
+    "python in json": "the Python that {name} requires",
+    "python in html": "the Python that {name} requires",
+    "withdrawn": "whether {name} is withdrawn",
+    "metadata": "the metadata of {name}",
+}
+
+
+@pytest.mark.parametrize("differs", APART)
+def test_two_pages_that_say_different_things_of_one_file_disagree(run, monkeypatch, differs):
+    """The pages can send a client to the same file and still not say the same of it. Which
+    Python a file requires decides whether `prune` takes it for one that no target can
+    install, and it reads that from the JSON page alone. A copy that brought only the HTML
+    page up to date would have it remove a wheel that the HTML page gives to a client."""
+    assert run("sync").exit_code == 0
+    project = run.mirror / "current/pypi/simple/app"
+    name = "app-2.0-py3-none-any.whl"
+    data = json.loads((project / "index.json").read_bytes())
+    (entry,) = (e for e in data["files"] if e["filename"] == name)
+    text = (project / "index.html").read_text()
+    link = f'#sha256={entry["hashes"]["sha256"]}"'
+    assert text.count(link) == 1 and "data-requires-python" not in text
+    if differs == "python in json":  # 3.12 and 3.13 are the targets, so nothing installs it
+        entry["requires-python"] = ">=3.14"
+    elif differs == "python in html":
+        text = text.replace(link, f'{link} data-requires-python="&gt;=3.14"')
+    elif differs == "withdrawn":
+        entry["yanked"] = "it does not start"
+    else:  # under both of the names that the HTML page gives it
+        was = "sha256=" + entry["core-metadata"]["sha256"]
+        assert text.count(f'metadata="{was}"') == 2
+        text = text.replace(f'metadata="{was}"', 'metadata="sha256=' + "0" * 64 + '"')
+    put(project / "index.json", json.dumps(data).encode())
+    put(project / "index.html", text.encode())
+    files = {p for p in (run.mirror / "pypi/files").rglob("*") if p.is_file()}
+    candidates = []
+    monkeypatch.setattr(prune_module, "discard", candidates.extend)
+    checked = run("verify")
+    preview = run("prune")
+    removal = run("prune", "--delete")
+    assert all(p.is_file() for p in files)
+    assert (checked.exit_code, preview.exit_code, removal.exit_code, candidates) == (
+        1,
+        1,
+        1,
+        [],
+    ), (checked.stdout, removal.stdout, [p.name for p in candidates])
+    said = "pypi/simple/app/index.html and index.json disagree about "
+    said += APART[differs].format(name=name)
+    assert said in checked.stdout and checked.stdout.count("disagree") == 1
+    for refused in (preview, removal):
+        assert said in " ".join(refused.stderr.split())
+        assert "pages of pypi are damaged" in refused.stderr
+    # refused before anything was changed: the pages still list the file
+    assert [p.name for p in (run.mirror / "generations").iterdir()] == ["000001"]
+
+
 @pytest.mark.parametrize("wrong", ["filename", "hash"])
 def test_a_page_whose_name_or_hash_for_a_file_is_not_that_of_its_address_is_refused(
     run, monkeypatch, wrong
