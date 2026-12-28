@@ -12,8 +12,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from fake import Index, wheel
-from test_mirror import config, pypi, sync
+from fake import Index, sdist, wheel
+from test_mirror import config, listed, pypi, sync
 from typer.testing import CliRunner
 
 from castorwheel import cli, targets, verify
@@ -1279,3 +1279,31 @@ def test_with_strict_a_skipped_case_from_a_generation_that_was_replaced_is_check
     during = check()
     assert (cfg.mirror / "generations/000001").is_dir()  # still whole, and still not accepted
     assert during.exit_code == 0 and "0 failed, 0 skipped" in during.stdout, during.stdout
+
+
+@needs_uv
+@pytest.mark.parametrize("sdists", ["missing", "always"])
+def test_a_source_archive_is_mirrored_where_the_only_wheel_is_withdrawn(tmp_path, sdists):
+    """Issue 30. `app` alone is met by the archive, and `app==1.0` still by the wheel."""
+    cfg = config(tmp_path, '"app"')
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]), sdists=sdists)
+    index = Index("pypi.test")
+    binary = wheel("app", "1.0")
+    source = sdist(
+        "app",
+        "1.0",
+        {
+            "PKG-INFO": "Metadata-Version: 2.3\nName: app\nVersion: 1.0\n",
+            "pyproject.toml": (
+                "[build-system]\nrequires = []\n"
+                '[project]\nname = "app"\nversion = "1.0"\ndependencies = []\n'
+            ),
+        },
+    )
+    index.add("app", binary, source)
+    index.yanked.add(binary[0])
+    mirror, done = sync(cfg, index)
+    assert not done.failed and not mirror.walk.gaps()
+    assert set(listed(cfg, "app")) == {binary[0], source[0]}
+    assert uv_itself(cfg, tmp_path, "app==1.0")
+    assert uv_itself(cfg, tmp_path, "app")

@@ -19,7 +19,7 @@ from packaging.version import Version
 from castorwheel.dists import Info
 from castorwheel.pages import File, Page
 from castorwheel.targets import Platform, Target, build, supported
-from castorwheel.walk import Key, Upstream, Walk, WantPage, accepts, builds, fits
+from castorwheel.walk import Key, Upstream, Walk, WantPage, accepts, builds, fits, select
 
 LINUX = build(["3.12", "3.13"], ["ubuntu-24.04-x86_64"])
 
@@ -356,6 +356,29 @@ def test_source_archive_is_kept_only_when_a_target_has_no_wheel():
     assert kept(partial, "hatchling") == ["1"]
     assert kept(complete, "hatchling") is None
     assert kept(run(["lib"], {**index, "lib": both}, build_tools=False), "hatchling") is None
+
+
+def test_a_withdrawn_wheel_does_not_stand_in_for_a_source_archive():
+    """Issue 30. A client passes a withdrawn wheel over unless its very version is asked
+    for, so a target with no other wheel still needs the archive."""
+    old, new, archive = (
+        "lib-1-cp312-cp312-manylinux_2_28_x86_64.whl",
+        "lib-1-cp313-cp313-manylinux_2_28_x86_64.whl",
+        "lib-1.tar.gz",
+    )
+
+    def chosen(withdrawn, sdists="missing"):
+        files = [File(n, f"https://f/{n}", yanked=n in withdrawn) for n in (old, new, archive)]
+        found = select(Page("lib", files), LINUX, sdists)
+        return [f.filename for f in found[Version("1")]]
+
+    assert chosen([]) == [old, new]
+    assert chosen([new]) == [old, new, archive]  # the wheel stays, for whoever pins 1
+    assert chosen([old, new]) == [old, new, archive]
+    assert chosen([new], "never") == [old, new]
+    # A withdrawn archive is read by a pin alone, and that pin has the withdrawn wheel.
+    assert chosen([new, archive]) == [old, new]
+    assert chosen([archive]) == [old, new]
 
 
 def test_names_owned_by_an_index_are_only_ever_served_from_it():

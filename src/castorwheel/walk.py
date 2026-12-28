@@ -313,6 +313,12 @@ def select(page: Page, targets: list[Target], sdists: str) -> dict[Version, list
 
     `sdists` is "always", "never" or "missing": keep a source archive only when some target
     that could use the version has no wheel for it.
+
+    A withdrawn wheel is no wheel in that sense. A client reads it only for a requirement
+    that names its very version, so for every other requirement the target is left with
+    the source archive, and that is kept. The withdrawn wheel is kept too, for the
+    requirement that does name the version. A source archive that is itself withdrawn
+    serves that requirement alone, and so is only needed where there is no wheel at all.
     """
     groups: dict[Version, list[tuple[File, frozenset[Target]]]] = {}
     for f in page.files:
@@ -322,10 +328,13 @@ def select(page: Page, targets: list[Target], sdists: str) -> dict[Version, list
     out = {}
     for version, files in groups.items():
         covered = frozenset[Target]().union(*(m for f, m in files if f.is_wheel))
+        standing = frozenset[Target]().union(*(m for f, m in files if f.is_wheel and not f.yanked))
         keep = [
             f
             for f, m in files
-            if f.is_wheel or sdists == "always" or (sdists == "missing" and m - covered)
+            if f.is_wheel
+            or sdists == "always"
+            or (sdists == "missing" and m - (covered if f.yanked else standing))
         ]
         if keep:
             out[version] = sorted(keep, key=lambda f: f.filename)

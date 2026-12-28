@@ -121,9 +121,13 @@ def test_upstream_changes_arrive_and_withdrawn_files_stay(tmp_path):
         os.utime(p, (0, 0))
     _, report = sync(cfg, index)
     files = listed(cfg, "lib")
-    assert set(files) == {f"lib-{v}-py3-none-any.whl" for v in ("2.0", "3.0", "4.0")}
+    # With its wheel withdrawn, 3.0 is left to its source archive, which now comes too.
+    assert set(files) == {
+        *(f"lib-{v}-py3-none-any.whl" for v in ("2.0", "3.0", "4.0")),
+        "lib-3.0.tar.gz",
+    }
     assert files["lib-3.0-py3-none-any.whl"]["yanked"] is True
-    assert report.downloaded == 1 and report.withdrawn == ["pypi/lib: lib-2.0-py3-none-any.whl"]
+    assert report.downloaded == 2 and report.withdrawn == ["pypi/lib: lib-2.0-py3-none-any.whl"]
 
 
 def test_the_mirror_grows_when_packages_are_added_and_keeps_what_it_had(tmp_path):
@@ -861,10 +865,10 @@ def test_pages_are_valid_for_both_kinds_of_client(tmp_path):
     data = json.loads((simple / "lib" / "index.json").read_text())
     assert data["meta"]["api-version"] == "1.4" and data["versions"] == ["2.0", "3.0"]
     text = (simple / "lib" / "index.html").read_text()
-    assert (
-        text.count("<a ") == 2
+    assert (  # two wheels, and the source archive that stands in for the withdrawn one
+        text.count("<a ") == 3
         and text.count("data-yanked") == 1
-        and text.count("#sha256=") == 2
+        and text.count("#sha256=") == 3
         and text.count("data-core-metadata") == 2
     )
     assert [p["name"] for p in json.loads((simple / "index.json").read_text())["projects"]] == [
