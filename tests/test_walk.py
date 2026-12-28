@@ -334,6 +334,23 @@ def test_requirements_are_held_together_only_on_the_patch_releases_they_share():
     ]
 
 
+def test_patch_releases_that_nothing_is_configured_for_take_what_a_dependency_needs():
+    """Review of #37. `lib==2` is for releases before 3.13.2. Later ones are free, and are
+    not a reason to start from the oldest version there is."""
+    pin = "lib==2; python_full_version < '3.13.2'"
+    index = {"lib": {"1": Info(), "2": Info(), "3": Info()}, "a": {"1": Info(["lib<2"])}}
+    walk = run([pin], index)
+    assert kept(walk, "lib") == ["2", "3"] and not walk.gaps()
+    walk = run([pin, "a"], index)
+    assert kept(walk, "lib") == ["1", "2", "3"] and not walk.gaps()
+    # Python 3.12 is held to the pin on every patch release, and has no part in the rest.
+    old, new = (f"lib-1-cp{v}-cp{v}-manylinux_2_28_x86_64.whl" for v in ("312", "313"))
+    walk = run([pin, "a"], index | {"lib": {old: Info(), new: Info(), "2": Info()}})
+    assert [f.filename for f in walk.projects[Key("pypi", "lib")].kept[Version("1")]] == [new]
+    # A target with no requirement at all is as it was: open, and mirrored from the oldest.
+    assert kept(run(["lib>=2; python_version < '3.13'"], index), "lib") == ["1", "2", "3"]
+
+
 def test_minimums_apply_to_packages_that_are_not_named():
     walk = run(
         ["a"],

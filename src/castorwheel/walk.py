@@ -171,7 +171,10 @@ class Project:
     key: Key
     hard: SpecifierSet  # the configured minimum: for every target
     # What is configured, where it applies: a version must meet one of a target's limits.
-    limits: dict[Target, list[SpecifierSet]] = field(default_factory=dict)
+    # Each limit has the versions it names, by `limits_on`. A target in `open` has patch
+    # releases as well that nothing is configured for, and those take any version.
+    limits: dict[Target, dict[SpecifierSet, frozenset[Version]]] = field(default_factory=dict)
+    open: set[Target] = field(default_factory=set)
     extras: set[str] = field(default_factory=set)
     all_extras: bool = False
     named: bool = False
@@ -226,20 +229,20 @@ def wanted_on(r: Requirement, target: Target) -> bool:
     return bool(together([r], target))
 
 
-def together(requirements: Iterable[Requirement], target: Target) -> list[list[Requirement]]:
-    """The requirements for one package that one client on a target has to meet at once,
-    for each kind of client there is.
+def clients(
+    requirements: Iterable[Requirement], target: Target
+) -> list[tuple[int, list[Requirement]]]:
+    """The kinds of client a target has, told apart by which of these requirements, all
+    for one package, apply to them: (the first patch release of that kind, the requirements).
 
     Clients on a target differ in the patch release of their Python, and a marker that
-    compares python_full_version applies to some of them only. `lib==1` for releases
-    before 3.13.2 and `lib==2` from then on are never asked of the same client, so holding
-    them together would report a conflict that no client meets. Each set of requirements
-    that some patch release has applying is given once, in the order of the releases.
-    Releases to which none applies give nothing.
+    compares python_full_version applies to some of them only. Each set of requirements
+    that some patch release has applying is given once, in the order of the releases. One
+    of the sets can be the empty one, for the releases to which none applies.
     """
     requirements = list(requirements)
     patches = {p for r in requirements if r.marker for p in target.patches(str(r.marker))}
-    found: dict[tuple[int, ...], list[Requirement]] = {}
+    found: dict[tuple[int, ...], tuple[int, list[Requirement]]] = {}
     for patch in sorted(patches or {0}):
         environment = {**target.environment(patch), "extra": ""}
         applying = tuple(
@@ -247,9 +250,23 @@ def together(requirements: Iterable[Requirement], target: Target) -> list[list[R
             for i, r in enumerate(requirements)
             if r.marker is None or r.marker.evaluate(environment)
         )
-        if applying and applying not in found:
-            found[applying] = [requirements[i] for i in applying]
+        if applying not in found:
+            found[applying] = patch, [requirements[i] for i in applying]
     return list(found.values())
+
+
+def together(
+    requirements: Iterable[Requirement], target: Target
+) -> list[tuple[int, list[Requirement]]]:
+    """The requirements for one package that one client on a target has to meet at once,
+    for each kind of client that has any to meet: `clients`, without those that have none.
+
+    `lib==1` for releases before 3.13.2 and `lib==2` from then on are never asked of the
+    same client, so holding them together would report a conflict that no client meets.
+    The patch release given with each set is one on which exactly that set applies, and so
+    one that a check of the set can be made on.
+    """
+    return [(patch, applying) for patch, applying in clients(requirements, target) if applying]
 
 
 def combined(requirements: Iterable[Requirement]) -> SpecifierSet:
@@ -258,6 +275,27 @@ def combined(requirements: Iterable[Requirement]) -> SpecifierSet:
     for r in requirements:
         limit &= r.specifier
     return limit
+
+
+def pinned(spec: SpecifierSet) -> Version | None:
+    """The one version a requirement names, for which a client reads a withdrawn file.
+
+    PEP 592 lets a client do so for a requirement that pins one version, with `==` and no
+    wildcard, or with `===`. uv does when that is the whole of the requirement: for
+    `radio==1.0`, and not for `radio==1.0,>=0.5`, `radio==1.*` or `radio>=1.0,<=1.0`. It
+    reads withdrawn files of that very version only: `radio==1.0` accepts 1.0+cu1 where
+    that stands, and not where it is withdrawn.
+    """
+    specifiers = list(spec)
+    if len(specifiers) != 1:
+        return None
+    (only,) = specifiers
+    if only.operator not in ("==", "===") or only.version.endswith(".*"):
+        return None
+    try:
+        return Version(only.version)
+    except InvalidVersion:  # `===` can name what is not a version
+        return None
 
 
 def builds(upstreams: Iterable[Upstream], asking: str) -> list[tuple[str, ...]]:
@@ -300,18 +338,24 @@ def builds(upstreams: Iterable[Upstream], asking: str) -> list[tuple[str, ...]]:
     return sorted(grow(first, rest, []))
 
 
-def limits_on(requirements: Iterable[Requirement], target: Target) -> list[SpecifierSet]:
+def limits_on(
+    requirements: Iterable[Requirement], target: Target
+) -> dict[SpecifierSet, frozenset[Version]]:
     """What the configured requirements for one package ask of it on one target.
 
     Those that apply to the same client must all hold for it, and `together` says which
     those are. Each such set comes to one limit here, and a version is open to the target
     when it meets any of them. Empty when no requirement applies. Planning keeps to these
     limits and verification checks the same sets, so the two cannot come to differ.
+
+    With each limit come the versions that its requirements name, by `pinned`: a client
+    with that limit reads a withdrawn file of those versions, and of no other.
     """
-    limits: list[SpecifierSet] = []
-    for applying in together(requirements, target):
-        if (limit := combined(applying)) not in limits:
-            limits.append(limit)
+    limits: dict[SpecifierSet, frozenset[Version]] = {}
+    for _, applying in together(requirements, target):
+        names = frozenset(v for r in applying if (v := pinned(r.specifier)) is not None)
+        limit = combined(applying)
+        limits[limit] = limits.get(limit, frozenset()) | names
     return limits
 
 
@@ -430,7 +474,7 @@ class Walk:
         self.projects: dict[Key, Project] = {}
         self.unmet: dict[tuple[Key, str], str] = {}
         # (project, requirement, who asks and why it waits) where a configured requirement
-        # is met on some targets and only waiting for the cool-down on others: see `_stall`.
+        # is only waiting for the cool-down, on all of its targets or on some: see `_stall`.
         self.stalled: list[tuple[Key, str, str]] = []
         self.incomplete: list[tuple[Key, str]] = []
         self.unreadable: list[tuple[Key, str, str]] = []
@@ -466,6 +510,8 @@ class Walk:
             for t in targets:
                 if limits := limits_on(requirements, t):
                     p.limits[t] = limits
+                    if any(not applying for _, applying in clients(requirements, t)):
+                        p.open.add(t)
 
     # -------------------------------------------------------------- the caller's side
     def questions(self) -> Iterator[WantPage | WantInfo]:
@@ -526,23 +572,43 @@ class Walk:
         for version in unopened:
             p.opens[version] = self._opens(key, usable.get(version, []), held)
         if p.named and p.available:
-            self._keep_from(p, next(iter(p.available)), "the configuration")
+            # From the oldest version the configuration asks for, or that a target it says
+            # nothing about can take. A version that is only there for the patch releases
+            # a marker leaves out is not where to start: it is left to whatever requirement
+            # comes for it, which lowers the start like any other. Otherwise one line for
+            # some patch releases would bring a package's whole history.
+            unlimited = [t for t in self.targets if t not in p.limits]
+            asked_for = [
+                v
+                for v, files in p.available.items()
+                if any(accepts(limit, v) for limits in p.limits.values() for limit in limits)
+                or any(fits(f, unlimited) for f in files)
+            ]
+            self._keep_from(p, (asked_for or list(p.available))[0], "the configuration")
         # What the configuration asks for and no version meets is said, and the rest goes on.
         # That is a PyTorch build that has no torchaudio yet, or two requirements that apply
         # to the same target and contradict each other.
-        asked: dict[str, list[Target]] = {}
+        asked: dict[str, tuple[list[Target], set[Version]]] = {}
         for t, limits in p.limits.items():
-            for limit in limits:
-                asked.setdefault(str(limit & p.hard), []).append(t)
-        for text, wanting in asked.items():
+            for limit, names in limits.items():
+                wanting, named = asked.setdefault(str(limit & p.hard), ([], set()))
+                wanting.append(t)
+                named.update(names)
+        for text, (wanting, named) in asked.items():
             limit = SpecifierSet(text)
-            accepted = [v for v in p.available if accepts(limit, v)]
-            if not accepted:
+            # A withdrawn file serves the requirement that names its version, and no other.
+            served = {
+                t
+                for v, files in p.available.items()
+                if accepts(limit, v)
+                for f in files
+                if not f.yanked or v in named
+                for t in fits(f, wanting)
+            }
+            behind = [t for t in wanting if t not in served]
+            waiting = self._stall(p, limit, named, behind, usable, waits, held) if waits else False
+            if not waiting and not any(accepts(limit, v) for v in p.available):
                 self.unmet[key, text] = self._configured(wanting)
-            elif waits:
-                served = {t for v in accepted for f in p.available[v] for t in fits(f, wanting)}
-                behind = [t for t in wanting if t not in served]
-                self._stall(p, limit, behind, usable, waits, held)
         for spec in list(p.specs):
             self._consider(p, spec)
 
@@ -555,20 +621,23 @@ class Walk:
         self,
         p: Project,
         limit: SpecifierSet,
+        named: Collection[Version],
         behind: list[Target],
         usable: dict[Version, list[File]],
         waits: Collection[str],
         held: Collection[str],
-    ) -> None:
-        """Note the targets a configured requirement is not met on yet, though it is on
-        others, because every file they could install is inside the cool-down.
+    ) -> bool:
+        """Note the targets a configured requirement is not met on yet because every file
+        they could install is inside the cool-down. Says whether there are any.
 
-        A release rarely arrives whole: the wheel for the newest Python can come weeks
-        after the rest. The version is then mirrored, for the targets that have a file,
-        and a requirement for it looks met when a client on another target finds nothing.
-        Each such target is said, with the first of the waiting versions that gets a file
-        it can install, and the day that is. A source archive counts, as it stands in
-        from the day it is through.
+        Each target is looked at by itself. A release rarely arrives whole: the wheel for
+        the newest Python can come weeks after the rest, and the version is then mirrored
+        for the targets that have a file while a client on another finds nothing. Even a
+        release that is waiting as a whole is through on a different day for each target
+        when its wheels were uploaded days apart. So each target is said with the first of
+        the waiting versions to get a file it can install, and the day that is. A source
+        archive counts, as it stands in from the day it is through. A withdrawn file
+        counts only where the requirement names its version, as it does for `served`.
 
         A target for which nothing is waiting either is not said here. No wait brings it
         anything, which is for `unavailable` to say.
@@ -577,17 +646,21 @@ class Walk:
         for t in behind:
             opens = {}
             for version, files in usable.items():
-                mine = [f for f in files if f.filename in waits and fits(f, [t])]
+                mine = [
+                    f
+                    for f in files
+                    if f.filename in waits and (not f.yanked or version in named) and fits(f, [t])
+                ]
                 if mine and accepts(limit, version):
                     opens[version] = self._opens(p.key, mine, held)
             if opens:
                 first = min(opens, key=lambda v: (opens[v] is None, opens[v], v))
                 late.setdefault((first, opens[first]), []).append(t)
         for (version, due), targets in late.items():
-            why = f"{self._configured(targets)}. {version} would do, and its files for there "
-            why += "are inside their cool-down"
+            why = f"{self._configured(targets)}. {version} would do, and is inside its cool-down"
             why += f" until {due:%Y-%m-%d}" if due else ", with no upload time to go by"
             self.stalled.append((p.key, str(limit), why))
+        return bool(late)
 
     def feed_info(self, key: Key, filename: str, info: Info) -> None:
         self._unanswered -= 1
@@ -726,14 +799,17 @@ class Walk:
     def _allowed(self, p: Project, version: Version, files: list[File]) -> list[File]:
         """The files of a version that the configuration leaves open to some target.
 
-        A target the configuration says nothing about for this package is open to any version.
+        A target the configuration says nothing about for this package is open to any
+        version, and so is one with patch releases that it says nothing about.
         """
         if not p.limits:
             return files
         free = [
             t
             for t in self.targets
-            if t not in p.limits or any(accepts(limit, version) for limit in p.limits[t])
+            if t not in p.limits
+            or t in p.open
+            or any(accepts(limit, version) for limit in p.limits[t])
         ]
         if len(free) == len(self.targets):
             return files
@@ -890,8 +966,8 @@ class Walk:
         """Requirements of mirrored versions that nothing in the mirror satisfies.
 
         Where a version that is only waiting for its cool-down would do, that is said, as
-        such a gap closes by itself. So is a configured requirement that is met for some
-        of its targets while the files for others are still waiting.
+        such a gap closes by itself. For a configured requirement it is said target by
+        target, as each can be through on a day of its own: see `_stall`.
         """
         out = []
         for (key, spec), text in self.unmet.items():

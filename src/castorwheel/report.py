@@ -213,7 +213,7 @@ def _grouped(cases: list[tuple[Case, str]]) -> list[str]:
     """One line per requirement and reason, naming the targets it applies to."""
     groups: dict[tuple[str, str, str], list[str]] = {}
     for c, why in cases:
-        groups.setdefault((c.upstream, c.requirement, why), []).append(str(c.target))
+        groups.setdefault((c.upstream, c.requirement, why), []).append(c.where)
     return [
         f"{upstream}: {requirement} for {', '.join(targets)}: {why}"
         for (upstream, requirement, why), targets in groups.items()

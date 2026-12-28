@@ -645,11 +645,11 @@ def test_a_requirement_that_names_the_version_reads_a_withdrawn_wheel_for_a_newe
     }
 
 
-def uv_itself(cfg, tmp_path, *lines):
+def uv_itself(cfg, tmp_path, *lines, python="3.13"):
     """Whether uv resolves these lines from the mirror, asked about glibc 2.40 on Python 3.13."""
     index = (Store(cfg.mirror, "pypi").live / "simple").resolve().as_uri()
     options = ["-q", "--offline", "--no-config", "--no-header", "--no-python-downloads"]
-    target = ["--python-version", "3.13", "--python-platform", "x86_64-manylinux_2_40"]
+    target = ["--python-version", python, "--python-platform", "x86_64-manylinux_2_40"]
     asked = subprocess.run(
         ["uv", "pip", "compile", "-", *options, *target, "--default-index", index],
         input="\n".join(lines),
@@ -1363,3 +1363,78 @@ def test_requirements_that_share_some_patch_releases_are_checked_as_one_as_well(
     said = {c.requirement: c.problem for c in asyncio.run(resolve(cfg))}
     assert len(said) == 3 and [r for r, problem in said.items() if problem] == ["app<2,>=2"]
     assert verify.TOGETHER in said["app<2,>=2"]
+
+
+def one_python_on_linux(tmp_path, *requirements):
+    cfg = config(tmp_path, ", ".join(f'"{r}"' for r in requirements))
+    return replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+
+
+@needs_uv
+@pytest.mark.parametrize("beside", [[], ["app==99; python_full_version >= '3.13.5'"]])
+def test_what_upstream_lacks_for_one_patch_release_excuses_nothing_on_another(tmp_path, beside):
+    """Review of #37. Nothing has `app==99`, and that is skipped. It is asked of 3.13.5 and
+    later, so it does not excuse the two requirements that contradict each other on 3.13.2."""
+    clash = [
+        "app<2; python_full_version < '3.13.3'",
+        "app>=2; python_full_version >= '3.13.2' and python_full_version < '3.13.5'",
+    ]
+    cfg = one_python_on_linux(tmp_path, *clash, *beside)
+    index = Index("pypi.test")
+    index.add("app", wheel("app", "1"), wheel("app", "2"))
+    _, done = sync(cfg, index)
+    assert not done.failed and len(listed(cfg, "app")) == 2
+    assert not uv_itself(cfg, tmp_path, *clash, *beside, python="3.13.2")
+    found = asyncio.run(resolve(cfg))
+    assert [c.requirement for c in found if c.problem] == ["app<2,>=2"]
+    assert verify.TOGETHER in next(c.problem for c in found if c.problem)
+    assert [c.requirement for c in found if c.skipped] == beside
+    assert next(c.patch for c in found if c.problem) == 2  # where the two meet
+
+
+@needs_uv
+@pytest.mark.parametrize("fault", ["dependency", "requires-python", "transitive"])
+def test_a_requirement_for_one_patch_release_is_resolved_for_that_release(tmp_path, fault):
+    """Review of #37. uv is asked about 3.13.2, where the requirement applies, and not
+    about 3.13.0: what a dependency's marker or a Requires-Python says there is what counts."""
+    written = "app; python_full_version == '3.13.2'"
+    cfg = one_python_on_linux(tmp_path, written)
+    index = Index("pypi.test")
+    if fault == "dependency":  # on 3.13.2 alone, `plug` comes too and wants another `lib`
+        index.add("app", wheel("app", "1", ["lib==1", "plug; python_full_version == '3.13.2'"]))
+        index.add("lib", wheel("lib", "1"), wheel("lib", "2"))
+        index.add("plug", wheel("plug", "1", ["lib==2"]))
+    elif fault == "requires-python":
+        index.add("app", wheel("app", "1", python=">=3.13.2"))
+    else:
+        index.add("app", wheel("app", "1", ["lib>=1"]))
+        index.add("lib", wheel("lib", "1", python=">=3.13.2"))
+    mirror, done = sync(cfg, index)
+    assert not done.failed and not mirror.walk.gaps()
+    resolves = uv_itself(cfg, tmp_path, written, python="3.13.2")
+    assert resolves == (fault != "dependency")
+    (case,) = asyncio.run(resolve(cfg))
+    assert case.patch == 2 and not case.skipped
+    assert case.where == "python 3.13.2 on manylinux_2_40_x86_64"
+    assert bool(case.problem) == (not resolves), case.problem
+
+
+def test_a_pin_for_some_patch_releases_leaves_the_others_to_a_dependency(tmp_path):
+    """Review of #37. On 3.13.2 and later nothing is configured for `app`, so what `client`
+    needs of it there is mirrored, and no check is made of a requirement nobody wrote."""
+    cfg = one_python_on_linux(
+        tmp_path,
+        "app==1; python_full_version < '3.13.2'",
+        "client; python_full_version >= '3.13.2'",
+    )
+    index = Index("pypi.test")
+    index.add("app", wheel("app", "0.5"), wheel("app", "1"), wheel("app", "2"))
+    index.add("client", wheel("client", "1", ["app==2"]))
+    mirror, done = sync(cfg, index)
+    assert not done.failed and not mirror.walk.gaps()
+    # from what the configuration asks for upwards: not everything the free releases allow
+    assert sorted(listed(cfg, "app")) == ["app-1-py3-none-any.whl", "app-2-py3-none-any.whl"]
+    assert sorted((c.requirement, c.patch) for c in cases(cfg)) == [
+        ("app==1; python_full_version < '3.13.2'", 0),
+        ("client; python_full_version >= '3.13.2'", 2),
+    ]

@@ -628,7 +628,7 @@ def two_pythons(tmp_path, ages, now=NOW):
 
 OLD, NEW = "cp312-cp312-win_amd64", "cp313-cp313-win_amd64"
 ON_313 = "pypi/app==1.0, needed by the configuration for python 3.13 on windows-amd64. "
-ON_313 += "1.0 would do, and its files for there are inside their cool-down"
+ON_313 += "1.0 would do, and is inside its cool-down"
 
 
 def test_a_target_whose_only_wheel_is_waiting_is_a_gap_though_another_target_is_served(tmp_path):
@@ -665,6 +665,39 @@ def test_a_target_upstream_has_nothing_for_is_not_said_to_be_waiting(tmp_path):
         "pypi/app==1.0, needed by the configuration. "
         "1.0 would do, and is inside its cool-down until 2027-01-02"
     ]
+
+
+def test_each_target_has_its_own_day_when_the_whole_release_is_waiting(tmp_path):
+    """Review of #37. Nothing is through yet, and the two wheels are through on different days."""
+    _, gaps = two_pythons(tmp_path, {OLD: 5, NEW: 2})
+    assert gaps == [
+        "pypi/app==1.0, needed by the configuration for python 3.12 on windows-amd64. "
+        "1.0 would do, and is inside its cool-down until 2026-12-30",
+        f"{ON_313} until 2027-01-02",
+    ]
+
+
+def test_a_withdrawn_wheel_does_not_serve_a_target_whose_source_archive_is_waiting(tmp_path):
+    """Review of #37. `app` is not met by a withdrawn wheel, so its target is waiting for
+    the archive. `app==1.0` names the version, reads the wheel, and waits for nothing."""
+
+    def gaps(packages, where):
+        (tmp_path / where).mkdir()
+        cfg = config(tmp_path / where, packages, WEEK)
+        cfg = replace(cfg, targets=targets.build(["3.13"], ["windows-amd64"]))
+        index = Index("pypi.test")
+        gone, source = wheel("app", "1.0"), sdist("app", "1.0", {"PKG-INFO": ""})
+        index.add("app", gone, source)
+        index.yanked.add(gone[0])
+        aged(index, {gone[0]: 30, source[0]: 2})
+        mirror, _ = sync(cfg, index)
+        return report.notes(mirror.walk)["Requirements nothing in the mirror can satisfy"]
+
+    assert gaps('"app"', "any") == [
+        "pypi/app, needed by the configuration. "
+        "1.0 would do, and is inside its cool-down until 2027-01-02"
+    ]
+    assert gaps('"app==1.0"', "pinned") == []
 
 
 def test_a_long_history_with_no_upload_times_is_read_in_one_pass(monkeypatch):
