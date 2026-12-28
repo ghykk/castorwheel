@@ -1508,6 +1508,55 @@ def test_a_source_archive_is_mirrored_for_the_patch_releases_its_wheel_leaves_ou
 
 
 @needs_uv
+def test_a_version_is_checked_on_a_patch_release_that_can_install_it(tmp_path):
+    """Review of #37. `app` 2 is for 3.13.1 to 3.13.3, so its extra and the version itself
+    are checked there and not on 3.13.0, where a client is served `app` 1."""
+    bound = ">=3.13.1,<3.13.4"
+    index = Index("pypi.test")
+    newer = wheel("app", "2", ["speed; extra == 'fast'"], extras=["fast"], python=bound)
+    index.add("app", wheel("app", "1"), newer)
+    index.add("speed", wheel("speed", "1"))
+    cfg = one_python_on_linux(tmp_path, "app")
+    _, done = sync(cfg, index)
+    assert not done.failed
+    assert sorted((c.requirement, c.patch) for c in cases(cfg, versions=True)) == [
+        ("app", 0),
+        ("app==1", 0),
+        ("app==2", 1),
+        ("app[fast]==2", 1),
+    ]
+    found = asyncio.run(resolve(cfg, versions=True))
+    assert [c.problem or c.skipped for c in found] == [None] * 4
+    # A requirement for releases the version leaves out has no use for that version.
+    late = "app; python_full_version >= '3.13.4'"
+    cfg = one_python_on_linux(tmp_path, late)
+    assert sorted((c.requirement, c.patch) for c in cases(cfg, versions=True)) == [
+        (late, 4),
+        ("app==1", 4),
+    ]
+
+
+@needs_uv
+def test_a_requirement_is_checked_on_a_patch_release_that_can_install_what_is_mirrored(tmp_path):
+    """Review of #37. All there is of `app` is for 3.13.1 to 3.13.3. The target has it, as
+    some release can install it, and the check is made on one of those."""
+    index = Index("pypi.test")
+    index.add("app", wheel("app", "2", python=">=3.13.1,<3.13.4"))
+    for written in (["app"], ["app>=1", "app<3"], ["app; python_full_version >= '3.13.3'"]):
+        cfg = one_python_on_linux(tmp_path, *written)
+        _, done = sync(cfg, index)
+        assert not done.failed
+        found = asyncio.run(resolve(cfg))
+        assert [c.problem or c.skipped for c in found] == [None] * len(found)
+        assert {c.patch for c in found} == {3 if "3.13.3" in written[0] else 1}
+        assert len(found) == (3 if len(written) == 2 else 1)  # each, and the two as one
+    # Nothing of it is for the releases this one applies to.
+    cfg = one_python_on_linux(tmp_path, "app; python_full_version >= '3.13.4'")
+    (case,) = asyncio.run(resolve(cfg))
+    assert case.problem == NOTHING and case.patch == 4
+
+
+@needs_uv
 @pytest.mark.parametrize("asked", [None, "lib", "lib<3", "lib>=1"])
 def test_a_dependency_finds_a_wheel_for_the_python_the_configuration_leaves_open(tmp_path, asked):
     """Review of #37. `lib` is configured for 3.12 alone and its newest wheel is for 3.12
