@@ -1044,6 +1044,84 @@ def test_two_pages_that_send_a_client_to_different_files_of_one_name_disagree(
     assert candidates == []
 
 
+@pytest.mark.parametrize("wrong", ["filename", "hash"])
+def test_a_page_whose_name_or_hash_for_a_file_is_not_that_of_its_address_is_refused(
+    run, monkeypatch, wrong
+):
+    """A client and `verify` follow the address. `prune` keeps the file that the name and
+    the hash say, which is another one once they do not belong to the address, and the
+    file a client is sent to would go as one that no page lists."""
+    assert run("sync").exit_code == 0
+    project = run.mirror / "current/pypi/simple/app"
+    name = "app-2.0-py3-none-any.whl"
+    data = json.loads((project / "index.json").read_bytes())
+    (entry,) = (e for e in data["files"] if e["filename"] == name)
+    sha = entry["hashes"]["sha256"]
+    text = (project / "index.html").read_text()
+    assert entry["url"].endswith(f"/{sha}/{name}") and f"/{sha}/{name}#sha256={sha}" in text
+    if wrong == "filename":  # one character of it, and the HTML page is as it was
+        entry["filename"] = name.replace("2.0", "2.1")
+    else:  # in both pages alike, so that they agree with each other
+        entry["hashes"]["sha256"] = "0" * 64
+        put(project / "index.html", text.replace(f"#sha256={sha}", "#sha256=" + "0" * 64).encode())
+    put(project / "index.json", json.dumps(data).encode())
+    files = {p for p in (run.mirror / "pypi/files").rglob("*") if p.is_file()}
+    candidates = []
+    monkeypatch.setattr(prune_module, "discard", candidates.extend)
+    checked = run("verify")
+    preview = run("prune")
+    removal = run("prune", "--delete")
+    assert all(p.is_file() for p in files)
+    assert (checked.exit_code, preview.exit_code, removal.exit_code, candidates) == (
+        1,
+        1,
+        1,
+        [],
+    ), (checked.stdout, [p.name for p in candidates])
+    said = f"pypi/simple/app/index.json gives {entry['filename']} an address that is not where"
+    assert said in checked.stdout and "pypi: 4 files checked, 1 problems" in checked.stdout
+    for refused in (preview, removal):
+        assert said in " ".join(refused.stderr.split())
+        assert "pages of pypi are damaged" in refused.stderr
+    assert [p.name for p in (run.mirror / "generations").iterdir()] == ["000001"]
+
+
+@pytest.mark.parametrize(
+    "page",
+    ["{}", '{"files":null}', "{", '{"files":[{"filename":"app-2.0-py3-none-any.whl"}]}'],
+    ids=["no files", "files that are no list", "cut short", "an entry cut short"],
+)
+@pytest.mark.parametrize("flags", [(), ("--hashes", "--resolve")])
+def test_verify_names_a_page_that_cannot_be_read_whatever_else_it_was_asked_to_check(
+    run, page, flags
+):
+    """What a client can install is read from the same pages. It is not looked into once
+    one of them cannot be read, since that would end in an error that names no page."""
+    assert run("sync").exit_code == 0
+    put(run.mirror / "current/pypi/simple/app/index.json", page.encode())
+    result = run("verify", *flags)
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), result.exception
+    assert "pypi: 2 files checked, 1 problems" in result.stdout
+    assert "pypi/simple/app/index.json does not hold a list of files" in result.stdout
+    unresolved = "What a client can install was not checked" in result.stdout
+    assert unresolved == bool(flags) and " checks, " not in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_the_pages_of_projects_are_read_where_the_list_of_projects_cannot_be(run):
+    """A list of projects that is damaged leaves the pages that are there to go by, and
+    one of those that cannot be read is named beside it, not left to end the check."""
+    assert run("sync").exit_code == 0
+    simple = run.mirror / "current/pypi/simple"
+    put(simple / "index.json", b"{")
+    put(simple / "app/index.json", b"{")
+    result = run("verify", "--hashes", "--resolve")
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), result.exception
+    assert "pypi: 2 files checked, 2 problems" in result.stdout
+    assert "pypi/simple/index.json does not hold a list of projects" in result.stdout
+    assert "pypi/simple/app/index.json does not hold a list of files" in result.stdout
+
+
 def test_a_project_page_that_cannot_be_read_is_named_and_nothing_is_pruned_by_it(run):
     assert run("sync").exit_code == 0
     project = run.mirror / "current/pypi/simple/app"
