@@ -224,6 +224,33 @@ def test_pre_releases_neither_pass_nor_are_measured_against():
     assert found == {"2.0": "CVE-2026-1 in 1.5"}
 
 
+def test_a_file_added_to_a_fix_after_its_release_waits_like_any_new_file():
+    """An advisory vouches for the release it names, not for what is uploaded under it later."""
+    sdist_, wheel_ = "lib-1.1.tar.gz", "lib-1.1-py3-none-any.whl"
+    late = "lib-1.1-cp313-cp313-manylinux_2_17_x86_64.whl"
+    known = {"1.0": [advisory("1.1")]}
+    # Five hours after the first file is still the release. A day after is not.
+    ages = {"1.0": 400, sdist_: 3, wheel_: 3 - 5 / 24, late: 2}
+    assert fixes(ages, known) == ({"1.1": "CVE-2026-1 in 1.0"}, ["1.0"])
+    walk = Walk(
+        LINUX,
+        [Upstream("pypi", "https://p/", ("lib",))],
+        cooldown=Cooldown(7),
+        now=NOW,
+        sdists="always",
+    )
+    key = Key("pypi", "lib")
+    for q in walk.questions():
+        walk.feed_page(q.key, page("lib", ages), fixes={Version("1.1"): "CVE-2026-1 in 1.0"})
+        break
+    p = walk.projects[key]
+    assert [f.filename for f in p.available[Version("1.1")]] == [wheel_, sdist_]
+    assert [f.filename for f in p.cooling[Version("1.1")]] == [late]
+    # Long after the release nothing is even asked: the version has no file of it waiting.
+    assert fixes({"1.0": 400, sdist_: 60, wheel_: 60, late: 1}, known) == ({}, [])
+    assert fixes({"1.0": 400, sdist_: 60, wheel_: 60, late: None}, known) == ({}, [])
+
+
 def test_an_ordinary_release_is_asked_about_and_waits():
     found, asked = fixes({"1.0": 400, "1.1": 2}, {"1.0": [advisory("0.9")]})
     assert found == {} and asked == ["1.0"]

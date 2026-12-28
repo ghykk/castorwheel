@@ -53,6 +53,13 @@ from castorwheel.dists import Info
 from castorwheel.pages import Advisory, File, Page
 from castorwheel.targets import Target
 
+# A version that passes its cool-down as a security fix does so with the files of its release:
+# those uploaded within this long of its first one. Of 493 releases of 20 much used packages,
+# 440 were complete inside it. What comes later is mostly a wheel for a newer Python, added
+# weeks on. Without this bound, whoever can upload to a package could add a file to any
+# version an advisory once named, and have it taken at once.
+RELEASE = timedelta(hours=6)
+
 EXTRA = re.compile(r"""extra\s*==\s*["']([^"']+)["']|["']([^"']+)["']\s*==\s*extra""")
 
 
@@ -92,6 +99,22 @@ class Cooldown:
     def wait(self, key: Key) -> timedelta:
         days = self.packages.get(key.name, self.upstreams.get(key.upstream, self.days))
         return timedelta(days=days)
+
+
+def _released(page: Page) -> dict[Version, datetime | None]:
+    """When each version on a page got its first file. None where no file of it has a time."""
+    out: dict[Version, datetime | None] = {}
+    for f in page.files:
+        if (version := file_version(f)) is not None:
+            at, first = uploaded(f), out.get(version)
+            out[version] = at if first is None or (at is not None and at < first) else first
+    return out
+
+
+def _of_release(f: File, released: datetime | None) -> bool:
+    """Whether a file came with its version's release, and was not added to it afterwards."""
+    at = uploaded(f)
+    return at is not None and released is not None and at - released <= RELEASE
 
 
 def uploaded(f: File) -> datetime | None:
@@ -400,16 +423,18 @@ class Walk:
         # The page as it would be with the newest files not there yet. Choosing among what
         # is left, and not leaving files out of a choice made among all, lets a source
         # archive stand in for a wheel that is still too new.
-        everything = page
-        ready = [
-            f for f in page.files if file_version(f) in p.fixes or not self._too_new(key, f, held)
-        ]
-        if len(ready) < len(page.files):
+        everything, released = page, _released(page)
+        waits = {
+            f.filename
+            for f in page.files
+            if self._too_new(key, f, held)
+            and not ((version := file_version(f)) in p.fixes and _of_release(f, released[version]))
+        }
+        if waits:
             for version, files in self._open(p, page).items():
-                if version not in p.fixes and (
-                    new := [f for f in files if self._too_new(key, f, held)]
-                ):
+                if new := [f for f in files if f.filename in waits]:
                     p.cooling[version] = new
+            ready = [f for f in page.files if f.filename not in waits]
             page = Page(page.name, ready, page.status)
         for version, files in self._open(p, page).items():
             p.available[version] = files
@@ -468,15 +493,23 @@ class Walk:
         so does one whose advisory has not been published yet. Versions are taken oldest
         first, so one that passes is then what the next is measured against.
 
+        What passes is the release as it was made: the files uploaded within `RELEASE` of
+        the version's first. A file added to the version later waits like any new file, or
+        an advisory from years ago would vouch for whatever is uploaded under its version
+        today. So a version is only asked about while a file of its release is waiting.
+
         Pre-releases stay out of it on both sides. An advisory against 6.1a1 that ends
         with 6.1 would otherwise let the whole new 6.1 through, when the fix that people
         on 6.0 are waiting for is the next 6.0 release.
         """
-        p = self.projects[key]
+        p, released = self.projects[key], _released(page)
         waiting = sorted(
             version
             for version, files in self._open(p, page).items()
-            if not version.is_prerelease and any(self._too_new(key, f, held) for f in files)
+            if not version.is_prerelease
+            and any(
+                self._too_new(key, f, held) and _of_release(f, released[version]) for f in files
+            )
         )
         settled = {
             version
