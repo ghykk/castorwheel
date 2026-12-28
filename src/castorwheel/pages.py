@@ -188,14 +188,34 @@ def _parse_html(text: str, base: str) -> Page:
     return Page("", files)
 
 
-def named(page: bytes) -> set[str]:
-    """Where a JSON project page sends a client: each file's address, with its hash.
+def files(page: bytes) -> list[dict[str, Any]]:
+    """The entries of a JSON project page, each of them whole.
 
-    They are written as `render` writes the links of the HTML page beside it, so `linked`
-    gives the same of that page. A page that is not in the form `render` gives raises
-    ValueError, KeyError or TypeError.
+    Whatever reads an entry goes by its having all that `to_entry` gives it. A page that is
+    not in that form raises ValueError, KeyError or TypeError here, where the page can
+    still be named, and not wherever one of its entries is first read.
     """
-    return {f"{e['url']}#sha256={e['hashes']['sha256']}" for e in json.loads(page)["files"]}
+    found = json.loads(page)["files"]
+    for e in found:
+        meta = e["core-metadata"]
+        whole = (
+            all(isinstance(e[key], str) for key in ("filename", "url"))
+            and isinstance(e["hashes"]["sha256"], str)
+            and {"size", "yanked"} <= e.keys()
+            and (not meta or isinstance(meta["sha256"], str))
+        )
+        if not whole:
+            raise ValueError("an entry is not in the form of a file")
+    return list(found)
+
+
+def address(entry: dict[str, Any]) -> str:
+    """Where an entry sends a client: its file's address, with its hash.
+
+    It is what `render` writes as the link of the HTML page beside it, so `linked` gives
+    the same for that page.
+    """
+    return f"{entry['url']}#sha256={entry['hashes']['sha256']}"
 
 
 def linked(page: bytes) -> set[str]:
@@ -206,7 +226,7 @@ def linked(page: bytes) -> set[str]:
 
 
 def filename(address: str) -> str:
-    """The name of the file at an address that `named` or `linked` gave."""
+    """The name of the file at an address that `address` or `linked` gave."""
     return unquote(address.partition("#")[0].rsplit("/", 1)[-1])
 
 
@@ -254,7 +274,7 @@ def render(
             attrs += (
                 f' data-yanked="{html.escape(e["yanked"] if isinstance(e["yanked"], str) else "")}"'
             )
-        link = f"{e['url']}#sha256={e['hashes']['sha256']}"
+        link = address(e)
         rows.append(f'<a href="{html.escape(link)}"{attrs}>{html.escape(e["filename"])}</a><br/>')
     head = f'<meta name="pypi:repository-version" content="{API_VERSION}">'
     if status and status.get("status"):

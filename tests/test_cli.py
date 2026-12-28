@@ -1122,6 +1122,15 @@ def test_the_pages_of_projects_are_read_where_the_list_of_projects_cannot_be(run
     assert "pypi/simple/app/index.json does not hold a list of files" in result.stdout
 
 
+def test_a_list_of_projects_that_is_not_text_is_a_problem_like_any_other(run):
+    assert run("sync").exit_code == 0
+    put(run.mirror / "current/pypi/simple/index.html", b"\xff\xfe\x00 not a page")
+    result = run("verify")
+    assert result.exit_code == 1 and "pypi: 4 files checked, 2 problems" in result.stdout
+    assert "pypi/simple/index.html and index.json disagree about app" in result.stdout
+    assert "pypi/simple/index.html and index.json disagree about lib" in result.stdout
+
+
 def test_a_project_page_that_cannot_be_read_is_named_and_nothing_is_pruned_by_it(run):
     assert run("sync").exit_code == 0
     project = run.mirror / "current/pypi/simple/app"

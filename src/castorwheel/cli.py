@@ -26,11 +26,21 @@ from castorwheel.config import Config, ConfigError, load
 from castorwheel.net import FetchError, Net
 from castorwheel.output import LOG, SYSLOG_SOCKET, Out, setup_logging
 from castorwheel.pages import PageError
-from castorwheel.store import CURRENT, Abandoned, NoList, Store, locked, unusable, writing
+from castorwheel.store import (
+    CURRENT,
+    Abandoned,
+    NoList,
+    Store,
+    Unread,
+    locked,
+    unusable,
+    writing,
+)
 from castorwheel.sync import Mirror
 from castorwheel.verify import Case, resolve, steady
 
-Checked = tuple[dict[str, tuple[int, list[str]]], list[Case]]  # each index's files, the cases
+# each index's files, and the cases, or None where what a client can install was not looked into
+Checked = tuple[dict[str, tuple[int, list[str]]], list[Case] | None]
 EXPECTED = (
     ConfigError,
     FetchError,
@@ -246,10 +256,16 @@ def verify(
             files = {}
             for u in config.upstreams:
                 files[u.name] = await asyncio.to_thread(checked, stores[u.name])
-            results = await resolve(config, stores, versions=every_version) if with_uv else []
+            # What a client can install is read from the pages one by one, and would end at
+            # one that cannot be read, in an error that names no page. The page is named
+            # among the files' problems, which is the thing to show.
+            unread = any(isinstance(b, Unread) for _, bad in files.values() for b in bad)
+            results = None
+            if with_uv and not unread:
+                results = await resolve(config, stores, versions=every_version)
             # what would make the command fail, so with --strict a skipped case as well
             faulty = any(bad for _, bad in files.values()) or any(
-                c.problem or (strict and c.skipped) for c in results
+                c.problem or (strict and c.skipped) for c in results or []
             )
             return (files, results), faulty
 
@@ -257,9 +273,14 @@ def verify(
         for name, (count, bad) in files.items():
             report.show_files(out, name, count, bad, limit)
             problems += len(bad)
-        if with_uv:
+        if results is not None:
             report.show_resolution(out, results, limit)
             problems += sum(1 for c in results if c.problem or (strict and c.skipped))
+        elif with_uv:
+            out.line(
+                "What a client can install was not checked: that is read from the same "
+                "pages, and one of them cannot be read"
+            )
         return 1 if problems else 0
 
     _run(ctx, work, lock=False)
