@@ -11,7 +11,7 @@ from castorwheel.output import Out
 from castorwheel.pages import File
 from castorwheel.sync import Report
 from castorwheel.verify import Case
-from castorwheel.walk import Key, Walk, WantInfo, file_version
+from castorwheel.walk import Key, Walk, WantInfo, file_version, uploaded
 
 SHORT = 25  # entries of a list shown unless everything is asked for
 
@@ -50,8 +50,34 @@ def _section(out: Out, title: str, lines: list[str], limit: int, style: str = "b
             out.line(f"  ... and {len(lines) - limit} more, listed in full by --all")
 
 
+def _waiting(walk: Walk) -> tuple[list[str], list[str], list[str]]:
+    """What the cool-down did: versions let through as fixes, versions waiting, files undated.
+
+    A version below where the package starts was never going to be mirrored, so its wait
+    is nobody's concern and it is left out.
+    """
+    fixes, waiting, undated = [], [], []
+    for p in sorted(walk.projects.values(), key=lambda p: str(p.key)):
+        for version, what in sorted(p.fixes.items()):
+            if version in p.kept:
+                fixes.append(f"{p.key} {version}: fixes {what}")
+        blind = 0
+        for version, files in sorted(p.cooling.items()):
+            if p.floor is not None and version < p.floor:
+                continue
+            if (due := walk.due(p.key, files)) is None:
+                blind += sum(uploaded(f) is None for f in files)
+                continue
+            count = f"{len(files)} file{'s' if len(files) != 1 else ''}"
+            waiting.append(f"{p.key} {version}: {count}, until {due:%Y-%m-%d %H:%M} UTC")
+        if blind:
+            undated.append(f"{p.key}: {blind} file{'s' if blind != 1 else ''}")
+    return fixes, waiting, undated
+
+
 def notes(walk: Walk) -> dict[str, list[str]]:
     """Things a person should look at, by heading."""
+    fixes, waiting, undated = _waiting(walk)
     # A source archive's silence only matters when no wheel of the same version speaks for it.
     silent: dict[str, list[str]] = {}
     for key, filename in walk.incomplete:
@@ -77,6 +103,10 @@ def notes(walk: Walk) -> dict[str, list[str]]:
         "Configured requirements whose marker applies to no target, so nothing is mirrored": [
             f"{upstream}: {text}" for upstream, text in walk.idle
         ],
+        "Taken inside the cool-down, because they fix a published vulnerability": fixes,
+        "Waiting for the cool-down": waiting,
+        "Waiting because the index gives no upload time. To take them, set cooldown-days = 0 "
+        "for the index": undated,
     }
 
 

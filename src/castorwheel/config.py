@@ -9,13 +9,14 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from castorwheel.targets import Target, build
-from castorwheel.walk import Upstream
+from castorwheel.walk import Cooldown, Upstream
 
 
 class ConfigError(ValueError):
@@ -36,6 +37,7 @@ class Config:
     downloads: int = 4
     contact: str = ""
     keep_generations: int = 2
+    cooldown: Cooldown = field(default_factory=Cooldown)
 
 
 def _take(table: Any, where: str, known: set[str]) -> dict[str, Any]:
@@ -62,13 +64,65 @@ def _string(table: dict[str, Any], key: str, where: str, example: str, default: 
     return value
 
 
+def _days(table: dict[str, Any], key: str, where: str) -> float | None:
+    """A cool-down in days: a number, nought or more. None when the setting is not there."""
+    if key not in table:
+        return None
+    value = table[key]
+    if type(value) not in (int, float) or not 0 <= value <= 3650:
+        raise ConfigError(
+            f"{where} {key} must be a number of days, nought or more, such as {key} = 7"
+        )
+    return float(value)
+
+
+def _advisories(table: dict[str, Any], where: str, url: str) -> str:
+    """Where an index is asked which vulnerabilities a version has.
+
+    PyPI answers that itself, so for PyPI nothing needs to be set. No other index is asked
+    unless an address is given for it: the question carries the package's name, and a name
+    from a private index is not PyPI's to learn.
+    """
+    if "advisories" not in table:
+        on_pypi = urlsplit(url).hostname == "pypi.org"
+        return "https://pypi.org/pypi/" if on_pypi else ""
+    value = table["advisories"]
+    if not isinstance(value, str) or (value and not value.startswith(("https://", "http://"))):
+        raise ConfigError(
+            f'{where} advisories must be an address such as "https://pypi.org/pypi/", '
+            'or "" to ask nothing'
+        )
+    return value.rstrip("/") + "/" if value else ""
+
+
+def _cooldown(table: Any, upstreams: dict[str, float]) -> Cooldown:
+    _take(table, "[cooldown]", {"days", "security-fixes", "packages"})
+    fixes = table.get("security-fixes", True)
+    if not isinstance(fixes, bool):
+        raise ConfigError("[cooldown] security-fixes is true or false")
+    packages = table.get("packages", {})
+    if not isinstance(packages, dict):
+        raise ConfigError(
+            "[cooldown.packages] takes a number of days for each package, such as numpy = 0"
+        )
+    return Cooldown(
+        _days(table, "days", "[cooldown]") or 0.0,
+        upstreams,
+        {
+            canonicalize_name(name): _days(packages, name, "[cooldown.packages]") or 0.0
+            for name in packages
+        },
+        fixes,
+    )
+
+
 PYTORCH_URL = "https://download.pytorch.org/whl/{build}/"
 PYTORCH_OWNS = ["torch", "torchvision", "torchaudio"]
 
 
-def _pytorch(table: dict[str, Any]) -> list[Upstream]:
+def _pytorch(table: dict[str, Any], waits: dict[str, float]) -> list[Upstream]:
     """One upstream for each CUDA version listed, so that a client can never mix the builds up."""
-    _take(table, "[pytorch]", {"cuda", "packages", "owns", "url"})
+    _take(table, "[pytorch]", {"cuda", "packages", "owns", "url", "cooldown-days", "advisories"})
     cuda = table.get("cuda", [])
     if not isinstance(cuda, list) or not all(
         isinstance(v, str) and re.fullmatch(r"\d+\.\d+", v) for v in cuda
@@ -83,8 +137,17 @@ def _pytorch(table: dict[str, Any]) -> list[Upstream]:
     listed = _strings(table, "owns", "[pytorch]", '["torch"]') if "owns" in table else PYTORCH_OWNS
     owns = frozenset(map(canonicalize_name, listed))
     builds = ["cu" + v.replace(".", "") for v in cuda]
+    advisories = _advisories(table, "[pytorch]", url)
+    if (days := _days(table, "cooldown-days", "[pytorch]")) is not None:
+        waits.update({f"pytorch-{b}": days for b in builds})
     return [
-        Upstream(f"pytorch-{b}", url.replace("{build}", b).rstrip("/") + "/", packages, owns)
+        Upstream(
+            f"pytorch-{b}",
+            url.replace("{build}", b).rstrip("/") + "/",
+            packages,
+            owns,
+            advisories,
+        )
         for b in builds
     ]
 
@@ -106,6 +169,7 @@ def load(path: Path) -> Config:
             "upstream",
             "pytorch",
             "keep-generations",
+            "cooldown",
         },
     )
     here = path.parent
@@ -138,18 +202,24 @@ def load(path: Path) -> Config:
     listed = data.get("upstream", {})
     if not isinstance(listed, dict):
         raise ConfigError("[upstream] must hold one table for each index, such as [upstream.pypi]")
+    waits: dict[str, float] = {}  # an index with a cool-down of its own
     for name, u in listed.items():
         where = f"[upstream.{name}]"
-        _take(u, where, {"url", "packages", "owns"})
+        _take(u, where, {"url", "packages", "owns", "cooldown-days", "advisories"})
+        url = _string(u, "url", where, '"https://pypi.org/simple/"').rstrip("/") + "/"
+        if (days := _days(u, "cooldown-days", where)) is not None:
+            waits[name] = days
         upstreams.append(
             Upstream(
                 name,
-                _string(u, "url", where, '"https://pypi.org/simple/"').rstrip("/") + "/",
+                url,
                 tuple(_strings(u, "packages", where, '["flask>=3"]')),
                 frozenset(map(canonicalize_name, _strings(u, "owns", where, '["torch"]'))),
+                _advisories(u, where, url),
             )
         )
-    upstreams += _pytorch(data.get("pytorch", {}))
+    upstreams += _pytorch(data.get("pytorch", {}), waits)
+    cooldown = _cooldown(data.get("cooldown", {}), waits)
     if len({u.name for u in upstreams}) != len(upstreams):
         raise ConfigError("[pytorch] and an [upstream.*] entry produce the same index name")
     try:
@@ -210,4 +280,5 @@ def load(path: Path) -> Config:
         downloads,
         contact,
         keep,
+        cooldown,
     )

@@ -16,7 +16,10 @@ import threading
 import zlib
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
+
+from packaging.version import InvalidVersion, Version
 
 from castorwheel import dists, pages
 from castorwheel.config import Config
@@ -55,6 +58,13 @@ class Report:
     generation: str | None = None  # the generation in use afterwards
 
 
+def _version(text: str) -> Version | None:
+    try:
+        return Version(text)
+    except (InvalidVersion, TypeError):
+        return None
+
+
 def _moves(project: str, index: str, owners: list[str], ready: bool) -> str:
     """One line on a project that an index serves and no longer owns."""
     now = ", ".join(owners)
@@ -64,12 +74,13 @@ def _moves(project: str, index: str, owners: list[str], ready: bool) -> str:
 
 
 class Mirror:
-    def __init__(self, config: Config, net: Net) -> None:
+    def __init__(self, config: Config, net: Net, now: datetime | None = None) -> None:
         self.config, self.net = config, net
         self.stores = {u.name: Store(config.mirror, u.name) for u in config.upstreams}
         self._listed: dict[Key, dict[str, str]] = {}  # what a project's page already serves
         self._busy: dict[str, asyncio.Lock] = {}  # one worker per file address
         self._writer = False
+        self._fixes: dict[str, dict[str, list[str]]] = {}  # `Store.fixes` of each index, once read
         # Files whose requirements no request could bring back. What they need was not
         # followed, so the walk is not known to be whole, and they cannot be published.
         self._unread: dict[tuple[Key, str], str] = {}
@@ -80,6 +91,8 @@ class Mirror:
             build_tools=config.build_tools,
             minimums=config.minimums,
             skip_extras=config.skip_extras,
+            cooldown=config.cooldown,
+            now=now,
         )
 
     # ---------------------------------------------------------------- finding out what to mirror
@@ -114,11 +127,67 @@ class Mirror:
     async def _page(self, q: WantPage) -> None:
         upstream = self.walk.upstreams[q.key.upstream]
         reply = await self.net.page(f"{upstream.url}{q.key.name}/", pages.ACCEPT)
-        found = reply.status == 200
-        self.walk.feed_page(
-            q.key,
-            pages.parse(reply.body, reply.content_type, reply.url, q.key.name) if found else None,
-        )
+        if reply.status != 200:
+            self.walk.feed_page(q.key, None)
+            return
+        page = pages.parse(reply.body, reply.content_type, reply.url, q.key.name)
+        held: frozenset[str] = frozenset()
+        begun: frozenset[Version] = frozenset()
+        fixes: dict[Version, str] = {}
+        if self.walk.cooldown.wait(q.key):
+            # What the mirror serves has been through the cool-down, or was mirrored before
+            # there was one, and a sync never takes anything back. That is said of the
+            # content and not of the name: where an index puts another file under a name
+            # the mirror serves, the new one is a new upload, and waits while the old stays.
+            entries = await asyncio.to_thread(self.stores[q.key.upstream].entries, q.key.name)
+            served = {e["filename"]: e["hashes"]["sha256"] for e in entries}
+            held = frozenset(
+                f.filename
+                for f in page.files
+                if f.filename in served and f.hashes.get("sha256") in (None, served[f.filename])
+            )
+            # Every version the mirror serves a file of, going by the mirror's own pages:
+            # the index may have taken those files down since. And every version it took as
+            # a security fix, going by its record: a prune may have removed those files.
+            if q.key.upstream not in self._fixes:
+                store = self.stores[q.key.upstream]
+                self._fixes[q.key.upstream] = await asyncio.to_thread(store.fixes)
+            begun = frozenset(
+                v
+                for v in (
+                    *(file_version(File(n, "")) for n in served),
+                    *(_version(text) for text in self._fixes[q.key.upstream].get(q.key.name, [])),
+                )
+                if v is not None
+            )
+            if self.walk.cooldown.security_fixes and upstream.advisories:
+                fixes = await self._security_fixes(q.key, page, held, begun)
+        self.walk.feed_page(q.key, page, held, fixes, begun)
+
+    async def _security_fixes(
+        self, key: Key, page: pages.Page, held: frozenset[str], begun: frozenset[Version]
+    ) -> dict[Version, str]:
+        """Ask the index about the versions `Walk.security_fixes` wants to know about.
+
+        An answer that cannot be had lets nothing through: the version waits like any other,
+        and the next sync asks again.
+        """
+        base = self.walk.upstreams[key.upstream].advisories
+        asking = self.walk.security_fixes(key, page, held, begun)
+        try:
+            version = next(asking)
+            while True:
+                url = f"{base}{key.name}/{version}/json"
+                try:
+                    reply = await self.net.page(url, "application/json")
+                    known = pages.parse_advisories(reply.body) if reply.status == 200 else []
+                except FetchError as e:
+                    LOG.warning("%s. No version of %s skips its cool-down for now", e, key)
+                    known = []
+                version = asking.send(known)
+        except StopIteration as done:
+            fixes: dict[Version, str] = done.value
+            return fixes
 
     def _one(self, f: File) -> asyncio.Lock:
         """Held while a file's download is fetched and used.
@@ -423,11 +492,15 @@ class Mirror:
         """
         moved = set() if moved is None else moved
         listed: dict[str, list[str]] = {name: [] for name in self.stores}
+        fixes = {name: store.fixes() for name, store in self.stores.items()}
         for p in self.walk.projects.values():
-            kept = [f for files in p.kept.values() for f in files]
-            made = self._page_for(
-                p.key, [f for f in kept if (p.key, f.filename) not in lost], withdrawn
-            )
+            kept = [
+                f for files in p.kept.values() for f in files if (p.key, f.filename) not in lost
+            ]
+            made = self._page_for(p.key, kept, withdrawn)
+            if taken := {str(v) for v in map(file_version, kept) if v in p.fixes}:
+                known = fixes[p.key.upstream].get(p.key.name, [])
+                fixes[p.key.upstream][p.key.name] = sorted(taken.union(known))
             if made is None:  # nothing new to say: what is served now, if anything, stays
                 made = self.stores[p.key.upstream].page(p.key.name)
             if made is not None:
@@ -466,6 +539,9 @@ class Mirror:
             yield f"{name}/simple/index.html", root[1]
             found = json.dumps(unavailable[name], indent=1, sort_keys=True).encode() + b"\n"
             yield f"{name}/unavailable.json", found
+            if fixes[name]:  # only ever added to: a version passes its cool-down once
+                record = json.dumps(fixes[name], indent=1, sort_keys=True).encode() + b"\n"
+                yield f"{name}/fixes.json", record
         for name in gone:  # an index taken out of the configuration: lock files still name it
             yield from carried(self.config.mirror, name)
 

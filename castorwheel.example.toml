@@ -31,6 +31,21 @@ platforms = [
     "ubuntu-24.04-aarch64",
 ]
 
+# Cool-down against supply-chain attacks: a file is mirrored only once it has been on its index
+# for this many days, so that a release someone slipped into a package can be noticed and taken
+# down before it crosses over. Nought, or no [cooldown] at all, takes everything at once.
+# `plan` and `sync` list what is waiting and until when.
+[cooldown]
+days = 7
+# A version that fixes a published vulnerability in the version before it does not wait. PyPI is
+# asked which vulnerabilities that earlier version has, and the new one passes only if an
+# advisory names it as the fix. `plan` and `sync` list each one with its CVE.
+security-fixes = true
+
+# Days for single packages, in place of the general ones: your own, or one you cannot wait for.
+[cooldown.packages]
+# my-own-package = 0
+
 # Hard lower limits for packages that are not named below. `plan` shows which requirement set each
 # package's lowest version, and how much each package costs, so this is where to cut a large mirror down.
 # They matter most for a PyTorch mirror, where numpy, scipy and cmake alone come to 29 GB.
@@ -58,6 +73,7 @@ packages = [
     "flask>=3",
     "httpx>=0.27",
 ]
+# cooldown-days = 3     # a cool-down for this index alone, in place of the general one
 
 # PyTorch, one index for each CUDA version listed: pytorch-cu134, pytorch-cu135, and so on.
 # In December 2026 the newest release, 2.16.0, is built for CUDA 13.2, 13.4 and 13.5. PyPI's own torch
@@ -69,6 +85,7 @@ packages = [
 [pytorch]
 cuda = ["13.4", "13.5"]
 packages = ["torch>=2.16", "torchvision>=0.29.2", "torchaudio>=2.11.1"]     # versions that belong together
+# cooldown-days = 0     # PyTorch's pages give upload times for these three, so the cool-down applies here too
 
 # Any other index, including PyTorch's CPU builds, is written out in full:
 # [upstream.pytorch-cpu]

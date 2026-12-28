@@ -24,12 +24,18 @@ A requirement named in the configuration limits the package only on the targets 
 applies to. `lib<2; python_version < "3.13"` beside `lib>=2; python_version >= "3.13"` asks
 for old versions on one Python and new ones on the other, and the files of both are kept. Two
 requirements that apply to the same target must both hold there.
+
+With a cool-down, a file counts only once it has been on its index for the time set, as if
+the page were read that much earlier. Three things pass sooner: a file the mirror already
+serves, a version that fixes a published vulnerability in the version before it, and a
+package or an index given a shorter time of its own.
 """
 
 import re
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 
 from packaging.requirements import InvalidRequirement, Requirement
@@ -44,8 +50,15 @@ from packaging.utils import (
 from packaging.version import InvalidVersion, Version
 
 from castorwheel.dists import Info
-from castorwheel.pages import File, Page
+from castorwheel.pages import Advisory, File, Page
 from castorwheel.targets import Target
+
+# A version that passes its cool-down as a security fix does so with the files of its release:
+# those uploaded within this long of its first one. Of 493 releases of 20 much used packages,
+# 440 were complete inside it. What comes later is mostly a wheel for a newer Python, added
+# weeks on. Without this bound, whoever can upload to a package could add a file to any
+# version an advisory once named, and have it taken at once.
+RELEASE = timedelta(hours=6)
 
 EXTRA = re.compile(r"""extra\s*==\s*["']([^"']+)["']|["']([^"']+)["']\s*==\s*extra""")
 
@@ -56,6 +69,9 @@ class Upstream:
     url: str
     packages: tuple[str, ...] = ()
     owns: frozenset[str] = frozenset()  # names served from here and nowhere else
+    # Where this index answers "which vulnerabilities does this version have", in the form of
+    # PyPI's JSON API: <advisories><project>/<version>/json. Empty when nothing is to be asked.
+    advisories: str = ""
 
 
 @dataclass(frozen=True)
@@ -65,6 +81,58 @@ class Key:
 
     def __str__(self) -> str:
         return f"{self.upstream}/{self.name}"
+
+
+@dataclass
+class Cooldown:
+    """How many days a file must have been on its index before it is mirrored.
+
+    The most particular setting wins: the package's own, then its index's, then the general
+    one. Nought means no wait.
+    """
+
+    days: float = 0.0
+    upstreams: dict[str, float] = field(default_factory=dict)
+    packages: dict[str, float] = field(default_factory=dict)
+    security_fixes: bool = True  # a version that fixes a published vulnerability does not wait
+
+    def wait(self, key: Key) -> timedelta:
+        days = self.packages.get(key.name, self.upstreams.get(key.upstream, self.days))
+        return timedelta(days=days)
+
+
+def _released(page: Page) -> dict[Version, datetime | None]:
+    """When each version on a page got its first file. None where no file of it has a time."""
+    out: dict[Version, datetime | None] = {}
+    for f in page.files:
+        if (version := file_version(f)) is not None:
+            at, first = uploaded(f), out.get(version)
+            out[version] = at if first is None or (at is not None and at < first) else first
+    return out
+
+
+def _begun(page: Page, held: Collection[str]) -> set[Version]:
+    """The versions of a page that the mirror already serves a file of."""
+    if not held:
+        return set()
+    return {v for f in page.files if f.filename in held and (v := file_version(f)) is not None}
+
+
+def _of_release(f: File, released: datetime | None) -> bool:
+    """Whether a file came with its version's release, and was not added to it afterwards."""
+    at = uploaded(f)
+    return at is not None and released is not None and at - released <= RELEASE
+
+
+def uploaded(f: File) -> datetime | None:
+    """When the index says the file arrived. None when it does not say, or not readably."""
+    if not isinstance(f.upload_time, str):  # a page can put anything there, such as a number
+        return None
+    try:
+        at = datetime.fromisoformat(f.upload_time)
+    except ValueError:
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=UTC)
 
 
 @dataclass(frozen=True)
@@ -99,6 +167,13 @@ class Project:
     requirements: dict[str, str] = field(
         default_factory=dict
     )  # requirement text -> file it came from
+    # Files left alone for now because they are inside the cool-down, by version, and the
+    # versions let through it because they fix a vulnerability, with what they fix.
+    cooling: dict[Version, list[File]] = field(default_factory=dict)
+    fixes: dict[Version, str] = field(default_factory=dict)
+    # When a version that has nothing through yet gets its first usable file. None when no
+    # file of it has an upload time.
+    opens: dict[Version, datetime | None] = field(default_factory=dict)
 
 
 @lru_cache(None)
@@ -263,7 +338,11 @@ class Walk:
         build_tools: bool = True,
         minimums: dict[str, str] | None = None,
         skip_extras: frozenset[str] = frozenset(),
+        cooldown: Cooldown | None = None,
+        now: datetime | None = None,
     ) -> None:
+        self.cooldown = cooldown or Cooldown()
+        self.now = now or datetime.now(UTC)  # one moment for the whole walk
         self.targets, self.sdists, self.build_tools, self.skip_extras = (
             targets,
             sdists,
@@ -334,16 +413,50 @@ class Walk:
     def file(self, q: WantInfo) -> File:
         return self._files[q.key, q.filename]
 
-    def feed_page(self, key: Key, page: Page | None) -> None:
+    def feed_page(
+        self,
+        key: Key,
+        page: Page | None,
+        held: Collection[str] = (),
+        fixes: Mapping[Version, str] | None = None,
+        begun: Collection[Version] = (),
+    ) -> None:
+        """`held` names the files the mirror already serves, and `fixes` the versions that
+        `security_fixes` found. Neither waits for the cool-down. `begun` is as there."""
         self._unanswered -= 1
         p = self.projects[key]
         if page is None:
             p.missing = True
             return
         p.page = page
-        for version, files in select(page, self.targets, self.sdists).items():
-            if accepts(p.hard, version) and (allowed := self._allowed(p, version, files)):
-                p.available[version] = allowed
+        p.fixes = dict(fixes or {})
+        # The page as it would be with the newest files not there yet. Choosing among what
+        # is left, and not leaving files out of a choice made among all, lets a source
+        # archive stand in for a wheel that is still too new.
+        everything, released = page, _released(page)
+        begun = {*begun, *_begun(page, held)}
+        waits = {
+            f.filename
+            for f in page.files
+            if self._too_new(key, f, held)
+            and not (
+                (version := file_version(f)) in p.fixes
+                and version not in begun
+                and _of_release(f, released[version])
+            )
+        }
+        if waits:
+            for version, files in self._open(p, page).items():
+                if new := [f for f in files if f.filename in waits]:
+                    p.cooling[version] = new
+            ready = [f for f in page.files if f.filename not in waits]
+            page = Page(page.name, ready, page.status)
+        for version, files in self._open(p, page).items():
+            p.available[version] = files
+        if unopened := p.cooling.keys() - p.available.keys():
+            usable = self._open(p, everything, every=True)
+            for version in unopened:
+                p.opens[version] = self._opens(key, usable.get(version, []), held)
         if p.named and p.available:
             self._keep_from(p, next(iter(p.available)), "the configuration")
         # What the configuration asks for and no version meets is said, and the rest goes on.
@@ -383,7 +496,118 @@ class Walk:
         self._unanswered -= 1
         self.unreadable.append((key, filename, reason))
 
+    def security_fixes(
+        self, key: Key, page: Page, held: Collection[str] = (), begun: Collection[Version] = ()
+    ) -> Generator[Version, list[Advisory], dict[Version, str]]:
+        """The versions inside the cool-down that fix a published vulnerability.
+
+        Yields a version and expects the advisories against it to be sent back. Returns
+        the versions that need not wait, each with what it fixes.
+
+        A version passes when the newest version before it that is not waiting has a
+        vulnerability which this very version is named as the fix for. Nothing else about
+        it is taken on trust: a release that only follows a fix waits like any other, and
+        so does one whose advisory has not been published yet. Versions are taken oldest
+        first, so one that passes is then what the next is measured against.
+
+        What passes is the release as it was made: the files uploaded within `RELEASE` of
+        the version's first. A file added to the version later waits like any new file, or
+        an advisory from years ago would vouch for whatever is uploaded under its version
+        today. So a version is only asked about while a file of its release is waiting.
+
+        It also passes once only. When the mirror serves any file of a version, what it
+        took then is the release as far as this mirror goes, and whatever is added to the
+        version afterwards waits, even inside those first hours. `begun` names the versions
+        the mirror serves a file of, whether or not the page still lists that file: were
+        it left to the page, taking every file of a version down would make the version
+        look new, and the next file put under it would pass as its release.
+
+        Pre-releases stay out of it on both sides. An advisory against 6.1a1 that ends
+        with 6.1 would otherwise let the whole new 6.1 through, when the fix that people
+        on 6.0 are waiting for is the next 6.0 release.
+        """
+        p, released = self.projects[key], _released(page)
+        begun = {*begun, *_begun(page, held)}
+        # Every usable file counts here, before a source archive is weighed against the
+        # wheels: one that came with the release passes while a wheel added later waits.
+        waiting = sorted(
+            version
+            for version, files in self._open(p, page, every=True).items()
+            if not version.is_prerelease
+            and version not in begun
+            and any(
+                self._too_new(key, f, held) and _of_release(f, released[version]) for f in files
+            )
+        )
+        settled = {
+            version
+            for f in page.files
+            if (version := file_version(f)) is not None
+            and not version.is_prerelease
+            and not self._too_new(key, f, held)
+        }
+        answers: dict[Version, list[Advisory]] = {}
+        fixes: dict[Version, str] = {}
+        for version in waiting:
+            before = max((v for v in settled if v < version), default=None)
+            if before is None:  # a first release has nothing before it to fix
+                continue
+            if before not in answers:
+                answers[before] = yield before
+            names = sorted({a.name for a in answers[before] if version in a.fixed_in})
+            if names:
+                fixes[version] = f"{', '.join(names)} in {before}"
+                settled.add(version)
+        return fixes
+
     # -------------------------------------------------------------- rules
+    def _too_new(self, key: Key, f: File, held: Collection[str]) -> bool:
+        """Whether a file is still inside its cool-down.
+
+        A file whose index gives no upload time cannot be shown to be old enough, so it
+        waits, as it does for uv's `exclude-newer`. What the mirror serves already has
+        been let through once and stays.
+        """
+        wait = self.cooldown.wait(key)
+        if not wait or f.filename in held:
+            return False
+        at = uploaded(f)
+        return at is None or at > self.now - wait
+
+    def due(self, key: Key, files: list[File]) -> datetime | None:
+        """When the last of these files is through its cool-down. None when one has no date."""
+        times = [uploaded(f) for f in files]
+        if not times or None in times:
+            return None
+        return max(t for t in times if t is not None) + self.cooldown.wait(key)
+
+    def _opens(self, key: Key, usable: list[File], held: Collection[str]) -> datetime | None:
+        """When a version first has a file the cool-down lets by, given all its usable files.
+
+        That can be well before all of it is through: a source archive uploaded days
+        before the wheels stands in for them from the day it passes.
+        """
+        wait = self.cooldown.wait(key)
+        times = [
+            at + wait
+            for f in usable
+            if self._too_new(key, f, held) and (at := uploaded(f)) is not None
+        ]
+        return min(times, default=None)
+
+    def _open(self, p: Project, page: Page, every: bool = False) -> dict[Version, list[File]]:
+        """The files of a page that the targets can use and the configuration leaves open.
+
+        With `every`, a source archive is among them even where wheels make it unneeded,
+        unless source archives are never mirrored.
+        """
+        sdists = "always" if every and self.sdists != "never" else self.sdists
+        out = {}
+        for version, files in select(page, self.targets, sdists).items():
+            if accepts(p.hard, version) and (allowed := self._allowed(p, version, files)):
+                out[version] = allowed
+        return out
+
     def _allowed(self, p: Project, version: Version, files: list[File]) -> list[File]:
         """The files of a version that the configuration leaves open to some target.
 
@@ -528,6 +752,22 @@ class Walk:
         return out
 
     def gaps(self) -> list[tuple[Key, str, str]]:
-        """Requirements of mirrored versions that nothing in the mirror satisfies."""
-        out = [(key, spec, why) for (key, spec), why in self.unmet.items()]
+        """Requirements of mirrored versions that nothing in the mirror satisfies.
+
+        Where a version that is only waiting for its cool-down would do, that is said, as
+        such a gap closes by itself.
+        """
+        out = []
+        for (key, spec), text in self.unmet.items():
+            p, why = self.projects[key], text
+            wanted = _specifier(spec)
+            later = [v for v in sorted(p.cooling) if wanted is not None and accepts(wanted, v)]
+            if later:
+                # the first of them to have a file through, and when that is
+                first = min(later, key=lambda v: (p.opens.get(v) is None, p.opens.get(v), v))
+                due = p.opens.get(first)
+                why += f". {first} would do, and is inside its cool-down" + (
+                    f" until {due:%Y-%m-%d}" if due else ", with no upload time to go by"
+                )
+            out.append((key, spec, why))
         return out + [(p.key, "", p.why) for p in self.projects.values() if p.missing]
