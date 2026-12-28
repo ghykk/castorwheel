@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 from castorwheel import dists, pages
 from castorwheel.config import Config
@@ -58,6 +58,13 @@ class Report:
     generation: str | None = None  # the generation in use afterwards
 
 
+def _version(text: str) -> Version | None:
+    try:
+        return Version(text)
+    except (InvalidVersion, TypeError):
+        return None
+
+
 def _moves(project: str, index: str, owners: list[str], ready: bool) -> str:
     """One line on a project that an index serves and no longer owns."""
     now = ", ".join(owners)
@@ -73,6 +80,7 @@ class Mirror:
         self._listed: dict[Key, dict[str, str]] = {}  # what a project's page already serves
         self._busy: dict[str, asyncio.Lock] = {}  # one worker per file address
         self._writer = False
+        self._fixes: dict[str, dict[str, list[str]]] = {}  # `Store.fixes` of each index, once read
         # Files whose requirements no request could bring back. What they need was not
         # followed, so the walk is not known to be whole, and they cannot be published.
         self._unread: dict[tuple[Key, str], str] = {}
@@ -139,8 +147,19 @@ class Mirror:
                 if f.filename in served and f.hashes.get("sha256") in (None, served[f.filename])
             )
             # Every version the mirror serves a file of, going by the mirror's own pages:
-            # the index may have taken those files down since.
-            begun = frozenset(v for n in served if (v := file_version(File(n, ""))) is not None)
+            # the index may have taken those files down since. And every version it took as
+            # a security fix, going by its record: a prune may have removed those files.
+            if q.key.upstream not in self._fixes:
+                store = self.stores[q.key.upstream]
+                self._fixes[q.key.upstream] = await asyncio.to_thread(store.fixes)
+            begun = frozenset(
+                v
+                for v in (
+                    *(file_version(File(n, "")) for n in served),
+                    *(_version(text) for text in self._fixes[q.key.upstream].get(q.key.name, [])),
+                )
+                if v is not None
+            )
             if self.walk.cooldown.security_fixes and upstream.advisories:
                 fixes = await self._security_fixes(q.key, page, held, begun)
         self.walk.feed_page(q.key, page, held, fixes, begun)
@@ -473,11 +492,15 @@ class Mirror:
         """
         moved = set() if moved is None else moved
         listed: dict[str, list[str]] = {name: [] for name in self.stores}
+        fixes = {name: store.fixes() for name, store in self.stores.items()}
         for p in self.walk.projects.values():
-            kept = [f for files in p.kept.values() for f in files]
-            made = self._page_for(
-                p.key, [f for f in kept if (p.key, f.filename) not in lost], withdrawn
-            )
+            kept = [
+                f for files in p.kept.values() for f in files if (p.key, f.filename) not in lost
+            ]
+            made = self._page_for(p.key, kept, withdrawn)
+            if taken := {str(v) for v in map(file_version, kept) if v in p.fixes}:
+                known = fixes[p.key.upstream].get(p.key.name, [])
+                fixes[p.key.upstream][p.key.name] = sorted(taken.union(known))
             if made is None:  # nothing new to say: what is served now, if anything, stays
                 made = self.stores[p.key.upstream].page(p.key.name)
             if made is not None:
@@ -516,6 +539,9 @@ class Mirror:
             yield f"{name}/simple/index.html", root[1]
             found = json.dumps(unavailable[name], indent=1, sort_keys=True).encode() + b"\n"
             yield f"{name}/unavailable.json", found
+            if fixes[name]:  # only ever added to: a version passes its cool-down once
+                record = json.dumps(fixes[name], indent=1, sort_keys=True).encode() + b"\n"
+                yield f"{name}/fixes.json", record
         for name in gone:  # an index taken out of the configuration: lock files still name it
             yield from carried(self.config.mirror, name)
 

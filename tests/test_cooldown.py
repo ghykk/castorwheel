@@ -20,7 +20,7 @@ from test_cli import run  # noqa: F401  (a fixture)
 from test_mirror import PYTORCH, TOML, config, listed
 from test_walk import LINUX, kept
 
-from castorwheel import report
+from castorwheel import prune, report
 from castorwheel import walk as walk_module
 from castorwheel.config import ConfigError, load
 from castorwheel.dists import Info
@@ -383,6 +383,43 @@ def test_a_fix_the_mirror_took_does_not_pass_again_when_its_files_are_taken_down
     fresh = config(tmp_path / "fresh", '"lib"', ADVISORIES + WEEK)
     sync(fresh, index, now=NOW + timedelta(hours=1))
     assert other in listed(fresh, "lib")
+
+
+def test_a_fix_the_mirror_took_does_not_pass_again_when_a_prune_removed_it(tmp_path):
+    """The pages no longer name the version, and it still passed its cool-down once."""
+    cfg, index = config(tmp_path, '"lib"', ADVISORIES + WEEK), pypi([("1.0", 400)])
+    first = wheel("lib", "1.1", tag="cp312-none-any")
+    index.add("lib", first)
+    index.uploaded[first[0]] = ago(2)
+    index.advisories["lib", "1.0"] = [{"id": "GHSA-aaaa", "fixed_in": ["1.1"]}]
+    sync(cfg, index)
+    assert first[0] in listed(cfg, "lib")
+    record = cfg.mirror / "current/pypi/fixes.json"
+    assert json.loads(record.read_bytes()) == {"lib": ["1.1"]}
+    # Python 3.12 leaves the targets, and with it the only file of 1.1 the mirror has.
+    toml = tmp_path / "castorwheel.toml"
+    toml.write_text(toml.read_text().replace('python = ["3.12", "3.13"]', 'python = ["3.13"]'))
+    cfg = load(toml)
+    prune.remove(cfg.mirror, cfg.targets)
+    assert set(listed(cfg, "lib")) == {named("lib", "1.0")}
+    assert json.loads(record.read_bytes()) == {"lib": ["1.1"]}
+    # The version again, as if it were released now, in a file the targets left can install.
+    del index.projects["lib"][first[0]]
+    index.add("lib", wheel("lib", "1.1", pad=64))
+    index.uploaded[named("lib", "1.1")] = ago(0.01)
+    stale(cfg)
+    index.log.clear()
+    m, outcome = sync(cfg, index, now=NOW + timedelta(hours=1))
+    assert set(listed(cfg, "lib")) == {named("lib", "1.0")}
+    assert outcome.downloaded == 0 and not any("/pypi/" in line for line in index.log)
+    assert report.notes(m.walk)["Waiting for the cool-down"] == [
+        "pypi/lib 1.1: 1 file, until 2027-01-04 11:45 UTC"
+    ]
+    # Once the cool-down is over it is taken like any other file, and the record stays.
+    stale(cfg)
+    sync(cfg, index, now=NOW + timedelta(days=8))
+    assert named("lib", "1.1") in listed(cfg, "lib")
+    assert json.loads(record.read_bytes()) == {"lib": ["1.1"]}
 
 
 def test_security_fixes_can_be_made_to_wait_like_everything_else(tmp_path):

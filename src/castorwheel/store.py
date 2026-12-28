@@ -8,6 +8,7 @@
     generations/<n>/<upstream>/simple/<project>/index.json, index.html
     generations/<n>/<upstream>/simple/index.json, index.html
     generations/<n>/<upstream>/unavailable.json             what upstream could not serve
+    generations/<n>/<upstream>/fixes.json                   see `Store.fixes`, if there are any
     generations/<n>/<upstream>/files -> the files above     a symbolic link
     current -> generations/<n>                              a symbolic link, and what is served
 
@@ -191,6 +192,17 @@ class Store:
         """What the last sync found upstream unable to serve: {requirement: [target, ...]}."""
         try:
             return dict(json.loads((self.live / "unavailable.json").read_bytes()))
+        except FileNotFoundError:
+            return {}
+
+    def fixes(self) -> dict[str, list[str]]:
+        """The versions taken inside a cool-down as security fixes: {project: [version, ...]}.
+
+        A version passes its cool-down once. The pages cannot say that it did for good, since
+        a prune can take every file of a version off them, so it is written down here.
+        """
+        try:
+            return dict(json.loads((self.live / "fixes.json").read_bytes()))
         except FileNotFoundError:
             return {}
 
