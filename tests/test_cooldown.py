@@ -253,6 +253,19 @@ def test_a_file_added_to_a_fix_after_its_release_waits_like_any_new_file():
     assert fixes(ages, known) == ({"1.1": "CVE-2026-1 in 1.0"}, ["1.0"])
     walk = walked(["lib"], {"lib": ages}, Cooldown(7), fixes={Version("1.1"): "CVE-2026-1 in 1.0"})
     assert [f.filename for f in walk.projects[key].kept[Version("1.1")]] == [sdist_]
+    # Once the mirror serves a file of the version, nothing more of it passes early, not
+    # even a file that came within hours of the first.
+    ages = {"1.0": 400, sdist_: 3, wheel_: 3 - 5 / 24}
+    assert fixes(ages, known, held=[sdist_]) == ({}, [])
+    walk = walked(
+        ["lib"],
+        {"lib": ages},
+        Cooldown(7),
+        held=[sdist_],
+        fixes={Version("1.1"): "CVE-2026-1 in 1.0"},
+    )
+    assert [f.filename for f in walk.projects[key].kept[Version("1.1")]] == [sdist_]
+    assert [f.filename for f in walk.projects[key].cooling[Version("1.1")]] == [wheel_]
     # Long after the release nothing is even asked: the version has no file of it waiting.
     assert fixes({"1.0": 400, sdist_: 60, wheel_: 60, late: 1}, known) == ({}, [])
     assert fixes({"1.0": 400, sdist_: 60, wheel_: 60, late: None}, known) == ({}, [])

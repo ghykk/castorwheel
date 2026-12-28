@@ -111,6 +111,11 @@ def _released(page: Page) -> dict[Version, datetime | None]:
     return out
 
 
+def _begun(page: Page, held: Collection[str]) -> set[Version | None]:
+    """The versions the mirror already serves a file of."""
+    return {file_version(f) for f in page.files if f.filename in held} if held else set()
+
+
 def _of_release(f: File, released: datetime | None) -> bool:
     """Whether a file came with its version's release, and was not added to it afterwards."""
     at = uploaded(f)
@@ -423,12 +428,16 @@ class Walk:
         # The page as it would be with the newest files not there yet. Choosing among what
         # is left, and not leaving files out of a choice made among all, lets a source
         # archive stand in for a wheel that is still too new.
-        everything, released = page, _released(page)
+        everything, released, begun = page, _released(page), _begun(page, held)
         waits = {
             f.filename
             for f in page.files
             if self._too_new(key, f, held)
-            and not ((version := file_version(f)) in p.fixes and _of_release(f, released[version]))
+            and not (
+                (version := file_version(f)) in p.fixes
+                and version not in begun
+                and _of_release(f, released[version])
+            )
         }
         if waits:
             for version, files in self._open(p, page).items():
@@ -500,17 +509,22 @@ class Walk:
         an advisory from years ago would vouch for whatever is uploaded under its version
         today. So a version is only asked about while a file of its release is waiting.
 
+        It also passes once only. When the mirror serves any file of a version, what it
+        took then is the release as far as this mirror goes, and whatever is added to the
+        version afterwards waits, even inside those first hours.
+
         Pre-releases stay out of it on both sides. An advisory against 6.1a1 that ends
         with 6.1 would otherwise let the whole new 6.1 through, when the fix that people
         on 6.0 are waiting for is the next 6.0 release.
         """
-        p, released = self.projects[key], _released(page)
+        p, released, begun = self.projects[key], _released(page), _begun(page, held)
         # Every usable file counts here, before a source archive is weighed against the
         # wheels: one that came with the release passes while a wheel added later waits.
         waiting = sorted(
             version
             for version, files in self._open(p, page, every=True).items()
             if not version.is_prerelease
+            and version not in begun
             and any(
                 self._too_new(key, f, held) and _of_release(f, released[version]) for f in files
             )
