@@ -102,7 +102,7 @@ A file is mirrored only once it has been on its index for that long, going by th
 - **A file without an upload time waits.** It cannot be shown to be old enough. This is what uv's `exclude-newer` does too. PyPI gives the time for every file, and PyTorch's indexes give it for torch, torchvision and torchaudio, though not for the copies of other packages they carry. An index that gives none, or a server that answers with HTML that leaves it out, has everything new held back, and `plan` says so under its own heading. Set `cooldown-days = 0` for such an index if you trust it as it is.
 - **The pages the mirror serves keep each file's upload time**, so a client can apply an `exclude-newer` of its own on top.
 
-A requirement that only a waiting version can meet, such as `flask>=3.3` three days after 3.3 came out, is reported by `plan` as a gap, with the date the version is through. `verify --resolve` fails on it until then, because the mirror does not hold what the configuration asks for.
+A requirement that only a waiting version can meet, such as `flask>=3.3` three days after 3.3 came out, is reported by `plan` as a gap, with the date the version is through. So is a requirement that is met for some targets and not yet for others: when the wheel for the newest Python was added to a release later than the rest, `plan` names the target that is still waiting and the date its first file is through. `verify --resolve` fails on it until then, because the mirror does not hold what the configuration asks for.
 
 ### Security fixes
 

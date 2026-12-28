@@ -11,6 +11,7 @@ vulnerability, and a package or an index that was given a time of its own.
 import asyncio
 import json
 import os
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -20,7 +21,7 @@ from test_cli import run  # noqa: F401  (a fixture)
 from test_mirror import PYTORCH, TOML, config, listed
 from test_walk import LINUX, kept
 
-from castorwheel import prune, report
+from castorwheel import prune, report, targets, verify
 from castorwheel import walk as walk_module
 from castorwheel.config import ConfigError, load
 from castorwheel.dists import Info
@@ -606,6 +607,64 @@ def test_a_deadline_is_said_in_utc_whatever_zone_the_index_wrote_the_upload_in(t
     late = File(named("lib", "2"), "https://f/2", upload_time="2026-12-27T07:00:00+08:00")
     walk.feed_page(q.key, Page("lib", [late]))
     assert walk.gaps()[0][2].endswith("inside its cool-down until 2027-01-02")
+
+
+def two_pythons(tmp_path, ages, now=NOW):
+    """`app==1.0` for Python 3.12 and 3.13 on Windows. {tag, or "" for the source archive:
+    its age in days, or None for no upload time}. Gives the configuration and the gaps."""
+    tmp_path.mkdir(exist_ok=True)
+    cfg = config(tmp_path, '"app==1.0"', WEEK)
+    cfg = replace(cfg, targets=targets.build(["3.12", "3.13"], ["windows-amd64"]))
+    index = Index("pypi.test")
+    for tag, age in ages.items():
+        made = wheel("app", "1.0", tag=tag) if tag else sdist("app", "1.0", {"PKG-INFO": ""})
+        index.add("app", made)
+        aged(index, {made[0]: age})
+    stale(cfg)
+    mirror, done = sync(cfg, index, now=now)
+    assert not done.failed
+    return cfg, report.notes(mirror.walk)["Requirements nothing in the mirror can satisfy"]
+
+
+OLD, NEW = "cp312-cp312-win_amd64", "cp313-cp313-win_amd64"
+ON_313 = "pypi/app==1.0, needed by the configuration for python 3.13 on windows-amd64. "
+ON_313 += "1.0 would do, and its files for there are inside their cool-down"
+
+
+def test_a_target_whose_only_wheel_is_waiting_is_a_gap_though_another_target_is_served(tmp_path):
+    """Issue 33. The release is mirrored for 3.12, and 3.13 has a date of its own."""
+    cfg, gaps = two_pythons(tmp_path, {OLD: 30, NEW: 2})
+    assert gaps == [f"{ON_313} until 2027-01-02"]
+    assert list(listed(cfg, "app")) == [f"app-1.0-{OLD}.whl"]
+    assert [c.target.python for c in verify.cases(cfg) if c.problem] == ["3.13"]
+    # The wait over, the next sync takes the wheel, and nothing is left to say.
+    cfg, gaps = two_pythons(tmp_path, {OLD: 30, NEW: 2}, now=NOW + timedelta(days=8))
+    assert gaps == [] and len(listed(cfg, "app")) == 2
+    assert not any(c.problem or c.skipped for c in verify.cases(cfg))
+
+
+def test_a_waiting_target_is_served_from_the_day_its_first_file_is_through(tmp_path):
+    """A source archive six days old stands in tomorrow, four days before the wheel."""
+    _, gaps = two_pythons(tmp_path, {OLD: 30, NEW: 2, "": 6})
+    assert gaps == [f"{ON_313} until 2026-12-29"]
+
+
+def test_a_waiting_target_with_no_upload_time_to_go_by_is_said_to_have_none(tmp_path):
+    _, gaps = two_pythons(tmp_path, {OLD: 30, NEW: None})
+    assert gaps == [f"{ON_313}, with no upload time to go by"]
+
+
+def test_a_target_upstream_has_nothing_for_is_not_said_to_be_waiting(tmp_path):
+    """What no wait will bring is for `unavailable` to say, and `verify` skips it."""
+    cfg, gaps = two_pythons(tmp_path, {OLD: 30})
+    assert gaps == []
+    assert [c.target.python for c in verify.cases(cfg) if c.skipped] == ["3.13"]
+    # A release that waits as a whole is still said once, for every target it is asked on.
+    _, gaps = two_pythons(tmp_path / "all", {OLD: 2, NEW: 2})
+    assert gaps == [
+        "pypi/app==1.0, needed by the configuration. "
+        "1.0 would do, and is inside its cool-down until 2027-01-02"
+    ]
 
 
 def test_a_long_history_with_no_upload_times_is_read_in_one_pass(monkeypatch):

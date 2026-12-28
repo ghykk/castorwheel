@@ -429,6 +429,9 @@ class Walk:
         }
         self.projects: dict[Key, Project] = {}
         self.unmet: dict[tuple[Key, str], str] = {}
+        # (project, requirement, who asks and why it waits) where a configured requirement
+        # is met on some targets and only waiting for the cool-down on others: see `_stall`.
+        self.stalled: list[tuple[Key, str, str]] = []
         self.incomplete: list[tuple[Key, str]] = []
         self.unreadable: list[tuple[Key, str, str]] = []
         self.invalid: dict[str, str] = {}
@@ -517,10 +520,11 @@ class Walk:
             page = Page(page.name, ready, page.status)
         for version, files in self._open(p, page).items():
             p.available[version] = files
-        if unopened := p.cooling.keys() - p.available.keys():
-            usable = self._open(p, everything, every=True)
-            for version in unopened:
-                p.opens[version] = self._opens(key, usable.get(version, []), held)
+        # Everything the targets could use were nothing waiting, to tell when a wait ends.
+        unopened = p.cooling.keys() - p.available.keys()
+        usable = self._open(p, everything, every=True) if waits and (unopened or p.limits) else {}
+        for version in unopened:
+            p.opens[version] = self._opens(key, usable.get(version, []), held)
         if p.named and p.available:
             self._keep_from(p, next(iter(p.available)), "the configuration")
         # What the configuration asks for and no version meets is said, and the rest goes on.
@@ -531,13 +535,59 @@ class Walk:
             for limit in limits:
                 asked.setdefault(str(limit & p.hard), []).append(t)
         for text, wanting in asked.items():
-            if not any(accepts(SpecifierSet(text), v) for v in p.available):
-                everywhere = len(wanting) == len(self.targets)
-                self.unmet[key, text] = "the configuration" + (
-                    "" if everywhere else f" for {', '.join(map(str, wanting))}"
-                )
+            limit = SpecifierSet(text)
+            accepted = [v for v in p.available if accepts(limit, v)]
+            if not accepted:
+                self.unmet[key, text] = self._configured(wanting)
+            elif waits:
+                served = {t for v in accepted for f in p.available[v] for t in fits(f, wanting)}
+                behind = [t for t in wanting if t not in served]
+                self._stall(p, limit, behind, usable, waits, held)
         for spec in list(p.specs):
             self._consider(p, spec)
+
+    def _configured(self, targets: list[Target]) -> str:
+        """Who asks, for a requirement of the configuration that applies on these targets."""
+        everywhere = len(targets) == len(self.targets)
+        return "the configuration" + ("" if everywhere else f" for {', '.join(map(str, targets))}")
+
+    def _stall(
+        self,
+        p: Project,
+        limit: SpecifierSet,
+        behind: list[Target],
+        usable: dict[Version, list[File]],
+        waits: Collection[str],
+        held: Collection[str],
+    ) -> None:
+        """Note the targets a configured requirement is not met on yet, though it is on
+        others, because every file they could install is inside the cool-down.
+
+        A release rarely arrives whole: the wheel for the newest Python can come weeks
+        after the rest. The version is then mirrored, for the targets that have a file,
+        and a requirement for it looks met when a client on another target finds nothing.
+        Each such target is said, with the first of the waiting versions that gets a file
+        it can install, and the day that is. A source archive counts, as it stands in
+        from the day it is through.
+
+        A target for which nothing is waiting either is not said here. No wait brings it
+        anything, which is for `unavailable` to say.
+        """
+        late: dict[tuple[Version, datetime | None], list[Target]] = {}
+        for t in behind:
+            opens = {}
+            for version, files in usable.items():
+                mine = [f for f in files if f.filename in waits and fits(f, [t])]
+                if mine and accepts(limit, version):
+                    opens[version] = self._opens(p.key, mine, held)
+            if opens:
+                first = min(opens, key=lambda v: (opens[v] is None, opens[v], v))
+                late.setdefault((first, opens[first]), []).append(t)
+        for (version, due), targets in late.items():
+            why = f"{self._configured(targets)}. {version} would do, and its files for there "
+            why += "are inside their cool-down"
+            why += f" until {due:%Y-%m-%d}" if due else ", with no upload time to go by"
+            self.stalled.append((p.key, str(limit), why))
 
     def feed_info(self, key: Key, filename: str, info: Info) -> None:
         self._unanswered -= 1
@@ -840,7 +890,8 @@ class Walk:
         """Requirements of mirrored versions that nothing in the mirror satisfies.
 
         Where a version that is only waiting for its cool-down would do, that is said, as
-        such a gap closes by itself.
+        such a gap closes by itself. So is a configured requirement that is met for some
+        of its targets while the files for others are still waiting.
         """
         out = []
         for (key, spec), text in self.unmet.items():
@@ -855,4 +906,5 @@ class Walk:
                     f" until {due:%Y-%m-%d}" if due else ", with no upload time to go by"
                 )
             out.append((key, spec, why))
-        return out + [(p.key, "", p.why) for p in self.projects.values() if p.missing]
+        missing = [(p.key, "", p.why) for p in self.projects.values() if p.missing]
+        return out + self.stalled + missing
