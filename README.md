@@ -247,7 +247,7 @@ PyPI enforces no rate limit today, but its [API guide](https://docs.pypi.org/api
 - Every request to a host waits its turn: 4 per second by default, set by `requests-per-second`. Downloads count too.
 - When a host answers "slow down" (429 or 503 with `Retry-After`), all requests to that host pause until the time it names.
 - A project page is asked for at most once in ten minutes, and then with its ETag, so an unchanged page costs one small request.
-- Metadata and package files never change, so each is fetched once, ever. A repeat sync asks only for the pages.
+- Metadata and package files are fetched once, and a repeat sync asks only for the pages. Some indexes put another file at an address they have used. The page then gives another hash for it, and that file and its metadata are fetched again.
 - The `User-Agent` is `castorwheel/<version>`, plus your `contact` setting if you give one.
 
 The first sync needs about two requests for every file mirrored. At the default that is 2,000 files in roughly 17 minutes.
