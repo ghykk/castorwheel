@@ -80,14 +80,16 @@ def parse_advisories(body: bytes) -> list[Advisory]:
     for entry in listed if isinstance(listed, list) else []:
         if not isinstance(entry, dict) or entry.get("withdrawn") or not entry.get("id"):
             continue
+        fixed_in, aliases = entry.get("fixed_in") or [], entry.get("aliases") or []
+        if not isinstance(fixed_in, list) or not isinstance(aliases, list):
+            continue
         fixed = set()
-        for text in entry.get("fixed_in") or []:
+        for text in fixed_in:
             try:
                 fixed.add(Version(str(text)))
             except InvalidVersion:
                 continue
-        aliases = tuple(str(a) for a in entry.get("aliases") or [])
-        out.append(Advisory(str(entry["id"]), aliases, frozenset(fixed)))
+        out.append(Advisory(str(entry["id"]), tuple(map(str, aliases)), frozenset(fixed)))
     return out
 
 

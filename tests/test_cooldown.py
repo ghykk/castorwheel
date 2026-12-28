@@ -132,6 +132,22 @@ def test_a_requirement_only_a_waiting_version_meets_is_reported_with_its_date():
     assert why == "the configuration. 3 would do, and is inside its cool-down until 2027-01-02"
 
 
+def test_a_gap_closes_when_the_first_usable_file_is_through_not_the_last():
+    """A source archive six days old stands in tomorrow for a wheel uploaded yesterday."""
+    files = {"lib-2.tar.gz": 400, "lib-3.tar.gz": 6, "lib-3-py3-none-any.whl": 1}
+    walk = walked(["lib>=3"], {"lib": files}, Cooldown(7))
+    ((_, _, why),) = walk.gaps()
+    assert why.endswith("3 would do, and is inside its cool-down until 2026-12-29")
+    # Of two versions that would do, the one that is through first is named.
+    files = {"lib-2.tar.gz": 400, "lib-3-py3-none-any.whl": 1, "lib-4-py3-none-any.whl": 5}
+    ((_, _, why),) = walked(["lib>=3"], {"lib": files}, Cooldown(7)).gaps()
+    assert why.endswith("4 would do, and is inside its cool-down until 2026-12-30")
+    walk = walked(["lib>=3"], {"lib": {"2": 400, "3": None}}, Cooldown(7))
+    assert walk.gaps()[0][2].endswith(
+        "3 would do, and is inside its cool-down, with no upload time to go by"
+    )
+
+
 def test_a_package_tried_at_its_newest_release_is_tried_at_the_newest_that_is_through():
     walk = Walk(LINUX, [Upstream("pypi", "https://p/", ("app",))], cooldown=Cooldown(7), now=NOW)
     while questions := list(walk.questions()):
@@ -230,6 +246,9 @@ def test_advisories_are_read_from_pypi_and_a_withdrawn_one_counts_for_nothing():
     assert only.name == "CVE-2026-1"
     for broken in (b"", b"<html>", b"[]", b'{"vulnerabilities": 7}', b'{"info": {}}'):
         assert parse_advisories(broken) == []
+    for field in ('"fixed_in": 7', '"aliases": 7', '"fixed_in": {"1.1": 1}', '"aliases": "CVE"'):
+        body = b'{"vulnerabilities": [{"id": "GHSA-aaaa", %s}]}' % field.encode()
+        assert parse_advisories(body) == []
 
 
 # ------------------------------------------------------------------ whole syncs

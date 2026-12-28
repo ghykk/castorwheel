@@ -139,6 +139,9 @@ class Project:
     # versions let through it because they fix a vulnerability, with what they fix.
     cooling: dict[Version, list[File]] = field(default_factory=dict)
     fixes: dict[Version, str] = field(default_factory=dict)
+    # When a version that has nothing through yet gets its first usable file. None when no
+    # file of it has an upload time.
+    opens: dict[Version, datetime | None] = field(default_factory=dict)
 
 
 @lru_cache(None)
@@ -397,6 +400,7 @@ class Walk:
         # The page as it would be with the newest files not there yet. Choosing among what
         # is left, and not leaving files out of a choice made among all, lets a source
         # archive stand in for a wheel that is still too new.
+        everything = page
         ready = [
             f for f in page.files if file_version(f) in p.fixes or not self._too_new(key, f, held)
         ]
@@ -409,6 +413,8 @@ class Walk:
             page = Page(page.name, ready, page.status)
         for version, files in self._open(p, page).items():
             p.available[version] = files
+        for version in p.cooling.keys() - p.available.keys():
+            p.opens[version] = self._opens(key, everything, version, held)
         if p.named and p.available:
             self._keep_from(p, next(iter(p.available)), "the configuration")
         # What the configuration asks for and no version meets is said, and the rest goes on.
@@ -513,6 +519,26 @@ class Walk:
         if not times or None in times:
             return None
         return max(t for t in times if t is not None) + self.cooldown.wait(key)
+
+    def _opens(
+        self, key: Key, page: Page, version: Version, held: Collection[str]
+    ) -> datetime | None:
+        """When a version first has a file some target can use and the cool-down lets by.
+
+        That can be well before all of it is through: a source archive uploaded days
+        before the wheels stands in for them from the day it passes.
+        """
+        wait = self.cooldown.wait(key)
+        times = [
+            at + wait
+            for f in page.files
+            if file_version(f) == version
+            and (f.is_wheel or self.sdists != "never")
+            and self._too_new(key, f, held)
+            and fits(f, self.targets)
+            and (at := uploaded(f)) is not None
+        ]
+        return min(times, default=None)
 
     def _open(self, p: Project, page: Page) -> dict[Version, list[File]]:
         """The files of a page that the targets can use and the configuration leaves open."""
@@ -677,8 +703,10 @@ class Walk:
             wanted = _specifier(spec)
             later = [v for v in sorted(p.cooling) if wanted is not None and accepts(wanted, v)]
             if later:
-                due = self.due(key, p.cooling[later[0]])
-                why += f". {later[0]} would do, and is inside its cool-down" + (
+                # the first of them to have a file through, and when that is
+                first = min(later, key=lambda v: (p.opens.get(v) is None, p.opens.get(v), v))
+                due = p.opens.get(first)
+                why += f". {first} would do, and is inside its cool-down" + (
                     f" until {due:%Y-%m-%d}" if due else ", with no upload time to go by"
                 )
             out.append((key, spec, why))
