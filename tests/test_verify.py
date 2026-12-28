@@ -1491,3 +1491,27 @@ def test_a_wheel_for_the_middle_patch_releases_is_mirrored_and_passes(tmp_path, 
     assert uv_itself(cfg, tmp_path, written, python="3.13.2")
     (case,) = asyncio.run(resolve(cfg))
     assert case.patch == 2 and not case.problem and not case.skipped
+
+
+@needs_uv
+@pytest.mark.parametrize("asked", [None, "lib", "lib<3", "lib>=1"])
+def test_a_dependency_finds_a_wheel_for_the_python_the_configuration_leaves_open(tmp_path, asked):
+    """Review of #37. `lib` is configured for 3.12 alone and its newest wheel is for 3.12
+    alone, so `client` on 3.13 needs the release before. With no `client`, nothing does."""
+    written = [
+        "lib>=2; python_version < '3.13'",
+        *(["client; python_version >= '3.13'"] * bool(asked)),
+    ]
+    cfg = config(tmp_path, ", ".join(f'"{r}"' for r in written))
+    cfg = replace(cfg, targets=targets.build(["3.12", "3.13"], ["manylinux_2_40_x86_64"]))
+    old = wheel("lib", "1", tag="cp313-cp313-manylinux_2_40_x86_64")
+    new = wheel("lib", "2", tag="cp312-cp312-manylinux_2_40_x86_64")
+    index = Index("pypi.test")
+    index.add("lib", old, new)
+    if asked:
+        index.add("client", wheel("client", "1", [asked]))
+    mirror, done = sync(cfg, index)
+    assert not done.failed and not mirror.walk.gaps()
+    assert sorted(listed(cfg, "lib")) == ([old[0], new[0]] if asked else [new[0]])
+    assert uv_itself(cfg, tmp_path, "client") == bool(asked)
+    assert set(outcome(cfg).values()) == {"ok"}

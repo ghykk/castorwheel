@@ -378,6 +378,29 @@ def test_a_requirement_nothing_meets_does_not_start_a_package_at_its_oldest_rele
     assert kept(walk, "lib") == ["2", "3"] and kept(walk, "legacy") is None
 
 
+def test_a_requirement_without_a_lower_limit_is_met_on_each_target_that_has_a_file():
+    """Review of #37. `lib` 2 is kept for the configuration and only Python 3.12 can install
+    it, so what `a` finds on 3.13 is the release before."""
+    old, mid, new = (
+        f"lib-{version}-cp{python}-cp{python}-manylinux_2_28_x86_64.whl"
+        for version, python in ((0, 313), (1, 313), (2, 312))
+    )
+    lib = {old: Info(), mid: Info(), new: Info()}
+    by_python = "lib>=2; python_version < '3.13'"
+    assert kept(run([by_python], {"lib": lib}), "lib") == ["2"]
+    for unpinned in ("lib", "lib<3", "lib!=0"):
+        walk = run([by_python, "a"], {"lib": lib, "a": {"1": Info([unpinned])}})
+        assert kept(walk, "lib") == ["1", "2"] and not walk.gaps()  # and no further back
+    # The same when the version is kept for another dependency, with nothing configured.
+    index = {"lib": lib, "a": {"1": Info(["lib>=2"])}, "b": {"1": Info(["lib"])}}
+    assert kept(run(["a"], index), "lib") == ["2"]
+    assert kept(run(["a", "b"], index), "lib") == ["1", "2"]
+    # A file that the configuration keeps from a target is none for it: 3.12 may not have
+    # `lib` 1, so that is not kept for the wheel 3.12 lacks.
+    index = {"lib": {"1": Info(), mid.replace("-1-", "-2-"): Info()}, "a": {"1": Info(["lib"])}}
+    assert kept(run([by_python, "a"], index), "lib") == ["2"]
+
+
 def test_minimums_apply_to_packages_that_are_not_named():
     walk = run(
         ["a"],

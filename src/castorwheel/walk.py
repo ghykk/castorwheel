@@ -810,18 +810,20 @@ class Walk:
         A target the configuration says nothing about for this package is open to any
         version, and so is one with patch releases that it says nothing about.
         """
-        if not p.limits:
+        free = self._free(p, version)
+        if len(free) == len(self.targets):
             return files
-        free = [
+        return [f for f in files if fits(f, free)] if free else []
+
+    def _free(self, p: Project, version: Version) -> list[Target]:
+        """The targets that the configuration leaves this version open to."""
+        return [
             t
             for t in self.targets
             if t not in p.limits
             or t in p.open
             or any(accepts(limit, version) for limit in p.limits[t])
         ]
-        if len(free) == len(self.targets):
-            return files
-        return [f for f in files if fits(f, free)] if free else []
 
     def route(self, name: str, asking: str) -> list[str]:
         owners = self.owners.get(name)
@@ -881,7 +883,39 @@ class Walk:
         for p, spec in waiting:
             if p.provisional or not any(accepts(spec, v) for v in p.kept):
                 self._lower(p, spec)
+            elif (low := self._short(p, spec)) is not None:
+                self._keep_from(p, low, p.specs[spec])
         return bool(self._queue)
+
+    def _short(self, p: Project, spec: SpecifierSet) -> Version | None:
+        """Where to keep the package from, when what is kept meets a requirement that has
+        no lower limit and still leaves a target without a file. None when it leaves none.
+
+        Such a requirement settles for the versions others need. A version is no use to a
+        target that cannot install any file of it, though, and who asks may be on just
+        that target: the package is kept from 2 for Python 3.12, 2 has a wheel for 3.12
+        alone, and what asks for it now is only installed on 3.13. So each target is to
+        find a file among the versions the requirement accepts, where there is one to be
+        found, and the package is kept from as far back as that takes and no further.
+
+        Which targets the requirement comes from is not known, so this is every target. A
+        file counts for a target the configuration leaves its version open to. A withdrawn
+        file does not count: a requirement without a lower limit names no version.
+        """
+        accepted = [v for v in p.available if accepts(spec, v)]
+
+        def reach(version: Version) -> frozenset[Target]:
+            free = self._free(p, version)
+            return frozenset(t for f in p.available[version] if not f.yanked for t in fits(f, free))
+
+        served = frozenset[Target]().union(*(reach(v) for v in accepted if v in p.kept))
+        low = None
+        for version in reversed(accepted):  # newest first, and what is not kept is all older
+            if len(served) == len(self.targets):
+                break
+            if version not in p.kept and (more := reach(version) - served):
+                served, low = served | more, version
+        return low
 
     def _lower(self, p: Project, spec: SpecifierSet) -> None:
         """Bring the package's lowest version down to the oldest one this requirement accepts."""
