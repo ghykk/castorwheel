@@ -700,6 +700,22 @@ def test_a_withdrawn_wheel_does_not_serve_a_target_whose_source_archive_is_waiti
     assert gaps('"app==1.0"', "pinned") == []
 
 
+def test_a_waiting_requirement_for_some_patch_releases_brings_no_older_version(tmp_path):
+    """Review of #37. Only 4 is asked for, and it is waiting. 1 to 3 are open to the patch
+    releases the marker leaves out, which is no request for them."""
+    cfg = config(tmp_path, "\"app>=4; python_full_version >= '3.13.2'\"", WEEK)
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    index = Index("pypi.test")
+    index.add("app", *(wheel("app", v) for v in "1234"))
+    aged(index, {named("app", v): 2 if v == "4" else 30 for v in "1234"})
+    mirror, done = sync(cfg, index)
+    assert not done.failed and not listed(cfg, "app")
+    assert report.notes(mirror.walk)["Requirements nothing in the mirror can satisfy"] == [
+        "pypi/app>=4, needed by the configuration. "
+        "4 would do, and is inside its cool-down until 2027-01-02"
+    ]
+
+
 def test_a_long_history_with_no_upload_times_is_read_in_one_pass(monkeypatch):
     """Each version's first usable file is found from its own files, not from the whole page."""
     calls = 0

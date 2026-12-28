@@ -294,7 +294,11 @@ def test_a_marker_that_holds_only_between_two_patch_releases_is_not_passed_over(
 @pytest.mark.parametrize(
     "marker, patches",
     [
-        ("python_version >= '3.13'", (0, 99)),
+        ("python_version >= '3.12'", (0, 99)),
+        # 3.13 is 3.13.0, so a bound written with two numbers is one at the first release
+        ("python_full_version > '3.13'", (0, 1, 99)),
+        ("python_full_version > '3.13.0'", (0, 1, 99)),
+        ("python_full_version != '3.13.*'", (0, 1, 99)),
         ("python_full_version >= '3.12.5'", (0, 99)),  # of another Python: nothing to tell apart
         ("python_full_version == '3.13.0'", (0, 1, 99)),
         (MIDDLE, (0, 1, 2, 3, 4, 5, 99)),
@@ -347,8 +351,31 @@ def test_patch_releases_that_nothing_is_configured_for_take_what_a_dependency_ne
     old, new = (f"lib-1-cp{v}-cp{v}-manylinux_2_28_x86_64.whl" for v in ("312", "313"))
     walk = run([pin, "a"], index | {"lib": {old: Info(), new: Info(), "2": Info()}})
     assert [f.filename for f in walk.projects[Key("pypi", "lib")].kept[Version("1")]] == [new]
-    # A target with no requirement at all is as it was: open, and mirrored from the oldest.
-    assert kept(run(["lib>=2; python_version < '3.13'"], index), "lib") == ["1", "2", "3"]
+    # A target with no requirement at all is open in the same way, and starts nothing either.
+    by_python = "lib>=2; python_version < '3.13'"
+    assert kept(run([by_python], index), "lib") == ["2", "3"]
+    assert kept(run([by_python, "a"], index), "lib") == ["1", "2", "3"]
+
+
+def test_a_requirement_nothing_meets_does_not_start_a_package_at_its_oldest_release():
+    """Review of #37. The versions are only there for the patch releases the marker leaves
+    out, and nobody has asked for one of them."""
+    index = {
+        "lib": {"1": Info(["legacy"]), "2": Info(), "3": Info()},
+        "legacy": {"1": Info()},
+        "a": {"1": Info(["lib>=2"])},
+    }
+    for absent in (
+        "lib==99; python_full_version == '3.13.2'",
+        "lib==99; python_version >= '3.13'",
+        "lib==99",
+    ):
+        walk = run([absent], index)
+        assert not kept(walk, "lib") and kept(walk, "legacy") is None
+        assert [(str(k), spec) for k, spec, _ in walk.gaps()] == [("pypi/lib", "==99")]
+    # Once something does ask, it starts from there, as for any package.
+    walk = run(["lib==99; python_full_version == '3.13.2'", "a"], index)
+    assert kept(walk, "lib") == ["2", "3"] and kept(walk, "legacy") is None
 
 
 def test_minimums_apply_to_packages_that_are_not_named():
@@ -573,6 +600,15 @@ def test_files_for_retired_pythons_are_left_out():
     assert not fits(File("x-1-py3-none-any.whl", "", requires_python="<3.11"), LINUX)
     assert fits(File("x-1-py3-none-any.whl", "", requires_python=">=3.13.4"), LINUX)
     assert fits(File("x-1-py3-none-any.whl", "", requires_python="not a version"), LINUX)
+
+
+def test_a_file_that_only_some_patch_releases_of_a_python_can_install_is_one_it_can():
+    """Review of #37. Neither 3.13.0 nor the last 3.13 meets the bound, and 3.13.2 does."""
+    old, new = LINUX
+    middle = File("x-1-py3-none-any.whl", "", requires_python=">=3.13.1,<3.13.4")
+    assert fits(middle, LINUX) == {new}
+    assert fits(File("x-1.tar.gz", "", requires_python="==3.12.7"), LINUX) == {old}
+    assert not fits(File("x-1-py3-none-any.whl", "", requires_python=">=3.12,<3.12.0"), LINUX)
 
 
 def test_platforms_have_names_uv_knows():

@@ -5,6 +5,7 @@
 """verify must check what the configuration asks for, on every target, and say what it skipped."""
 
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -1438,3 +1439,55 @@ def test_a_pin_for_some_patch_releases_leaves_the_others_to_a_dependency(tmp_pat
         ("app==1; python_full_version < '3.13.2'", 0),
         ("client; python_full_version >= '3.13.2'", 2),
     ]
+
+
+@needs_uv
+@pytest.mark.parametrize("bound", ["3.13", "3.13.0"])
+def test_the_first_release_after_a_bound_is_the_same_however_the_bound_is_written(tmp_path, bound):
+    """Review of #37. `> "3.13"` and `> "3.13.0"` both begin at 3.13.1, where `plug` still
+    comes along and wants another `lib`. Checked on a late release instead, that passed."""
+    written = f"app; python_full_version > '{bound}'"
+    cfg = one_python_on_linux(tmp_path, written)
+    index = Index("pypi.test")
+    index.add("app", wheel("app", "1", ["lib==1", "plug; python_full_version < '3.13.3'"]))
+    index.add("plug", wheel("plug", "1", ["lib==2"]))
+    index.add("lib", wheel("lib", "1"), wheel("lib", "2"))
+    _, done = sync(cfg, index)
+    assert not done.failed
+    assert not uv_itself(cfg, tmp_path, written, python="3.13.1")
+    assert uv_itself(cfg, tmp_path, written, python="3.13.3")
+    (case,) = asyncio.run(resolve(cfg))
+    assert case.patch == 1 and case.problem and "lib" in case.problem
+
+
+class Bounded(Index):
+    """An index that gives a Requires-Python for every file, as PyPI does."""
+
+    def __init__(self, host, bound):
+        super().__init__(host)
+        self.bound = bound
+
+    def page(self, project):
+        kind, body = super().page(project)
+        data = json.loads(body)
+        for f in data["files"]:
+            f["requires-python"] = self.bound
+        return kind, json.dumps(data).encode()
+
+
+@needs_uv
+@pytest.mark.parametrize("advertised", [True, False])
+def test_a_wheel_for_the_middle_patch_releases_is_mirrored_and_passes(tmp_path, advertised):
+    """Review of #37. The wheel is for 3.13.1 to 3.13.3 and the requirement for 3.13.2,
+    whether the index says so on its page or only the wheel does."""
+    bound, written = ">=3.13.1,<3.13.4", "app; python_full_version == '3.13.2'"
+    cfg = one_python_on_linux(tmp_path, written)
+    index = Bounded("pypi.test", bound) if advertised else Index("pypi.test")
+    index.add("app", wheel("app", "1", python=bound))
+    mirror, done = sync(cfg, index)
+    assert not done.failed and not mirror.walk.gaps()
+    assert [e["requires-python"] for e in listed(cfg, "app").values()] == [bound]
+    assert Store(cfg.mirror, "pypi").unavailable() == {}
+    assert uv_itself(cfg, tmp_path, written, python="3.13.2")
+    (case,) = asyncio.run(resolve(cfg))
+    assert case.patch == 2 and not case.problem and not case.skipped

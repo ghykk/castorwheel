@@ -53,7 +53,7 @@ from packaging.version import InvalidVersion, Version
 
 from castorwheel.dists import Info
 from castorwheel.pages import Advisory, File, Page
-from castorwheel.targets import PATCH, Target
+from castorwheel.targets import LAST, PATCH, Target
 
 # A version that passes its cool-down as a security fix does so with the files of its release:
 # those uploaded within this long of its first one. Of 493 releases of 20 much used packages,
@@ -386,16 +386,23 @@ def has_lower_limit(spec: SpecifierSet) -> bool:
     return any(s.operator in (">=", ">", "==", "~=", "===") for s in spec)
 
 
+@lru_cache(None)
+def admits(bound: str, python: str) -> bool:
+    """Whether some release of this Python version, such as 3.13, meets a `Requires-Python`.
+
+    Every patch release is asked. A file for 3.13.1 to 3.13.3 alone is one that a client
+    on 3.13 can install, though neither the first release nor a late one can. A bound
+    that cannot be read excludes nothing.
+    """
+    spec = _specifier(bound)
+    if spec is None:
+        return True
+    return any(spec.contains(f"{python}.{patch}", prereleases=True) for patch in range(LAST + 1))
+
+
 def fits(f: File, targets: list[Target]) -> frozenset[Target]:
-    """The targets that could install this file."""
-    spec = (
-        _specifier(f.requires_python) if f.requires_python else None
-    )  # an unreadable bound excludes nothing
-    able = [
-        t
-        for t in targets
-        if spec is None or any(spec.contains(f"{t.python}.{p}", prereleases=True) for p in (0, 99))
-    ]
+    """The targets that could install this file, on some patch release of their Python."""
+    able = [t for t in targets if not f.requires_python or admits(f.requires_python, t.python)]
     if not f.is_wheel:
         return frozenset(able)
     tags = parse_wheel_filename(f.filename)[3]
@@ -572,19 +579,20 @@ class Walk:
         for version in unopened:
             p.opens[version] = self._opens(key, usable.get(version, []), held)
         if p.named and p.available:
-            # From the oldest version the configuration asks for, or that a target it says
-            # nothing about can take. A version that is only there for the patch releases
-            # a marker leaves out is not where to start: it is left to whatever requirement
-            # comes for it, which lowers the start like any other. Otherwise one line for
-            # some patch releases would bring a package's whole history.
-            unlimited = [t for t in self.targets if t not in p.limits]
-            asked_for = [
+            # From the oldest version the configuration asks for. A version that is only
+            # there for a target, or for the patch releases, that no line applies to is not
+            # where to start: it is left to whatever requirement comes for it, which lowers
+            # the start like any other. Otherwise one line with a marker would bring a
+            # package's whole history. That holds all the more when nothing meets the
+            # line, or what does is still waiting: then there is no start yet, and nothing
+            # is kept until something asks.
+            asked_for = (
                 v
-                for v, files in p.available.items()
+                for v in p.available
                 if any(accepts(limit, v) for limits in p.limits.values() for limit in limits)
-                or any(fits(f, unlimited) for f in files)
-            ]
-            self._keep_from(p, (asked_for or list(p.available))[0], "the configuration")
+            )
+            if (start := next(asked_for, None)) is not None:
+                self._keep_from(p, start, "the configuration")
         # What the configuration asks for and no version meets is said, and the rest goes on.
         # That is a PyTorch build that has no torchaudio yet, or two requirements that apply
         # to the same target and contradict each other.

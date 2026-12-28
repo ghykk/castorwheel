@@ -40,8 +40,10 @@ NAMED = {"x86_64": {17, 12, 5}, "aarch64": {17}}
 # The newest glibc that uv has a platform name for, as of uv 0.14. Raise it when uv adds one.
 UV_GLIBC = (2, 40)
 MANYLINUX = re.compile(r"manylinux_(\d+)_(\d+)_(\w+)")
-# A version with a patch number, as a marker writes it for `python_full_version`.
+# A version with a patch number, as a marker writes it for `python_full_version`. And a
+# version with or without one: 3.13 is 3.13.0, so `> "3.13"` is a bound at the first release.
 PATCH = re.compile(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)")
+BOUND = re.compile(r"(?<![\d.])(\d+)\.(\d+)(?:\.(\d+))?")
 LAST = 99  # stands for a late patch release of a Python: later than any that has been made
 
 
@@ -166,8 +168,12 @@ class Target:
         after, as well as on the first and on a late one. `>= "3.13.1" and < "3.13.4"` is
         then found to hold for 3.13.1 to 3.13.3, where the first and a late release would
         both say no.
+
+        A version written without a patch number names the first release, as 3.13 is
+        3.13.0. So `> "3.13"` is tried on 3.13.1 as `> "3.13.0"` is, and whoever goes by
+        the first release a marker holds for finds 3.13.1 for both.
         """
-        named = {int(z) for x, y, z in PATCH.findall(marker) if f"{x}.{y}" == self.python}
+        named = {int(z or 0) for x, y, z in BOUND.findall(marker) if f"{x}.{y}" == self.python}
         around = {patch + step for patch in named for step in (-1, 0, 1)}
         return tuple(sorted(patch for patch in {0, LAST, *around} if patch >= 0))
 
