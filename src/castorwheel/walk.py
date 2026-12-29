@@ -271,6 +271,23 @@ def together(
     return [(patch, applying) for patch, applying in clients(requirements, target) if applying]
 
 
+def held(r: Requirement, target: Target) -> frozenset[int]:
+    """The patch releases of the target's Python on which a requirement applies.
+
+    All of them or none, unless its marker goes by the full version of the Python.
+    """
+    marker = r.marker
+    if marker is None:
+        return EVERY
+
+    def applies(patch: int) -> bool:
+        return marker.evaluate({**target.environment(patch), "extra": ""})
+
+    if not {"python_full_version", "implementation_version"} & set(re.findall(r"\w+", str(marker))):
+        return EVERY if applies(0) else frozenset()  # every release is the same to it
+    return frozenset(patch for patch in EVERY if applies(patch))
+
+
 def combined(requirements: Iterable[Requirement]) -> SpecifierSet:
     """What several requirements for one package ask of it when all of them must hold."""
     limit = SpecifierSet()
@@ -705,6 +722,10 @@ class Walk:
     def feed_info(self, key: Key, filename: str, info: Info) -> None:
         self._unanswered -= 1
         p = self.projects[key]
+        f = self._files[key, filename]
+        if f.is_wheel and not f.requires_python and info.requires_python:
+            f.requires_python = info.requires_python  # PyTorch's pages leave it out
+            self._learned(p, f)
         new = {canonicalize_name(e) for e in info.extras} - p.declared - self.skip_extras
         p.declared |= new
         if not info.complete:
@@ -984,6 +1005,20 @@ class Walk:
             p.serves[version] = found
         return p.serves[version]
 
+    def _learned(self, p: Project, f: File) -> None:
+        """A wheel's Requires-Python has only now become known, from the wheel itself.
+
+        Until then it was taken for a file that every release of a Python can install.
+        Where that was counted for a requirement and is not so, each requirement for the
+        package is looked at again, as `_short` may now find a release left without a
+        file. So what is kept does not depend on what was read first.
+        """
+        version = file_version(f)
+        before = p.serves.pop(version, None) if version is not None else None
+        if version is not None and before is not None and before != self._serves(p, version):
+            for spec in list(p.specs):
+                self._consider(p, spec)
+
     def _exact(self, p: Project) -> frozenset[Target]:
         """The targets on which a requirement without a lower limit is to find a file on
         each patch release of the Python, and not just on one of them.
@@ -1080,19 +1115,28 @@ class Walk:
         the requirement accepts has a file that target could install. This goes by everything
         the upstream page offers: a version shut out by a configured limit is not upstream's
         doing, and must not be excused as such.
+
+        The file has to be one for a patch release of the Python that the requirement
+        applies to. A wheel for 3.13.4 onwards is nothing for a requirement on 3.13.2, and
+        verification does not count it either: see `verify._release`.
         """
         out: dict[str, dict[str, list[str]]] = {name: {} for name in self.upstreams}
         for u in self.upstreams.values():
             for text in u.packages:
                 r = Requirement(text)
                 p = self.projects.get(Key(u.name, canonicalize_name(r.name)))
+                on = {t: held(r, t) for t in self.targets if wanted_on(r, t)}
                 served: set[Target] = set()
                 offered = select(p.page, self.targets, self.sdists) if p and p.page else {}
                 for version, files in offered.items():
                     if accepts(r.specifier, version):
                         for f in files:
-                            served |= fits(f, self.targets)
-                lacking = [str(t) for t in self.targets if t not in served and wanted_on(r, t)]
+                            served |= {
+                                t
+                                for t in fits(f, list(on))
+                                if releases(f.requires_python or "", t.python) & on[t]
+                            }
+                lacking = [str(t) for t in on if t not in served]
                 if lacking:
                     out[u.name][text] = lacking
         return out

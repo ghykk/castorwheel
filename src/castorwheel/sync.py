@@ -202,9 +202,6 @@ class Mirror:
         try:
             if f.is_wheel:
                 info = dists.parse_metadata(await self._wheel_metadata(q.key, f))
-                f.requires_python = (
-                    f.requires_python or info.requires_python
-                )  # PyTorch's pages leave it out
             else:
                 async with self._one(f):
                     info = await asyncio.to_thread(dists.read_sdist, await self._fetch(q.key, f))

@@ -1496,6 +1496,29 @@ def test_a_wheel_for_the_middle_patch_releases_is_mirrored_and_passes(tmp_path, 
     assert case.patch == 2 and not case.problem and not case.skipped
 
 
+@pytest.mark.parametrize("advertised", [True, False])
+def test_a_wheel_for_other_patch_releases_than_the_requirement_is_what_upstream_lacks(
+    tmp_path, advertised
+):
+    """Review of #37. The requirement is for 3.13.2 and all there is upstream is for 3.13.4
+    onwards. No sync can change that, so it is skipped and said, and is no failure."""
+    bound, written = ">=3.13.4", "app; python_full_version == '3.13.2'"
+    cfg = one_python_on_linux(tmp_path, written)
+    index = Bounded("pypi.test", bound) if advertised else Index("pypi.test")
+    index.add("app", wheel("app", "1", python=bound))
+    _, done = sync(cfg, index)
+    assert not done.failed
+    assert Store(cfg.mirror, "pypi").unavailable() == {written: [str(t) for t in cfg.targets]}
+    (case,) = cases(cfg)
+    assert case.skipped == UPSTREAM and case.patch == 2
+    # A requirement for a release the wheel is for is served, and upstream lacks nothing.
+    cfg = one_python_on_linux(tmp_path, "app; python_full_version >= '3.13.2'")
+    _, done = sync(cfg, index)
+    assert not done.failed and Store(cfg.mirror, "pypi").unavailable() == {}
+    (case,) = cases(cfg)
+    assert not case.skipped and case.patch == 4
+
+
 def test_a_source_archive_is_mirrored_for_the_patch_releases_its_wheel_leaves_out(tmp_path):
     """Review of #37. The wheel is for 3.13.1 to 3.13.3 and the archive for any release, so
     a client on 3.13.0 or 3.13.4 has the archive alone."""

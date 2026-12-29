@@ -443,6 +443,23 @@ def test_a_target_the_configuration_leaves_open_is_served_on_each_patch_release(
     assert kept(run(["a", "b"], index, python=late), "lib") == ["2"]
 
 
+def test_a_python_limit_that_only_the_wheel_gives_counts_from_when_it_is_read():
+    """Review of #37. PyTorch's pages give no Requires-Python. That `lib` 2 is for 3.12.2
+    onwards is known once its wheel is read, and is not too late then, whatever was
+    settled before."""
+    by_python = "lib>=2; python_version >= '3.13'"
+    lib = {"lib-1.tar.gz": Info(), "lib-2-py3-none-any.whl": Info(requires_python=">=3.12.2")}
+    for asked, flip in itertools.product(("lib", "lib>=1"), (False, True)):
+        walk = run([by_python, "client"], {"lib": lib, "client": {"1": Info([asked])}}, flip=flip)
+        assert kept(walk, "lib") == ["1", "2"], (asked, flip)
+        (wheel,) = walk.projects[Key("pypi", "lib")].kept[Version("2")]
+        assert wheel.requires_python == ">=3.12.2"  # and the page that is written says so
+    # A limit that leaves no release out changes nothing.
+    lib["lib-2-py3-none-any.whl"] = Info(requires_python=">=3.9")
+    walk = run([by_python, "client"], {"lib": lib, "client": {"1": Info(["lib"])}})
+    assert kept(walk, "lib") == ["2"]
+
+
 def test_minimums_apply_to_packages_that_are_not_named():
     walk = run(
         ["a"],
