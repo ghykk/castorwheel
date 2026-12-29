@@ -233,6 +233,63 @@ def test_verify_passes_an_index_that_nothing_was_published_to(run):
     assert result.exit_code == 0 and "pypi: 0 files checked, 0 problems" in result.stdout
 
 
+@pytest.mark.parametrize("hashes", [(), ("--hashes",)])
+def test_verify_does_not_take_an_index_that_lost_its_pages_for_one_that_lists_nothing(
+    run, tmp_path, hashes
+):
+    """A copy can arrive with `current` and every file in place and an index's pages gone.
+    Nothing is then left to check, and that must not read as nothing being wrong."""
+    assert run("sync").exit_code == 0
+    assert "pypi: 4 files checked, 0 problems" in run("verify", *hashes).stdout
+    (run.mirror / "current/pypi/simple").rename(tmp_path / "saved-simple")
+    assert (run.mirror / "current").is_dir()
+    result = run("verify", *hashes)
+    said = " ".join(result.stdout.split())
+    assert result.exit_code == 1, result.stdout
+    assert "pypi: 0 files checked, 1 problems" in said
+    assert "pypi holds 8 files, and generation 000001 has no list of projects for it" in said
+    assert "at pypi/simple/index.json. Which files it lists is not known" in said
+    # the way back is the one `prune` gives, which refuses this mirror as well
+    assert "restore its pages from a complete copy of this generation before any sync" in said
+    assert "A sync cannot bring back a release that has since left the upstream index" in said
+    assert "Only if pypi was never published, or you know that it served nothing, run" in said
+    assert "Then run `castorwheel verify` again" in said and "nothing was pruned" not in said
+    assert run("prune").exit_code == 1
+    (tmp_path / "saved-simple").rename(run.mirror / "current/pypi/simple")
+    assert "pypi: 4 files checked, 0 problems" in run("verify", *hashes).stdout
+
+
+def test_verify_fails_on_an_index_that_holds_files_and_that_no_sync_has_published(run):
+    """As for `prune`: they may be a sync's downloads, or an index whose whole part of the
+    generation was lost on the way. The pages cannot say which. Without files there is
+    nothing to be in doubt about."""
+    assert run("sync").exit_code == 0
+    toml = TOML.format(packages='"app>=1"')
+    toml += '[upstream.added]\nurl = "https://other.test/simple"\nowns = ["extra"]\n'
+    result = run("verify", toml=toml)
+    assert result.exit_code == 0 and "added: 0 files checked, 0 problems" in result.stdout
+    staged = run.mirror / "added/files/ab/abcd/new-1.0-py3-none-any.whl"
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(b"placed by a sync that has not switched")
+    result = run("verify", toml=toml)
+    said = " ".join(result.stdout.split())
+    assert result.exit_code == 1 and "pypi: 4 files checked, 0 problems" in said
+    assert "added: 0 files checked, 1 problems" in said
+    assert "added holds 1 files, and generation 000001 has no list of projects for it" in said
+
+
+def test_verify_says_once_that_a_mirror_with_downloads_has_published_nothing(run):
+    """A first sync that was stopped leaves its downloads and no generation. That nothing
+    is published is said of the mirror, and not again of each index."""
+    staged = run.mirror / "pypi/files/ab/abcd/new-1.0-py3-none-any.whl"
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(b"placed by a sync that has not switched")
+    result = run("verify")
+    assert result.exit_code == 1 and "pypi: 0 files checked, 0 problems" in result.stdout
+    assert "current is missing, so nothing is published from this directory" in result.stdout
+    assert "generation None" not in result.stdout
+
+
 def test_a_sync_refuses_a_mirror_another_is_writing_to_and_plan_only_reads(run):
     index = pypi()
     assert run("plan", index=index).exit_code == 0
@@ -857,6 +914,295 @@ def test_prune_leaves_the_files_of_an_index_that_no_sync_has_published(run):
     assert refused.exit_code == 1 and staged.is_file()
     said = " ".join(refused.stderr.split())
     assert "added holds 1 files" in said and "added is not in the configuration" in said
+
+
+def put(path, data):
+    """Replace a page as a copy would. A page that did not change is a hard link to the
+    one in the generation before, which writing in place would change as well."""
+    path.unlink()
+    path.write_bytes(data)
+
+
+@pytest.mark.parametrize("behind", ["index.json", "index.html"])
+def test_a_project_whose_two_pages_are_of_different_generations_is_not_gone_by(
+    run, tmp_path, monkeypatch, behind
+):
+    """A copy can bring one of a project's two pages from an earlier generation. Each page
+    is sound by itself. A file that only the other one names is still one a client is
+    given, so it is not for `prune` to take, and `verify` says that the two disagree."""
+    index = pypi()
+    assert run("sync", index=index).exit_code == 0
+    project = run.mirror / "current/pypi/simple/app"
+    earlier = (project / behind).read_bytes()
+    added = wheel("app", "3.0")
+    index.add("app", added)
+    for path in (tmp_path / "state/cache/pages").rglob("*"):
+        os.utime(path, (0, 0))  # and the sync asks upstream again
+    assert run("sync", index=index).exit_code == 0
+    assert "pypi: 5 files checked, 0 problems" in run("verify", "--hashes").stdout
+    put(project / behind, earlier)
+    ahead = "index.html" if behind == "index.json" else "index.json"
+    assert added[0] in (project / ahead).read_text()
+    files = {p for p in (run.mirror / "pypi/files").rglob("*") if p.is_file()}
+    assert len(files) == 10
+    candidates = []
+    monkeypatch.setattr(prune_module, "discard", candidates.extend)
+    checked = run("verify", "--hashes")
+    preview = run("prune")
+    removal = run("prune", "--delete")
+    assert all(p.is_file() for p in files)
+    assert (checked.exit_code, preview.exit_code, removal.exit_code, candidates) == (
+        1,
+        1,
+        1,
+        [],
+    ), (checked.stdout, [p.name for p in candidates])
+    disagree = f"pypi/simple/app/index.html and index.json disagree about {added[0]}"
+    assert disagree in checked.stdout and checked.stdout.count("disagree") == 1
+    for refused in (preview, removal):
+        said = " ".join(refused.stderr.split())
+        assert disagree in said and "pages of pypi are damaged" in said
+        assert "nothing can be pruned" in said
+    # refused before anything was changed: no generation was made, and none was removed
+    assert sorted(p.name for p in (run.mirror / "generations").iterdir()) == ["000001", "000002"]
+
+
+@pytest.mark.parametrize("arrived", ["index.html", "index.json"])
+def test_a_project_of_which_one_page_arrived_and_no_list_names_it_is_not_passed_over(
+    run, tmp_path, monkeypatch, arrived
+):
+    """A copy can bring a new project's files and one of its two pages, and neither of the
+    index's lists that name it. A client that asks for the project by name is still given
+    that page, so the project is the index's to answer for, and its files are not unlisted."""
+    index, both = pypi(), '"app>=1", "radio"'
+    assert run("sync", index=index).exit_code == 0
+    simple = run.mirror / "current/pypi/simple"
+    lists = {name: (simple / name).read_bytes() for name in ("index.html", "index.json")}
+    radio = wheel("radio", "1")
+    index.add("radio", radio)
+    assert run("sync", packages=both, index=index).exit_code == 0
+    whole = run("verify", "--hashes", packages=both)
+    assert whole.exit_code == 0 and "pypi: 5 files checked, 0 problems" in whole.stdout
+    for name, data in lists.items():
+        put(simple / name, data)
+    lost = "index.json" if arrived == "index.html" else "index.html"
+    (simple / "radio" / lost).rename(tmp_path / "elsewhere")
+    assert radio[0] in (simple / "radio" / arrived).read_text()
+    files = {p for p in (run.mirror / "pypi/files").rglob("*") if p.is_file()}
+    assert len(files) == 10
+    candidates = []
+    monkeypatch.setattr(prune_module, "discard", candidates.extend)
+    checked = run("verify", "--hashes", packages=both)
+    preview = run("prune", packages=both)
+    removal = run("prune", "--delete", packages=both)
+    assert all(p.is_file() for p in files)
+    assert (checked.exit_code, preview.exit_code, removal.exit_code, candidates) == (
+        1,
+        1,
+        1,
+        [],
+    ), (checked.stdout, [p.name for p in candidates])
+    assert "pypi/simple/radio has pages, but the index does not list radio" in checked.stdout
+    assert f"pypi/simple/radio/{lost} is missing" in checked.stdout
+    # the files of a page that is there are checked, and those of one that is not cannot be
+    count = 5 if arrived == "index.json" else 4
+    assert f"pypi: {count} files checked, 2 problems" in checked.stdout
+    for refused in (preview, removal):
+        said = " ".join(refused.stderr.split())
+        assert "pages of pypi are damaged" in said and "nothing can be pruned" in said
+    assert sorted(p.name for p in (run.mirror / "generations").iterdir()) == ["000001", "000002"]
+
+
+@pytest.mark.parametrize("differs", ["/{sha}/", "#sha256={sha}"], ids=["address", "hash"])
+def test_two_pages_that_send_a_client_to_different_files_of_one_name_disagree(
+    run, monkeypatch, differs
+):
+    """The name alone does not say which file a page gives: its address and its hash do."""
+    assert run("sync").exit_code == 0
+    project = run.mirror / "current/pypi/simple/app"
+    name = "app-2.0-py3-none-any.whl"
+    (entry,) = (
+        e
+        for e in json.loads((project / "index.json").read_bytes())["files"]
+        if e["filename"] == name
+    )
+    sha = entry["hashes"]["sha256"]
+    text = (project / "index.html").read_text()
+    assert text.count(differs.format(sha=sha)) == 1
+    put(
+        project / "index.html",
+        text.replace(differs.format(sha=sha), differs.format(sha="0" * 64)).encode(),
+    )
+    candidates = []
+    monkeypatch.setattr(prune_module, "discard", candidates.extend)
+    checked = run("verify")
+    assert checked.exit_code == 1 and "pypi: 4 files checked, 1 problems" in checked.stdout
+    assert f"pypi/simple/app/index.html and index.json disagree about {name}" in checked.stdout
+    for args in (("prune",), ("prune", "--delete")):
+        refused = run(*args)
+        assert refused.exit_code == 1 and "pages of pypi are damaged" in refused.stderr
+    assert candidates == []
+
+
+APART = {
+    "python in json": "the Python that {name} requires",
+    "python in html": "the Python that {name} requires",
+    "withdrawn": "whether {name} is withdrawn",
+    "metadata": "the metadata of {name}",
+}
+
+
+@pytest.mark.parametrize("differs", APART)
+def test_two_pages_that_say_different_things_of_one_file_disagree(run, monkeypatch, differs):
+    """The pages can send a client to the same file and still not say the same of it. Which
+    Python a file requires decides whether `prune` takes it for one that no target can
+    install, and it reads that from the JSON page alone. A copy that brought only the HTML
+    page up to date would have it remove a wheel that the HTML page gives to a client."""
+    assert run("sync").exit_code == 0
+    project = run.mirror / "current/pypi/simple/app"
+    name = "app-2.0-py3-none-any.whl"
+    data = json.loads((project / "index.json").read_bytes())
+    (entry,) = (e for e in data["files"] if e["filename"] == name)
+    text = (project / "index.html").read_text()
+    link = f'#sha256={entry["hashes"]["sha256"]}"'
+    assert text.count(link) == 1 and "data-requires-python" not in text
+    if differs == "python in json":  # 3.12 and 3.13 are the targets, so nothing installs it
+        entry["requires-python"] = ">=3.14"
+    elif differs == "python in html":
+        text = text.replace(link, f'{link} data-requires-python="&gt;=3.14"')
+    elif differs == "withdrawn":
+        entry["yanked"] = "it does not start"
+    else:  # under both of the names that the HTML page gives it
+        was = "sha256=" + entry["core-metadata"]["sha256"]
+        assert text.count(f'metadata="{was}"') == 2
+        text = text.replace(f'metadata="{was}"', 'metadata="sha256=' + "0" * 64 + '"')
+    put(project / "index.json", json.dumps(data).encode())
+    put(project / "index.html", text.encode())
+    files = {p for p in (run.mirror / "pypi/files").rglob("*") if p.is_file()}
+    candidates = []
+    monkeypatch.setattr(prune_module, "discard", candidates.extend)
+    checked = run("verify")
+    preview = run("prune")
+    removal = run("prune", "--delete")
+    assert all(p.is_file() for p in files)
+    assert (checked.exit_code, preview.exit_code, removal.exit_code, candidates) == (
+        1,
+        1,
+        1,
+        [],
+    ), (checked.stdout, removal.stdout, [p.name for p in candidates])
+    said = "pypi/simple/app/index.html and index.json disagree about "
+    said += APART[differs].format(name=name)
+    assert said in checked.stdout and checked.stdout.count("disagree") == 1
+    for refused in (preview, removal):
+        assert said in " ".join(refused.stderr.split())
+        assert "pages of pypi are damaged" in refused.stderr
+    # refused before anything was changed: the pages still list the file
+    assert [p.name for p in (run.mirror / "generations").iterdir()] == ["000001"]
+
+
+@pytest.mark.parametrize("wrong", ["filename", "hash"])
+def test_a_page_whose_name_or_hash_for_a_file_is_not_that_of_its_address_is_refused(
+    run, monkeypatch, wrong
+):
+    """A client and `verify` follow the address. `prune` keeps the file that the name and
+    the hash say, which is another one once they do not belong to the address, and the
+    file a client is sent to would go as one that no page lists."""
+    assert run("sync").exit_code == 0
+    project = run.mirror / "current/pypi/simple/app"
+    name = "app-2.0-py3-none-any.whl"
+    data = json.loads((project / "index.json").read_bytes())
+    (entry,) = (e for e in data["files"] if e["filename"] == name)
+    sha = entry["hashes"]["sha256"]
+    text = (project / "index.html").read_text()
+    assert entry["url"].endswith(f"/{sha}/{name}") and f"/{sha}/{name}#sha256={sha}" in text
+    if wrong == "filename":  # one character of it, and the HTML page is as it was
+        entry["filename"] = name.replace("2.0", "2.1")
+    else:  # in both pages alike, so that they agree with each other
+        entry["hashes"]["sha256"] = "0" * 64
+        put(project / "index.html", text.replace(f"#sha256={sha}", "#sha256=" + "0" * 64).encode())
+    put(project / "index.json", json.dumps(data).encode())
+    files = {p for p in (run.mirror / "pypi/files").rglob("*") if p.is_file()}
+    candidates = []
+    monkeypatch.setattr(prune_module, "discard", candidates.extend)
+    checked = run("verify")
+    preview = run("prune")
+    removal = run("prune", "--delete")
+    assert all(p.is_file() for p in files)
+    assert (checked.exit_code, preview.exit_code, removal.exit_code, candidates) == (
+        1,
+        1,
+        1,
+        [],
+    ), (checked.stdout, [p.name for p in candidates])
+    said = f"pypi/simple/app/index.json gives {entry['filename']} an address that is not where"
+    assert said in checked.stdout and "pypi: 4 files checked, 1 problems" in checked.stdout
+    for refused in (preview, removal):
+        assert said in " ".join(refused.stderr.split())
+        assert "pages of pypi are damaged" in refused.stderr
+    assert [p.name for p in (run.mirror / "generations").iterdir()] == ["000001"]
+
+
+@pytest.mark.parametrize(
+    "page",
+    ["{}", '{"files":null}', "{", '{"files":[{"filename":"app-2.0-py3-none-any.whl"}]}'],
+    ids=["no files", "files that are no list", "cut short", "an entry cut short"],
+)
+@pytest.mark.parametrize("flags", [(), ("--hashes", "--resolve")])
+def test_verify_names_a_page_that_cannot_be_read_whatever_else_it_was_asked_to_check(
+    run, page, flags
+):
+    """What a client can install is read from the same pages. It is not looked into once
+    one of them cannot be read, since that would end in an error that names no page."""
+    assert run("sync").exit_code == 0
+    put(run.mirror / "current/pypi/simple/app/index.json", page.encode())
+    result = run("verify", *flags)
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), result.exception
+    assert "pypi: 2 files checked, 1 problems" in result.stdout
+    assert "pypi/simple/app/index.json does not hold a list of files" in result.stdout
+    unresolved = "What a client can install was not checked" in result.stdout
+    assert unresolved == bool(flags) and " checks, " not in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+def test_the_pages_of_projects_are_read_where_the_list_of_projects_cannot_be(run):
+    """A list of projects that is damaged leaves the pages that are there to go by, and
+    one of those that cannot be read is named beside it, not left to end the check."""
+    assert run("sync").exit_code == 0
+    simple = run.mirror / "current/pypi/simple"
+    put(simple / "index.json", b"{")
+    put(simple / "app/index.json", b"{")
+    result = run("verify", "--hashes", "--resolve")
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), result.exception
+    assert "pypi: 2 files checked, 2 problems" in result.stdout
+    assert "pypi/simple/index.json does not hold a list of projects" in result.stdout
+    assert "pypi/simple/app/index.json does not hold a list of files" in result.stdout
+
+
+def test_a_list_of_projects_that_is_not_text_is_a_problem_like_any_other(run):
+    assert run("sync").exit_code == 0
+    put(run.mirror / "current/pypi/simple/index.html", b"\xff\xfe\x00 not a page")
+    result = run("verify")
+    assert result.exit_code == 1 and "pypi: 4 files checked, 2 problems" in result.stdout
+    assert "pypi/simple/index.html and index.json disagree about app" in result.stdout
+    assert "pypi/simple/index.html and index.json disagree about lib" in result.stdout
+
+
+def test_a_project_page_that_cannot_be_read_is_named_and_nothing_is_pruned_by_it(run):
+    assert run("sync").exit_code == 0
+    project = run.mirror / "current/pypi/simple/app"
+    whole = (project / "index.json").read_bytes()
+    for damaged in (whole[: len(whole) // 2], b'{"files": 3}', b"[]"):
+        put(project / "index.json", damaged)
+        checked = run("verify", "--hashes")
+        assert checked.exit_code == 1, checked.stdout
+        # the files of the pages that can be read are still checked
+        assert "pypi: 2 files checked, 1 problems" in checked.stdout
+        assert "pypi/simple/app/index.json does not hold a list of files" in checked.stdout
+        refused = run("prune", "--delete")
+        assert refused.exit_code == 1 and "pages of pypi are damaged" in refused.stderr
+    put(project / "index.json", whole)
+    assert run("verify", "--hashes").exit_code == 0 and run("prune").exit_code == 0
 
 
 @pytest.mark.parametrize("lost", [False, True], ids=["pages in place", "pages lost and restored"])

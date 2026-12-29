@@ -39,6 +39,8 @@ from urllib.parse import quote, unquote
 
 import aiofiles
 
+from castorwheel import pages
+
 
 def write(path: Path, data: bytes) -> bool:
     """Replace a file in one step, and only when its content differs."""
@@ -81,6 +83,17 @@ CURRENT, GENERATIONS = "current", "generations"
 PAGES = ("index.json", "index.html")
 NEXT = f".{CURRENT}-next"  # the link that becomes `current`, from just before a switch
 LOCK = ".lock"  # in the mirror directory, beside `current`, where no web server looks
+
+
+class Unread(str):
+    """A problem that is a page which cannot be read, said like any other problem.
+
+    Whatever goes on to read the pages one by one, as the check of what a client can
+    install does, would stop at that page with an error that names no page. This is how
+    whoever shows the problems can tell that there is one of this kind among them.
+    """
+
+    __slots__ = ()
 
 
 class Store:
@@ -218,8 +231,16 @@ class Store:
 
         The root page is the promise made to clients, so it is read first and every project
         on it must have both of its pages. Going by the pages that happen to be there would
-        pass a copy that lost some on the way. An index nothing was published to has no
-        pages at all, and that is not a fault.
+        pass a copy that lost some on the way. A project that has a page and is not on the
+        root page is held to the same, whichever of its pages it is that is there. An index
+        nothing was published to has no pages at all, and that is not a fault, unless it
+        holds files: see `unpublished`.
+
+        A project's two pages must also send a client to the same files, and to the files
+        that `prune` keeps for them: see `_apart`. Each page can be sound by itself and
+        still be of another generation than the other, in a copy that brought only one of
+        them up to date. A project whose JSON page cannot be read is named, as `Unread`,
+        and left out, since nothing can be checked by that page.
         """
         if self._at is None:
             return self._settled(Store.catalog)
@@ -227,18 +248,41 @@ class Store:
             return [], [fault]
         simple = self.live / "simple"
         if not simple.is_dir():
-            return [], []
+            fault = self.unpublished()
+            return [], [fault] if fault else []
         here = f"{self.upstream}/simple"
-        bad = [f"{here}/{n} is missing" for n in PAGES if not (simple / n).is_file()]
+        bad: list[str] = [f"{here}/{n} is missing" for n in PAGES if not (simple / n).is_file()]
+        listed = None
         try:
             root = json.loads((simple / "index.json").read_bytes())
             listed = sorted(str(p["name"]) for p in root["projects"])
         except FileNotFoundError:  # said above. What is left of the pages is still checked
-            return self.projects(), bad
+            pass
         except (ValueError, KeyError, TypeError):
-            return self.projects(), [*bad, f"{here}/index.json does not hold a list of projects"]
+            bad.append(f"{here}/index.json does not hold a list of projects")
+        complete = self.projects() if listed is None else self._promised(listed, bad)
+        readable = []
+        for name in sorted(complete):
+            try:
+                bad += self._apart(name)
+            except FileNotFoundError:
+                # It was there a moment ago, so the generation is being cleared away. Said
+                # as a fault and not raised, which is what has `_settled` read again.
+                bad.append(f"{here}/{name}/index.json is missing")
+            except (ValueError, KeyError, TypeError):
+                bad.append(Unread(f"{here}/{name}/index.json does not hold a list of files"))
+            else:
+                readable.append(name)
+        return readable, bad
+
+    def _promised(self, listed: list[str], bad: list[str]) -> list[str]:
+        """The projects that have a JSON page, of those the list of projects names and of
+        those that have a page without being named. What is wrong on the way goes to `bad`.
+        """
+        simple, here = self.live / "simple", f"{self.upstream}/simple"
         with contextlib.suppress(OSError):
-            links = set(re.findall(r'<a href="([^"/]+)/"', (simple / "index.html").read_text()))
+            text = (simple / "index.html").read_bytes().decode("utf-8", "replace")
+            links = set(re.findall(r'<a href="([^"/]+)/"', text))
             for name in sorted(links.symmetric_difference(listed)):
                 bad.append(f"{here}/index.html and index.json disagree about {name}")
         complete = []
@@ -247,10 +291,79 @@ class Store:
             bad += [f"{here}/{name}/{n} is missing, and the index lists {name}" for n in lost]
             if PAGES[0] not in lost:
                 complete.append(name)
-        for name in sorted(set(self.projects()) - set(listed)):
+        # Either page makes a project one that a client who asks for it by name is given,
+        # so a directory with only its HTML page is no less the index's to answer for.
+        held = {page.parent.name for n in PAGES for page in simple.glob(f"*/{n}")}
+        for name in sorted(held - set(listed)):
             bad.append(f"{here}/{name} has pages, but the index does not list {name}")
-            complete.append(name)
-        return sorted(complete), bad
+            lost = [n for n in PAGES if not (simple / name / n).is_file()]
+            bad += [f"{here}/{name}/{n} is missing" for n in lost]
+            if PAGES[0] not in lost:
+                complete.append(name)
+        return complete
+
+    def _apart(self, project: str) -> list[str]:
+        """Where a project's pages do not come to one and the same file, one line a file.
+
+        Three things say which file an entry is: its address, which a client and `check`
+        follow, and its name and hash, from which `unlisted` works out the file to keep.
+        The address must be the one this store gives that name and hash, or the file a
+        client is sent to is not the file that is kept.
+
+        The two pages must then send a client to the same files. The address counts and
+        the hash, not the name alone: a file put in the place of another has the other's
+        name. And they must say the same of each file. `prune` reads the Python a file
+        requires from the JSON page, and would remove a file as one that no target can
+        install while the HTML page gives it to the very clients that can. A page that is
+        not there is `catalog`'s to say.
+        """
+        where = self.live / "simple" / project
+        here = f"{self.upstream}/simple/{project}"
+        entries = pages.files((where / PAGES[0]).read_bytes())
+        bad = [
+            f"{here}/index.json gives {e['filename']} an address that is not where that "
+            "file is kept"
+            for e in entries
+            if e["url"] != self.url(e["hashes"]["sha256"], e["filename"])
+        ]
+        try:
+            linked = pages.linked((where / PAGES[1]).read_bytes())
+        except FileNotFoundError:
+            return bad
+        named = {pages.address(e): pages.said(e) for e in entries}
+        apart = {pages.filename(address) for address in named.keys() ^ linked.keys()}
+        for address in named.keys() & linked.keys():
+            apart |= {
+                about.format(pages.filename(address))
+                for key, about in pages.SAID.items()
+                if (key in named[address], named[address].get(key))
+                != (key in linked[address], linked[address].get(key))
+            }
+        return bad + [f"{here}/index.html and index.json disagree about {x}" for x in sorted(apart)]
+
+    def unpublished(self) -> str | None:
+        """What is wrong when the index holds files and its generation has no pages for it.
+
+        With no pages there is nothing to check, which is how an index looks that nothing
+        was published to, and that is sound. It is not all there is to say once the index
+        holds files. This is then a copy that lost the index's pages on the way, or an
+        index that no sync has published yet, and the pages cannot say which. A sync
+        writes a list of projects for every index it publishes, an empty one too, so an
+        index that is meant to serve nothing is never taken for either.
+
+        Nothing is said where no generation is in use. Nothing at all is published then,
+        which is one thing to say about the mirror and not one about each index.
+        """
+        now = generation(self.mirror)
+        if now is None or (self.live / "simple").is_dir():
+            return None
+        held = sum(1 for path in self.files.rglob("*") if path.is_file())
+        if not held:
+            return None
+        return (
+            f"{self.upstream} holds {held} files, and generation {now} has no list of projects "
+            f"for it at {self.upstream}/simple/{PAGES[0]}. Which files it lists is not known"
+        )
 
     def check(self, *, hashes: bool = False) -> tuple[int, list[str]]:
         """Every listed project must have its pages, and every file a page names must exist,
@@ -631,8 +744,14 @@ def unlisted(mirror: Path) -> dict[str, list[Path]]:
         if files.is_symlink() or not files.is_dir() or upstream in (CURRENT, GENERATIONS):
             continue
         store = Store(mirror, upstream).pinned()
+        # An index with no list of projects lists nothing, and that is no ground for taking
+        # every file it holds: see `Store.unpublished`. It is asked first, since what to do
+        # about it is not what to do about pages that are damaged.
+        if fault := store.unpublished():
+            raise NoList(upstream, f"{fault}, so nothing was pruned")
         # Pages that are damaged say nothing about what they listed. With a project's JSON
-        # page lost, its files would pass for unlisted and be removed for good.
+        # page lost, its files would pass for unlisted and be removed for good. So would a
+        # file that only the HTML page still links, were the JSON page alone gone by.
         if faults := store.catalog()[1]:
             raise RuntimeError(
                 f"{faults[0]}. The pages of {upstream} are damaged, so what they list is not "
@@ -643,23 +762,11 @@ def unlisted(mirror: Path) -> dict[str, list[Path]]:
             for project in store.projects()
             for e in store.entries(project)
         }
-        found = [
+        out[upstream] = [
             path
             for path in sorted(files.rglob("*"))
             if path.is_file() and path.with_name(path.name.removesuffix(".metadata")) not in named
         ]
-        # An index with no list of projects lists nothing, and that is no ground for taking
-        # every file it holds. A sync writes the list for an index it publishes, an empty
-        # one too, so this is a copy that lost the index's pages on the way, or an index
-        # that no sync has published yet.
-        if found and not (store.live / "simple" / PAGES[0]).is_file():
-            raise NoList(
-                upstream,
-                f"{upstream} holds {len(found)} files, and generation {generation(mirror)} has "
-                f"no list of projects for it at {upstream}/simple/index.json. Which files it "
-                "lists is not known, so nothing was pruned",
-            )
-        out[upstream] = found
     return out
 
 

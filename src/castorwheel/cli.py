@@ -26,11 +26,21 @@ from castorwheel.config import Config, ConfigError, load
 from castorwheel.net import FetchError, Net
 from castorwheel.output import LOG, SYSLOG_SOCKET, Out, setup_logging
 from castorwheel.pages import PageError
-from castorwheel.store import CURRENT, Abandoned, NoList, Store, locked, unusable, writing
+from castorwheel.store import (
+    CURRENT,
+    Abandoned,
+    NoList,
+    Store,
+    Unread,
+    locked,
+    unusable,
+    writing,
+)
 from castorwheel.sync import Mirror
 from castorwheel.verify import Case, resolve, steady
 
-Checked = tuple[dict[str, tuple[int, list[str]]], list[Case]]  # each index's files, the cases
+# each index's files, and the cases, or None where what a client can install was not looked into
+Checked = tuple[dict[str, tuple[int, list[str]]], list[Case] | None]
 EXPECTED = (
     ConfigError,
     FetchError,
@@ -232,16 +242,30 @@ def verify(
             out.line(f"{link} is missing, so nothing is published from this directory")
             problems += 1
 
+        def checked(store: Store) -> tuple[int, list[str]]:
+            count, bad = store.check(hashes=hashes)
+            # An index that lost its pages is not to be mended by a sync, which is what
+            # comes to mind: the problem is given with the way back that `prune` gives.
+            lost = store.unpublished()
+            way = _without_a_list(config, store.upstream, "Then run `castorwheel verify` again")
+            return count, [f"{b}. {way}" if b == lost else b for b in bad]
+
         async def once(stores: dict[str, Store]) -> tuple[Checked, bool]:
             # The files and what a client can install are checked in one generation. Files
             # of one beside the dependencies of the next can pass where both of them fail.
             files = {}
             for u in config.upstreams:
-                files[u.name] = await asyncio.to_thread(stores[u.name].check, hashes=hashes)
-            results = await resolve(config, stores, versions=every_version) if with_uv else []
+                files[u.name] = await asyncio.to_thread(checked, stores[u.name])
+            # What a client can install is read from the pages one by one, and would end at
+            # one that cannot be read, in an error that names no page. The page is named
+            # among the files' problems, which is the thing to show.
+            unread = any(isinstance(b, Unread) for _, bad in files.values() for b in bad)
+            results = None
+            if with_uv and not unread:
+                results = await resolve(config, stores, versions=every_version)
             # what would make the command fail, so with --strict a skipped case as well
             faulty = any(bad for _, bad in files.values()) or any(
-                c.problem or (strict and c.skipped) for c in results
+                c.problem or (strict and c.skipped) for c in results or []
             )
             return (files, results), faulty
 
@@ -249,9 +273,14 @@ def verify(
         for name, (count, bad) in files.items():
             report.show_files(out, name, count, bad, limit)
             problems += len(bad)
-        if with_uv:
+        if results is not None:
             report.show_resolution(out, results, limit)
             problems += sum(1 for c in results if c.problem or (strict and c.skipped))
+        elif with_uv:
+            out.line(
+                "What a client can install was not checked: that is read from the same "
+                "pages, and one of them cannot be read"
+            )
         return 1 if problems else 0
 
     _run(ctx, work, lock=False)
@@ -327,16 +356,20 @@ async def pruning(config: Config, out: Out, delete: bool, limit: int) -> int:
     return 0
 
 
-def _without_a_list(config: Config, upstream: str) -> str:
+def _without_a_list(
+    config: Config,
+    upstream: str,
+    look: str = "Then run `castorwheel prune` without --delete and read what it lists",
+) -> str:
     """What to do about an index that holds files and has no list of projects.
 
     A sync is not the way back for an index that served packages. It keeps the releases an
     index served by reading the pages that are there, so with the pages gone, a release
     that has since left the upstream index is not listed again, and its files then count
-    as unlisted. The sync also writes the list, so `prune` would no longer refuse.
+    as unlisted. The sync also writes the list, so `prune` would no longer refuse and
+    `verify` would pass. `look` is what to run once the pages are back.
     """
     restore = "restore its pages from a complete copy of this generation"
-    look = "Then run `castorwheel prune` without --delete and read what it lists"
     if upstream not in {u.name for u in config.upstreams}:
         return (
             f"{upstream} is not in the configuration, so no sync writes its pages: "
