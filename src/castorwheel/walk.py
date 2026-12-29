@@ -5,18 +5,15 @@
 """Decide what to mirror. No I/O: feed answers in, take questions out.
 
 The rule is one lowest version per package for the whole mirror. Every requirement met along the
-way, from any package on any index, that states a lower limit is turned into the oldest version
-it accepts. The package is mirrored from the lowest of those upwards, and the requirements of
-each version kept are followed in turn. There is no solver, so the result never depends on one
-set of versions happening to work together.
+way, from any package on any index, is turned into the oldest version it accepts. The package is
+mirrored from the lowest of those upwards, and the requirements of each version kept are
+followed in turn. There is no solver, so the result never depends on one set of versions
+happening to work together. The client has the solver, and is left every version it could have
+chosen upstream, so that it chooses the same from the mirror.
 
-A requirement without a lower limit ("numpy", "numpy<3") says nothing about how old is old
-enough. It is set aside until everything else is settled, and usually what is kept by then
-satisfies it. A package that only ever gets such requirements is first tried with its newest
-release, to learn what that asks of others, and is then mirrored in full.
-
-"Oldest" prefers versions some target can install without compiling. Otherwise a limit written
-long ago would bring in source releases that no current Python can build.
+A requirement without a lower limit ("numpy", "numpy<3") accepts the first release there is, and
+so brings the package in full. A release that would have to be compiled is a version like any
+other: a newer one that has a wheel does not stand in for it.
 
 A minimum in the configuration is a hard stop: nothing else can pull older versions back in.
 
@@ -184,17 +181,12 @@ class Project:
     available: dict[Version, list[File]] = field(default_factory=dict)
     kept: dict[Version, list[File]] = field(default_factory=dict)
     specs: dict[SpecifierSet, str] = field(default_factory=dict)
-    # The targets on which some requirement that was followed here asks for each of them.
-    where: dict[SpecifierSet, frozenset[Target]] = field(default_factory=dict)
     floor: Version | None = None
     floor_why: str = ""
-    provisional: bool = False  # the floor is only the newest release, nobody has stated a limit yet
     declared: set[str] = field(default_factory=set)
     requirements: dict[str, str] = field(
         default_factory=dict
     )  # requirement text -> file it came from
-    # What `Walk._serves` found for each version, kept as it is the same for every requirement.
-    serves: dict[Version, frozenset[Target]] = field(default_factory=dict)
     # Files left alone for now because they are inside the cool-down, by version, and the
     # versions let through it because they fix a vulnerability, with what they fix.
     cooling: dict[Version, list[File]] = field(default_factory=dict)
@@ -403,10 +395,6 @@ def _same(text: str, version: Version) -> bool:
         return False
 
 
-def has_lower_limit(spec: SpecifierSet) -> bool:
-    return any(s.operator in (">=", ">", "==", "~=", "===") for s in spec)
-
-
 EVERY = frozenset(range(LAST + 1))  # the patch releases of one Python version
 
 
@@ -539,24 +527,12 @@ class Walk:
         self.invalid: dict[str, str] = {}
         self.idle: list[tuple[str, str]] = []  # (upstream, requirement) that no target wants
         self._queue: deque[WantPage | WantInfo] = deque()
-        self._unanswered = 0
-        self._open_ended: list[tuple[Project, SpecifierSet]] = []
         self._files: dict[tuple[Key, str], File] = {}
         # Each requirement as read, once, with `_extras_named` of its marker. Then whether
         # it applies, for each set of the extras in play that can decide that.
         self._read: dict[str, tuple[Requirement | None, frozenset[str] | None]] = {}
-        self._relevant_memo: dict[tuple[str, frozenset[str]], frozenset[Target]] = {}
-        self._everywhere = frozenset(targets)
-        # The marker environments of each target, on its first and on a late patch release.
-        # Targets that are the same to a marker share theirs, so that each is asked once.
-        shared: dict[tuple[tuple[str, str], ...], dict[str, str]] = {}
-        self._envs = {
-            t: [
-                shared.setdefault(tuple(sorted(env.items())), env)
-                for env in map(t.environment, (0, LAST))
-            ]
-            for t in targets
-        }
+        self._relevant_memo: dict[tuple[str, frozenset[str]], bool] = {}
+        self._envs = self._environments("")
 
         named: dict[Key, list[Requirement]] = {}
         for u in upstreams:  # every configured limit is known before anything is followed
@@ -587,8 +563,7 @@ class Walk:
 
         Ends when nothing more can be asked until an answer is fed in, or at all.
         """
-        while self._queue or (not self._unanswered and self._settle()):
-            self._unanswered += 1
+        while self._queue:
             yield self._queue.popleft()
 
     def file(self, q: WantInfo) -> File:
@@ -604,7 +579,6 @@ class Walk:
     ) -> None:
         """`held` names the files the mirror already serves, and `fixes` the versions that
         `security_fixes` found. Neither waits for the cool-down. `begun` is as there."""
-        self._unanswered -= 1
         p = self.projects[key]
         if page is None:
             p.missing = True
@@ -732,12 +706,10 @@ class Walk:
         return bool(late)
 
     def feed_info(self, key: Key, filename: str, info: Info) -> None:
-        self._unanswered -= 1
         p = self.projects[key]
         f = self._files[key, filename]
         if f.is_wheel and not f.requires_python and info.requires_python:
             f.requires_python = info.requires_python  # PyTorch's pages leave it out
-            self._learned(p, f)
         new = {canonicalize_name(e) for e in info.extras} - p.declared - self.skip_extras
         p.declared |= new
         if not info.complete:
@@ -750,12 +722,10 @@ class Walk:
             self._follow(p, text)
         if self.build_tools:
             for text in info.build:
-                r, on = self._relevant(text, frozenset())
-                if r is not None and on:
-                    self._reach(key, r, f"{filename} (to build)", on)
+                if r := self._relevant(text, frozenset()):
+                    self._reach(key, r, f"{filename} (to build)")
 
     def feed_unreadable(self, key: Key, filename: str, reason: str) -> None:
-        self._unanswered -= 1
         self.unreadable.append((key, filename, reason))
 
     def security_fixes(
@@ -908,8 +878,7 @@ class Walk:
             self._queue.append(WantPage(key))
         return self.projects[key]
 
-    def _reach(self, source: Key, r: Requirement, why: str, on: frozenset[Target]) -> None:
-        """Follow a requirement to the package it names. `on` is the targets it applies to."""
+    def _reach(self, source: Key, r: Requirement, why: str) -> None:
         name = canonicalize_name(r.name)
         for upstream in self.route(name, source.upstream):
             p = self._project(Key(upstream, name), why)
@@ -918,153 +887,37 @@ class Walk:
                 p.extras |= extras
                 for text in list(p.requirements):
                     self._follow(p, text)
-            self._require(p, r.specifier, why, on)
+            self._require(p, r.specifier, why)
 
-    def _require(self, p: Project, spec: SpecifierSet, why: str, on: frozenset[Target]) -> None:
-        before = p.where.get(spec, frozenset())
-        p.where[spec] = before | on
+    def _require(self, p: Project, spec: SpecifierSet, why: str) -> None:
         if spec not in p.specs:
             p.specs[spec] = why
             if p.page is not None:
                 self._consider(p, spec)
-        elif not on <= before and p.page is not None and self._left_open(p):
-            self._consider(p, spec)  # asked on a target more, which may be one left open
 
     def _consider(self, p: Project, spec: SpecifierSet) -> None:
-        if has_lower_limit(spec):
-            self._lower(p, spec)
-        else:
-            self._open_ended.append((p, spec))
-
-    def _settle(self) -> bool:
-        """Everything with a lower limit is dealt with, so turn to the open-ended requirements."""
-        waiting = sorted(self._open_ended, key=lambda w: (str(w[0].key), str(w[1])))
-        for p, _ in waiting:
-            if not p.kept and p.available:
-                usable = [
-                    v
-                    for v, fs in p.available.items()
-                    if not v.is_prerelease and any(f.is_wheel for f in fs)
-                ]
-                self._keep_from(p, (usable or list(p.available))[-1], p.why)
-                p.provisional = True
-        if self._queue:
-            return True
-        self._open_ended = []
-        for p, spec in waiting:
-            if p.provisional or not any(accepts(spec, v) for v in p.kept):
-                self._lower(p, spec)
-            elif (low := self._short(p, spec)) is not None:
-                self._keep_from(p, low, p.specs[spec])
-        return bool(self._queue)
-
-    def _short(self, p: Project, spec: SpecifierSet) -> Version | None:
-        """Where to keep the package from, when what is kept meets a requirement and still
-        leaves a target without a file. None when it leaves none.
-
-        A requirement that has no lower limit settles for the versions others need, and one
-        that has a limit starts at the oldest wheel it accepts. A version is no use to a
-        target that cannot install any file of it, though, and who asks may be on just
-        that target: the package is kept from 2 for Python 3.12, 2 has a wheel for 3.12
-        alone, and what asks for it now is only installed on 3.13. So each target is to
-        find a file among the versions the requirement accepts, where there is one to be
-        found, and the package is kept from as far back as that takes and no further.
-
-        Which targets the requirement comes from is not known, so this is every target. A
-        file counts for a target the configuration leaves its version open to, when some
-        patch release of the target's Python can install it. A withdrawn file does not
-        count: only a requirement that names its version reads it, and that one has the
-        version kept as it is. Nor does a pre-release, for a requirement that would not
-        take one while there is a final release to choose.
-
-        On a target that the configuration leaves open for a package it names, all of
-        that is not enough, and the requirement brings every version it accepts there:
-        see `_left_open`.
-        """
-        accepted = [v for v in p.available if accepts(spec, v)]
-        # Where the configuration leaves a target open: the oldest version there is for it.
-        anywhere = self._left_open(p) & p.where.get(spec, frozenset())
-        first = next((v for v in accepted if self._serves(p, v) & anywhere), None)
-        if first is not None and first not in p.kept:
-            return first  # and with it everything after, which is all that the rest could ask
-        if not spec.prereleases:
-            accepted = [v for v in accepted if not v.is_prerelease] or accepted
-        served = frozenset[Target]().union(*(self._serves(p, v) for v in accepted if v in p.kept))
-        low = None
-        for version in reversed(accepted):  # newest first, and what is not kept is all older
-            if len(served) == len(self.targets):
-                break
-            if version not in p.kept and (more := self._serves(p, version) - served):
-                served, low = served | more, version
-        return low
-
-    def _serves(self, p: Project, version: Version) -> frozenset[Target]:
-        """The targets that find a file of this version, for a requirement that does not
-        name the version: see `_short`."""
-        if version not in p.serves:
-            free = self._free(p, version)
-            p.serves[version] = frozenset(
-                t for f in p.available[version] if not f.yanked for t in fits(f, free)
-            )
-        return p.serves[version]
-
-    def _learned(self, p: Project, f: File) -> None:
-        """A wheel's Requires-Python has only now become known, from the wheel itself.
-
-        Until then it was taken for a file that every release of a Python can install.
-        Where that was counted for a requirement and is not so, each requirement for the
-        package is looked at again, as `_short` may now find a target left without a
-        file. So what is kept does not depend on what was read first.
-        """
-        version = file_version(f)
-        before = p.serves.pop(version, None) if version is not None else None
-        if version is not None and before is not None and before != self._serves(p, version):
-            for spec in list(p.specs):
-                self._consider(p, spec)
-
-    def _left_open(self, p: Project) -> frozenset[Target]:
-        """The targets that the configuration leaves open for a package it names, on all
-        patch releases of their Python or on some.
-
-        Such a package was once mirrored from its first release, so whatever asked for it
-        on such a target had every version to choose from. It now starts where the
-        configuration does, and an older version comes back only for a requirement that is
-        asked there. That requirement brings every version it accepts that the target can
-        install, and not just enough for the target to have a file, because which of them
-        a client takes is not for this requirement alone to say. It can come with `lib<3`
-        from one package and `lib!=2` from another, or with a package that the newer
-        versions of `lib` cannot be installed beside, and the version it ends up with is
-        then older than any that one requirement would have kept. To tell which, the walk
-        would have to resolve as the client does. So it keeps what the client had before.
-
-        Everywhere else the versions come from requirements that state a limit, as they
-        always did, and nothing is lost by going no further than a target needs.
-        """
-        if not p.named:
-            return frozenset()
-        return frozenset(t for t in self.targets if t not in p.limits or t in p.open)
-
-    def _lower(self, p: Project, spec: SpecifierSet) -> None:
         """Bring the package's lowest version down to the oldest one this requirement accepts.
 
-        That is the oldest with a wheel, where there is one. A release before it, which
-        would have to be compiled, is passed over unless it has the only file for a target:
-        `_short` says so, as it does for a requirement that has no lower limit.
+        Every version from there upwards is kept, and what each of them needs is followed
+        in turn. That is more than the requirement needs by itself, and is meant to be.
+        Which version a client ends up with is for the client to work out, from everything
+        it installs together: `lib<3` from one package and `lib!=2` from another leave it
+        `lib` 1, and so does a package that the newer versions of `lib` cannot be installed
+        beside. A mirror that kept only what each requirement would choose alone gives
+        such a client another version than upstream does, or none. So nothing is passed
+        over: not for a requirement that states no lower limit, which brings every version
+        there is, and not a release that has no wheel, which a newer wheel does not stand
+        in for. What bounds it is what the configuration says: `[minimums]`, the limits it
+        gives for a package it names, the targets, the source archives and the cool-down,
+        all of which `Project.available` has left out already.
         """
         accepted = [v for v in p.available if accepts(spec, v)]
         if not accepted:
             self.unmet[p.key, str(spec)] = p.specs[spec]
             return
-        self._keep_from(
-            p,
-            next((v for v in accepted if any(f.is_wheel for f in p.available[v])), accepted[0]),
-            p.specs[spec],
-        )
-        if (low := self._short(p, spec)) is not None:
-            self._keep_from(p, low, p.specs[spec])
+        self._keep_from(p, accepted[0], p.specs[spec])
 
     def _keep_from(self, p: Project, low: Version, why: str) -> None:
-        p.provisional = False
         if p.floor is not None and p.floor <= low:
             return
         p.floor, p.floor_why = low, why
@@ -1078,19 +931,17 @@ class Walk:
 
     def _follow(self, p: Project, text: str) -> None:
         extras = frozenset(p.declared | p.extras if p.all_extras else p.extras)
-        r, on = self._relevant(text, extras)
-        if r is not None and on:
-            self._reach(p.key, r, p.requirements[text], on)
+        if r := self._relevant(text, extras):
+            self._reach(p.key, r, p.requirements[text])
 
-    def _relevant(
-        self, text: str, extras: frozenset[str]
-    ) -> tuple[Requirement | None, frozenset[Target]]:
-        """The requirement, and the targets it applies on with none or one of these extras.
+    def _environments(self, marker: str) -> list[dict[str, str]]:
+        """Every marker environment the targets have between them that this marker could
+        tell apart: each target on each of `Target.patches`, and each environment once."""
+        found = (t.environment(patch) for t in self.targets for patch in t.patches(marker))
+        return list({tuple(sorted(e.items())): e for e in found}.values())
 
-        It applies on a target when it does on any patch release of its Python that the
-        marker could tell from the others: see `Target.patches`. No requirement when the
-        text cannot be read as one.
-        """
+    def _relevant(self, text: str, extras: frozenset[str]) -> Requirement | None:
+        """The requirement, if it applies on some target with none or one of these extras."""
         if text not in self._read:
             try:
                 read = Requirement(text)
@@ -1103,28 +954,17 @@ class Walk:
                 self._read[text] = None, frozenset()
         r, named = self._read[text]
         if r is None or r.marker is None:
-            return r, self._everywhere
+            return r
         # Only the extras that can change the answer are part of what is remembered, so
         # that an extra asked for later is tried, and one that cannot matter is not.
         memo = (text, extras if named is None else extras & named)
         if memo not in self._relevant_memo:
-            marker, said = r.marker, dict[int, bool]()  # each environment is asked once
-
-            def applies(env: dict[str, str]) -> bool:
-                if id(env) not in said:
-                    said[id(env)] = any(
-                        marker.evaluate({**env, "extra": x}) for x in ("", *memo[1])
-                    )
-                return said[id(env)]
-
-            envs = self._envs
-            if PATCH.search(str(marker)):
-                envs = {
-                    t: [t.environment(patch) for patch in t.patches(str(marker))]
-                    for t in self.targets
-                }
-            self._relevant_memo[memo] = frozenset(t for t in envs if any(map(applies, envs[t])))
-        return r, self._relevant_memo[memo]
+            marker = str(r.marker)
+            envs = self._environments(marker) if PATCH.search(marker) else self._envs
+            self._relevant_memo[memo] = any(
+                r.marker.evaluate({**e, "extra": x}) for e in envs for x in ("", *memo[1])
+            )
+        return r if self._relevant_memo[memo] else None
 
     # -------------------------------------------------------------- results
     def unavailable(self) -> dict[str, dict[str, list[str]]]:

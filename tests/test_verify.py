@@ -1665,3 +1665,59 @@ def test_a_version_is_there_for_a_client_that_cannot_have_the_newer_ones(tmp_pat
     assert not done.failed and not mirror.walk.gaps()
     assert sorted(listed(cfg, "lib")) == [name for name, _ in lib]
     assert set(outcome(cfg).values()) == {"ok"}
+
+
+def locked(tmp_path, source, *lines, python="3.13"):
+    """The versions uv chooses for these lines, by package, from where `source` tells it to look."""
+    options = ["-q", "--offline", "--no-config", "--no-header", "--no-annotate"]
+    target = ["--python-version", python, "--python-platform", "x86_64-manylinux_2_40"]
+    asked = subprocess.run(
+        ["uv", "pip", "compile", "-", *options, "--no-python-downloads", *target, *source],
+        input="\n".join(lines),
+        text=True,
+        capture_output=True,
+        env={"PATH": os.environ["PATH"], "UV_CACHE_DIR": str(tmp_path / "uv-locked")},
+    )
+    assert asked.returncode == 0, asked.stderr
+    return dict(line.split("==") for line in asked.stdout.split())
+
+
+def both(tmp_path, cfg, index, *lines):
+    """What uv chooses for these lines from all that upstream has, and what from the mirror."""
+    upstream = tmp_path / "upstream"
+    upstream.mkdir(exist_ok=True)
+    for files in index.projects.values():
+        for name, data in files.items():
+            (upstream / name).write_bytes(data)
+    mirror = (Store(cfg.mirror, "pypi").live / "simple").resolve().as_uri()
+    return (
+        locked(tmp_path, ["--no-index", "--find-links", str(upstream)], *lines),
+        locked(tmp_path, ["--default-index", mirror], *lines),
+    )
+
+
+@needs_uv
+def test_a_client_is_given_by_the_mirror_the_versions_it_is_given_upstream(tmp_path):
+    """Decision on #37. To change only the index is to get the same versions.
+
+    `p` and `q` are mirrored, and a client installs either or both. Each by itself takes
+    `r` 2. The two together need `s` 2, which `r` 2 will not have, so they take `r` 1: a
+    version that neither needs alone. And `p` alone takes `s` 1, which only the two
+    requirements for `s` that it comes with, each from another package, leave it with.
+    """
+    cfg = config(tmp_path, '"p", "q"')
+    index = Index("pypi.test")
+    index.add("p", wheel("p", "1", ["r", "s<=2"]))
+    index.add("q", wheel("q", "1", ["r", "s>=2"]))
+    index.add("r", wheel("r", "1", ["s"]), wheel("r", "2", ["s!=2"]))
+    index.add("s", *(wheel("s", version) for version in "123"))
+    mirror, done = sync(cfg, index)
+    assert not done.failed and not mirror.walk.gaps()
+    chosen = {
+        ("p",): {"p": "1", "r": "2", "s": "1"},
+        ("q",): {"q": "1", "r": "2", "s": "3"},
+        ("p", "q"): {"p": "1", "q": "1", "r": "1", "s": "2"},
+    }
+    for asked, versions in chosen.items():
+        assert both(tmp_path, cfg, index, *asked) == (versions, versions), asked
+    assert set(outcome(cfg).values()) == {"ok"}
