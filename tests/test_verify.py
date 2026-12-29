@@ -1622,3 +1622,46 @@ def test_a_dependency_finds_a_version_for_the_patch_releases_of_an_open_python(t
     assert sorted(listed(cfg, "lib")) == [old[0], new[0]]
     assert uv_itself(cfg, tmp_path, "client", python="3.12.0")
     assert set(outcome(cfg).values()) == {"ok"}
+
+
+@needs_uv
+@pytest.mark.parametrize(
+    "second", ["plugin", "lib!=2; python_version == '3.12'", "lib!=2; extra == 'fast'"]
+)
+def test_requirements_one_client_has_together_find_the_version_that_meets_them_all(
+    tmp_path, second
+):
+    """Review of #37. `lib` is configured for 3.13 alone. On 3.12 `client` comes with
+    `lib<3` and, from its plugin, by a marker or for an extra, with `lib!=2`. A kept
+    version meets each of the two, and only `lib` 1 meets both."""
+    written = ["lib>=2; python_version >= '3.13'", "client; python_version == '3.12'"]
+    cfg = config(tmp_path, ", ".join(f'"{r}"' for r in written))
+    cfg = replace(cfg, targets=targets.build(["3.12", "3.13"], ["manylinux_2_40_x86_64"]))
+    index = Index("pypi.test")
+    lib = [wheel("lib", version) for version in "123"]
+    index.add("lib", *lib)
+    index.add("client", wheel("client", "1", ["lib<3", second], extras=["fast"]))
+    index.add("plugin", wheel("plugin", "1", ["lib!=2"]))
+    mirror, done = sync(cfg, index)
+    assert not done.failed and not mirror.walk.gaps()
+    assert sorted(listed(cfg, "lib")) == [name for name, _ in lib]
+    assert set(outcome(cfg).values()) == {"ok"}
+
+
+@needs_uv
+def test_a_version_is_there_for_a_client_that_cannot_have_the_newer_ones(tmp_path):
+    """Review of #37. `client` asks for any `lib`, and for an `other` that `lib` 2 and 3
+    cannot go with. Nothing that is asked of `lib` says so, and a client still ends up
+    with `lib` 1: what it takes depends on everything else it installs."""
+    written = ["lib>=2; python_version >= '3.13'", "client; python_version == '3.12'"]
+    cfg = config(tmp_path, ", ".join(f'"{r}"' for r in written))
+    cfg = replace(cfg, targets=targets.build(["3.12", "3.13"], ["manylinux_2_40_x86_64"]))
+    index = Index("pypi.test")
+    lib = [wheel("lib", "1"), wheel("lib", "2", ["other>=2"]), wheel("lib", "3", ["other>=2"])]
+    index.add("lib", *lib)
+    index.add("other", wheel("other", "1"), wheel("other", "2"))
+    index.add("client", wheel("client", "1", ["lib", "other<2"]))
+    mirror, done = sync(cfg, index)
+    assert not done.failed and not mirror.walk.gaps()
+    assert sorted(listed(cfg, "lib")) == [name for name, _ in lib]
+    assert set(outcome(cfg).values()) == {"ok"}
