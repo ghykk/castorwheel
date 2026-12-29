@@ -609,6 +609,33 @@ def test_a_deadline_is_said_in_utc_whatever_zone_the_index_wrote_the_upload_in(t
     assert walk.gaps()[0][2].endswith("inside its cool-down until 2027-01-02")
 
 
+def test_a_waiting_file_for_other_patch_releases_than_the_requirement_is_not_waited_for():
+    """Review of #37. The requirement is for 3.13.2 and the wheel for 3.13.4 onwards. No
+    wait brings that client anything, which is for `unavailable` to say."""
+    asked = "lib; python_full_version == '3.13.2'"
+    on_313 = "python 3.13 on ubuntu-24.04-x86_64"
+
+    def fed(*files):
+        walk = Walk(
+            LINUX, [Upstream("pypi", "https://p/", (asked,))], cooldown=Cooldown(7), now=NOW
+        )
+        (q,) = walk.questions()
+        walk.feed_page(q.key, Page("lib", list(files)))
+        return walk
+
+    late = File(named("lib", "1"), "https://f/1", requires_python=">=3.13.4", upload_time=ago(2))
+    walk = fed(late)
+    assert walk.gaps() == [] and walk.unavailable()["pypi"] == {asked: [on_313]}
+    # One that the client can install is waited for, though an older file is through
+    # that it cannot install.
+    for first in (late, replace(late, upload_time=ago(30))):
+        walk = fed(first, File(named("lib", "2"), "https://f/2", upload_time=ago(3)))
+        (gap,) = walk.gaps()
+        said = f"the configuration for {on_313}. 2 would do, and is inside its cool-down"
+        assert gap[2] == f"{said} until 2027-01-01"
+        assert walk.unavailable()["pypi"] == {}
+
+
 def two_pythons(tmp_path, ages, now=NOW):
     """`app==1.0` for Python 3.12 and 3.13 on Windows. {tag, or "" for the source archive:
     its age in days, or None for no upload time}. Gives the configuration and the gaps."""

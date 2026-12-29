@@ -44,6 +44,11 @@ MANYLINUX = re.compile(r"manylinux_(\d+)_(\d+)_(\w+)")
 # version with or without one: 3.13 is 3.13.0, so `> "3.13"` is a bound at the first release.
 PATCH = re.compile(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)")
 BOUND = re.compile(r"(?<![\d.])(\d+)\.(\d+)(?:\.(\d+))?")
+# `in` looks for one side in the other as text, so "3.13.1" is in "3.13.10".
+WITHIN = re.compile(
+    r"(?:python_full|implementation)_version\s+(?:not\s+)?in\b"
+    r"|\bin\s+(?:python_full|implementation)_version\b"
+)
 LAST = 99  # stands for a late patch release of a Python: later than any that has been made
 
 
@@ -172,7 +177,13 @@ class Target:
         A version written without a patch number names the first release, as 3.13 is
         3.13.0. So `> "3.13"` is tried on 3.13.1 as `> "3.13.0"` is, and whoever goes by
         the first release a marker holds for finds 3.13.1 for both.
+
+        That is so for a marker that compares versions. One written with `in` looks for
+        the release in a text, and `in "3.13.10"` holds for 3.13.1 as well, which is not
+        beside a release it names. Such a marker is tried on every patch release.
         """
+        if WITHIN.search(marker):
+            return tuple(range(LAST + 1))
         named = {int(z or 0) for x, y, z in BOUND.findall(marker) if f"{x}.{y}" == self.python}
         around = {patch + step for patch in named for step in (-1, 0, 1)}
         return tuple(sorted(patch for patch in {0, LAST, *around} if patch >= 0))

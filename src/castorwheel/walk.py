@@ -50,7 +50,7 @@ from packaging.version import InvalidVersion, Version
 
 from castorwheel.dists import Info
 from castorwheel.pages import Advisory, File, Page
-from castorwheel.targets import LAST, PATCH, Target
+from castorwheel.targets import LAST, PATCH, WITHIN, Target
 
 # A version that passes its cool-down as a security fix does so with the files of its release:
 # those uploaded within this long of its first one. Of 493 releases of 20 much used packages,
@@ -171,6 +171,8 @@ class Project:
     # Each limit has the versions it names, by `limits_on`. A target in `open` has patch
     # releases as well that nothing is configured for, and those take any version.
     limits: dict[Target, dict[SpecifierSet, frozenset[Version]]] = field(default_factory=dict)
+    # The patch releases of each target's Python that each of its limits is asked on.
+    spans: dict[Target, dict[SpecifierSet, frozenset[int]]] = field(default_factory=dict)
     open: set[Target] = field(default_factory=set)
     extras: set[str] = field(default_factory=set)
     all_extras: bool = False
@@ -372,6 +374,20 @@ def limits_on(
     return limits
 
 
+def spans(
+    requirements: Iterable[Requirement], target: Target
+) -> dict[SpecifierSet, frozenset[int]]:
+    """The patch releases of the target's Python on which each limit of `limits_on` is the
+    one asked. A file that none of them can install does nothing for that limit."""
+    requirements = list(requirements)
+    on = [held(r, target) for r in requirements]
+    out: dict[SpecifierSet, frozenset[int]] = {}
+    for patch in sorted(frozenset[int]().union(*on)):
+        limit = combined(r for r, there in zip(requirements, on, strict=True) if patch in there)
+        out[limit] = out.get(limit, frozenset()) | {patch}
+    return out
+
+
 def accepts(spec: SpecifierSet, version: Version) -> bool:
     """Whether some client takes this version for this specifier.
 
@@ -426,6 +442,19 @@ def fits(f: File, targets: list[Target]) -> frozenset[Target]:
         return frozenset(able)
     tags = parse_wheel_filename(f.filename)[3]
     return frozenset(t for t in able if not t.tags.isdisjoint(tags))
+
+
+def reaches(f: File, wanting: Mapping[Target, frozenset[int]]) -> frozenset[Target]:
+    """The targets that could install this file on one of the patch releases given for them.
+
+    That is `fits` for a requirement that is only asked on some patch releases of a
+    Python: a wheel for 3.13.4 onwards is nothing to a requirement for 3.13.2.
+    """
+    return frozenset(
+        t
+        for t in fits(f, list(wanting))
+        if releases(f.requires_python or "", t.python) & wanting[t]
+    )
 
 
 def select(page: Page, targets: list[Target], sdists: str) -> dict[Version, list[File]]:
@@ -554,6 +583,7 @@ class Walk:
             for t in targets:
                 if limits := limits_on(requirements, t):
                     p.limits[t] = limits
+                    p.spans[t] = spans(requirements, t)
                     if any(not applying for _, applying in clients(requirements, t)):
                         p.open.add(t)
 
@@ -631,27 +661,33 @@ class Walk:
         # What the configuration asks for and no version meets is said, and the rest goes on.
         # That is a PyTorch build that has no torchaudio yet, or two requirements that apply
         # to the same target and contradict each other.
-        asked: dict[str, tuple[list[Target], set[Version]]] = {}
+        asked: dict[str, tuple[dict[Target, frozenset[int]], set[Version]]] = {}
         for t, limits in p.limits.items():
             for limit, names in limits.items():
-                wanting, named = asked.setdefault(str(limit & p.hard), ([], set()))
-                wanting.append(t)
+                wanting, named = asked.setdefault(str(limit & p.hard), ({}, set()))
+                on = p.spans[t].get(limit, EVERY)
+                wanting[t] = wanting.get(t, frozenset()) | on
                 named.update(names)
         for text, (wanting, named) in asked.items():
             limit = SpecifierSet(text)
             # A withdrawn file serves the requirement that names its version, and no other.
+            # Nor does a file serve a requirement for other patch releases than its own.
             served = {
                 t
                 for v, files in p.available.items()
                 if accepts(limit, v)
                 for f in files
                 if not f.yanked or v in named
-                for t in fits(f, wanting)
+                for t in reaches(f, wanting)
             }
-            behind = [t for t in wanting if t not in served]
+            behind = {t: on for t, on in wanting.items() if t not in served}
             waiting = self._stall(p, limit, named, behind, usable, waits, held) if waits else False
-            if not waiting and not any(accepts(limit, v) for v in p.available):
-                self.unmet[key, text] = self._configured(wanting)
+            # A version that is waiting and is for other clients than these is still a
+            # version that meets the requirement. It is no gap once it is through, and so
+            # none before: that these clients have nothing is for `unavailable` to say.
+            versions = (*p.available, *p.cooling)
+            if not waiting and not any(accepts(limit, v) for v in versions):
+                self.unmet[key, text] = self._configured(list(wanting))
         for spec in list(p.specs):
             self._consider(p, spec)
 
@@ -665,7 +701,7 @@ class Walk:
         p: Project,
         limit: SpecifierSet,
         named: Collection[Version],
-        behind: list[Target],
+        behind: dict[Target, frozenset[int]],
         usable: dict[Version, list[File]],
         waits: Collection[str],
         held: Collection[str],
@@ -692,7 +728,9 @@ class Walk:
                 mine = [
                     f
                     for f in files
-                    if f.filename in waits and (not f.yanked or version in named) and fits(f, [t])
+                    if f.filename in waits
+                    and (not f.yanked or version in named)
+                    and reaches(f, {t: behind[t]})
                 ]
                 if mine and accepts(limit, version):
                     opens[version] = self._opens(p.key, mine, held)
@@ -960,7 +998,8 @@ class Walk:
         memo = (text, extras if named is None else extras & named)
         if memo not in self._relevant_memo:
             marker = str(r.marker)
-            envs = self._environments(marker) if PATCH.search(marker) else self._envs
+            by_patch = PATCH.search(marker) or WITHIN.search(marker)
+            envs = self._environments(marker) if by_patch else self._envs
             self._relevant_memo[memo] = any(
                 r.marker.evaluate({**e, "extra": x}) for e in envs for x in ("", *memo[1])
             )

@@ -355,6 +355,27 @@ def test_requirements_are_held_together_only_on_the_patch_releases_they_share():
     ]
 
 
+def test_a_marker_that_looks_for_the_release_in_a_text_is_tried_on_every_patch_release():
+    """Review of #37. `in` compares as text, so `in '3.13.10'` holds on 3.13.1 as well, a
+    release that the marker does not name and that is not beside one it names."""
+    _, new = LINUX
+    assert new.patches("python_full_version in '3.13.10'") == tuple(range(100))
+    assert new.patches("'13.1' not in python_full_version") == tuple(range(100))
+    assert new.patches("sys_platform in 'linux' and python_full_version > '3.13.2'") == (
+        *(0, 1, 2, 3),
+        99,
+    )
+    clash = ["lib==1; python_full_version in '3.13.10'", "lib==2; python_full_version in '3.13.12'"]
+    assert limits(new, *clash) == ["==1,==2", "==1", "==2"]  # on 3.13.1, 3.13.10 and 3.13.12
+    walk = run(clash, {"lib": {"1": Info(), "2": Info()}})
+    assert [(str(k), s, why) for k, s, why in walk.gaps()] == [
+        ("pypi/lib", "==1,==2", "the configuration for python 3.13 on ubuntu-24.04-x86_64")
+    ]
+    # A dependency's marker is read the same way.
+    index = {"a": {"1": Info(["lib; '13.1' in python_full_version"])}, "lib": {"1": Info()}}
+    assert kept(run(["a"], index), "lib") == ["1"]
+
+
 def test_patch_releases_that_nothing_is_configured_for_take_what_a_dependency_needs():
     """Review of #37. `lib==2` is for releases before 3.13.2. Later ones are free, and are
     not a reason to start from the oldest version there is."""
