@@ -1461,18 +1461,20 @@ def test_the_first_release_after_a_bound_is_the_same_however_the_bound_is_writte
 
 
 class Bounded(Index):
-    """An index that gives a Requires-Python for every file, as PyPI does, or for some."""
+    """An index that gives a Requires-Python for every file, as PyPI does, or for some:
+    those whose names end with `only`, or one bound for each start of a name."""
 
     def __init__(self, host, bound, only=""):
         super().__init__(host)
-        self.bound, self.only = bound, only
+        self.bounds, self.only = bound if isinstance(bound, dict) else {"": bound}, only
 
     def page(self, project):
         kind, body = super().page(project)
         data = json.loads(body)
         for f in data["files"]:
-            if f["filename"].endswith(self.only):
-                f["requires-python"] = self.bound
+            for start, bound in self.bounds.items():
+                if f["filename"].startswith(start) and f["filename"].endswith(self.only):
+                    f["requires-python"] = bound
         return kind, json.dumps(data).encode()
 
 
@@ -1577,4 +1579,23 @@ def test_a_dependency_finds_a_wheel_for_the_python_the_configuration_leaves_open
     assert not done.failed and not mirror.walk.gaps()
     assert sorted(listed(cfg, "lib")) == ([old[0], new[0]] if asked else [new[0]])
     assert uv_itself(cfg, tmp_path, "client") == bool(asked)
+    assert set(outcome(cfg).values()) == {"ok"}
+
+
+@needs_uv
+@pytest.mark.parametrize("asked", ["lib", "lib<3", "lib>=1"])
+def test_a_dependency_finds_a_version_for_the_patch_releases_of_an_open_python(tmp_path, asked):
+    """Review of #37. `lib` is configured for 3.13 alone, and 2 is for 3.12.2 onwards.
+    `client` is for 3.12.0 and 3.12.1, so what it asks for there is `lib` 1."""
+    written = ["lib>=2; python_version >= '3.13'", "client; python_version == '3.12'"]
+    cfg = config(tmp_path, ", ".join(f'"{r}"' for r in written))
+    cfg = replace(cfg, targets=targets.build(["3.12", "3.13"], ["manylinux_2_40_x86_64"]))
+    index = Bounded("pypi.test", {"lib-2-": ">=3.12.2", "client-": "<3.12.2"})
+    old, new = wheel("lib", "1"), wheel("lib", "2", python=">=3.12.2")
+    index.add("lib", old, new)
+    index.add("client", wheel("client", "1", [asked], python="<3.12.2"))
+    mirror, done = sync(cfg, index)
+    assert not done.failed and not mirror.walk.gaps()
+    assert sorted(listed(cfg, "lib")) == [old[0], new[0]]
+    assert uv_itself(cfg, tmp_path, "client", python="3.12.0")
     assert set(outcome(cfg).values()) == {"ok"}

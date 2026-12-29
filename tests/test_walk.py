@@ -35,11 +35,13 @@ from castorwheel.walk import (
 LINUX = build(["3.12", "3.13"], ["ubuntu-24.04-x86_64"])
 
 
-def run(packages, index, targets=LINUX, extra_upstreams=(), flip=False, **options):
+def run(packages, index, targets=LINUX, extra_upstreams=(), flip=False, python=None, **options):
     """index: {upstream: {project: {version or filename: Info}}}.
 
-    A bare version means a pure Python wheel.
+    A bare version means a pure Python wheel. `python` is the Requires-Python that the
+    page gives for a file, by filename.
     """
+    python = python or {}
     index = index if "pypi" in index else {"pypi": index}
 
     def files(project, versions):
@@ -61,7 +63,13 @@ def run(packages, index, targets=LINUX, extra_upstreams=(), flip=False, **option
             if isinstance(q, WantPage):
                 walk.feed_page(
                     q.key,
-                    Page(q.key.name, [File(n, f"https://f/{n}") for n in files(q.key.name, known)])
+                    Page(
+                        q.key.name,
+                        [
+                            File(n, f"https://f/{n}", requires_python=python.get(n))
+                            for n in files(q.key.name, known)
+                        ],
+                    )
                     if known
                     else None,
                 )
@@ -399,6 +407,40 @@ def test_a_requirement_without_a_lower_limit_is_met_on_each_target_that_has_a_fi
     # `lib` 1, so that is not kept for the wheel 3.12 lacks.
     index = {"lib": {"1": Info(), mid.replace("-1-", "-2-"): Info()}, "a": {"1": Info(["lib"])}}
     assert kept(run([by_python, "a"], index), "lib") == ["2"]
+
+
+def test_a_target_the_configuration_leaves_open_is_served_on_each_patch_release():
+    """Review of #37. `lib` is configured for 3.13 alone, and 2 is for 3.12.2 onwards. A
+    client on 3.12.0 that asks for `lib` had 1 while a named package was mirrored from its
+    first release, and has it still, now that it starts where the configuration does."""
+    by_python = "lib>=2; python_version >= '3.13'"
+    late = {"lib-2-py3-none-any.whl": ">=3.12.2"}
+    index = {"lib": {"0": Info(), "1": Info(), "2": Info()}, "client": {"1": Info(["lib"])}}
+    assert kept(run([by_python], index, python=late), "lib") == ["2"]
+    for unpinned in ("lib", "lib<3", "lib!=0"):
+        walk = run([by_python, "client"], index | {"client": {"1": Info([unpinned])}}, python=late)
+        assert kept(walk, "lib") == ["1", "2"] and not walk.gaps()  # and no further back
+    # Each release counts: 1 is no use on 3.12.0 either, so that has the one before.
+    later = late | {"lib-1-py3-none-any.whl": ">=3.12.1"}
+    assert kept(run([by_python, "client"], index, python=later), "lib") == ["0", "1", "2"]
+    # A pre-release is passed over by a client that has a final release to choose, so it
+    # is no file for a release of the Python unless the requirement asks for one.
+    early = {"lib": index["lib"] | {"3rc1": Info()}, "client": {"1": Info(["lib"])}}
+    assert kept(run([by_python, "client"], early, python=late), "lib") == ["1", "2", "3rc1"]
+    early["client"] = {"1": Info(["lib<4.0rc1"])}
+    assert kept(run([by_python, "client"], early, python=late), "lib") == ["2", "3rc1"]
+    # A requirement that states a limit starts at a wheel, and goes back to a release that
+    # has to be compiled where a patch release has nothing else.
+    source = {"lib": {"lib-1.tar.gz": Info(), "2": Info()}, "client": {"1": Info(["lib>=1"])}}
+    assert kept(run([by_python, "client"], source, python=late), "lib") == ["1", "2"]
+    assert kept(run([by_python, "client"], source), "lib") == ["2"]
+    # Where the configuration does speak for the target, what it asks for is what is kept.
+    everywhere = run(["lib>=2", "client"], index, python=late)
+    assert kept(everywhere, "lib") == ["2"]
+    # A package that is not named never was mirrored from its first release. It goes by
+    # the target: some release of 3.12 can install 2, and that is kept for `a`.
+    index = {"lib": index["lib"], "a": {"1": Info(["lib>=2"])}, "b": {"1": Info(["lib"])}}
+    assert kept(run(["a", "b"], index, python=late), "lib") == ["2"]
 
 
 def test_minimums_apply_to_packages_that_are_not_named():

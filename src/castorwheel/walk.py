@@ -191,6 +191,8 @@ class Project:
     requirements: dict[str, str] = field(
         default_factory=dict
     )  # requirement text -> file it came from
+    # What `Walk._serves` found for each version, kept as it is the same for every requirement.
+    serves: dict[Version, dict[Target, frozenset[int]]] = field(default_factory=dict)
     # Files left alone for now because they are inside the cool-down, by version, and the
     # versions let through it because they fix a vulnerability, with what they fix.
     cooling: dict[Version, list[File]] = field(default_factory=dict)
@@ -386,6 +388,9 @@ def has_lower_limit(spec: SpecifierSet) -> bool:
     return any(s.operator in (">=", ">", "==", "~=", "===") for s in spec)
 
 
+EVERY = frozenset(range(LAST + 1))  # the patch releases of one Python version
+
+
 @lru_cache(None)
 def releases(bound: str, python: str) -> frozenset[int]:
     """The patch releases of this Python version, such as 3.13, that meet a `Requires-Python`.
@@ -393,11 +398,9 @@ def releases(bound: str, python: str) -> frozenset[int]:
     Every patch release is asked. A bound that cannot be read excludes nothing.
     """
     spec = _specifier(bound)
-    return frozenset(
-        patch
-        for patch in range(LAST + 1)
-        if spec is None or spec.contains(f"{python}.{patch}", prereleases=True)
-    )
+    if spec is None:
+        return EVERY
+    return frozenset(p for p in EVERY if spec.contains(f"{python}.{p}", prereleases=True))
 
 
 def admits(bound: str, python: str) -> bool:
@@ -917,10 +920,11 @@ class Walk:
         return bool(self._queue)
 
     def _short(self, p: Project, spec: SpecifierSet) -> Version | None:
-        """Where to keep the package from, when what is kept meets a requirement that has
-        no lower limit and still leaves a target without a file. None when it leaves none.
+        """Where to keep the package from, when what is kept meets a requirement and still
+        leaves a target without a file. None when it leaves none.
 
-        Such a requirement settles for the versions others need. A version is no use to a
+        A requirement that has no lower limit settles for the versions others need, and one
+        that has a limit starts at the oldest wheel it accepts. A version is no use to a
         target that cannot install any file of it, though, and who asks may be on just
         that target: the package is kept from 2 for Python 3.12, 2 has a wheel for 3.12
         alone, and what asks for it now is only installed on 3.13. So each target is to
@@ -929,25 +933,83 @@ class Walk:
 
         Which targets the requirement comes from is not known, so this is every target. A
         file counts for a target the configuration leaves its version open to. A withdrawn
-        file does not count: a requirement without a lower limit names no version.
+        file does not count: only a requirement that names its version reads it, and that
+        one has the version kept as it is.
+
+        A target counts as served when some patch release of its Python can install a
+        file, as it does everywhere. The exception is a target that the configuration
+        leaves open for a package it names: see `_exact`. There each patch release is to
+        find a file, where one is to be found. `lib` 2 is for 3.12.2 onwards, and who asks
+        may be installed on 3.12.0 alone.
         """
         accepted = [v for v in p.available if accepts(spec, v)]
+        if not spec.prereleases:
+            # A client passes a pre-release over while there is a final release to choose,
+            # unless the requirement asks for one: it is no file for anyone until then.
+            accepted = [v for v in accepted if not v.is_prerelease] or accepted
+        served: dict[Target, frozenset[int]] = {t: frozenset() for t in self.targets}
 
-        def reach(version: Version) -> frozenset[Target]:
-            free = self._free(p, version)
-            return frozenset(t for f in p.available[version] if not f.yanked for t in fits(f, free))
+        def count(version: Version) -> bool:
+            """Add what this version serves, and say whether any of it was not served yet."""
+            new = False
+            for t, on in self._serves(p, version).items():
+                new = new or not on <= served[t]
+                served[t] |= on
+            return new
 
-        served = frozenset[Target]().union(*(reach(v) for v in accepted if v in p.kept))
+        for version in accepted:
+            if version in p.kept:
+                count(version)
         low = None
         for version in reversed(accepted):  # newest first, and what is not kept is all older
-            if len(served) == len(self.targets):
+            if all(on == EVERY for on in served.values()):
                 break
-            if version not in p.kept and (more := reach(version) - served):
-                served, low = served | more, version
+            if version not in p.kept and count(version):
+                low = version
         return low
 
+    def _serves(self, p: Project, version: Version) -> dict[Target, frozenset[int]]:
+        """The patch releases of each target's Python that find a file of this version,
+        for a requirement that does not name the version: see `_short`.
+
+        Every release of it, for a target that is not among `_exact`, when any release does.
+        """
+        if version not in p.serves:
+            free, exact = self._free(p, version), self._exact(p)
+            found: dict[Target, frozenset[int]] = {}
+            for f in p.available[version]:
+                for t in () if f.yanked else fits(f, free):
+                    on = releases(f.requires_python or "", t.python) if t in exact else EVERY
+                    found[t] = found.get(t, frozenset()) | on
+            p.serves[version] = found
+        return p.serves[version]
+
+    def _exact(self, p: Project) -> frozenset[Target]:
+        """The targets on which a requirement without a lower limit is to find a file on
+        each patch release of the Python, and not just on one of them.
+
+        Those are the targets, of a package the configuration names, that the configuration
+        leaves open, on all patch releases or on some. Such a package was once mirrored
+        from its first release, so whatever asked for it there found the newest version
+        that its own release of the Python could install. It now starts where the
+        configuration does, and what is older comes back only as far as a requirement
+        needs, which on these targets is by `_short` alone. So `_short` gives each release
+        what it had. On any other target, and for a package that is not named, the versions
+        come from requirements that state a limit, as they always did, and a version that
+        some release can install is enough: to go by each release there would bring an
+        older version for every `Requires-Python` such as `>=3.12.1`.
+        """
+        if not p.named:
+            return frozenset()
+        return frozenset(t for t in self.targets if t not in p.limits or t in p.open)
+
     def _lower(self, p: Project, spec: SpecifierSet) -> None:
-        """Bring the package's lowest version down to the oldest one this requirement accepts."""
+        """Bring the package's lowest version down to the oldest one this requirement accepts.
+
+        That is the oldest with a wheel, where there is one. A release before it, which
+        would have to be compiled, is passed over unless it has the only file for a target:
+        `_short` says so, as it does for a requirement that has no lower limit.
+        """
         accepted = [v for v in p.available if accepts(spec, v)]
         if not accepted:
             self.unmet[p.key, str(spec)] = p.specs[spec]
@@ -957,6 +1019,8 @@ class Walk:
             next((v for v in accepted if any(f.is_wheel for f in p.available[v])), accepted[0]),
             p.specs[spec],
         )
+        if (low := self._short(p, spec)) is not None:
+            self._keep_from(p, low, p.specs[spec])
 
     def _keep_from(self, p: Project, low: Version, why: str) -> None:
         p.provisional = False
