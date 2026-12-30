@@ -40,6 +40,16 @@ NAMED = {"x86_64": {17, 12, 5}, "aarch64": {17}}
 # The newest glibc that uv has a platform name for, as of uv 0.14. Raise it when uv adds one.
 UV_GLIBC = (2, 40)
 MANYLINUX = re.compile(r"manylinux_(\d+)_(\d+)_(\w+)")
+# A version with a patch number, as a marker writes it for `python_full_version`. And a
+# version with or without one: 3.13 is 3.13.0, so `> "3.13"` is a bound at the first release.
+PATCH = re.compile(r"(?<![\d.])(\d+)\.(\d+)\.(\d+)")
+BOUND = re.compile(r"(?<![\d.])(\d+)\.(\d+)(?:\.(\d+))?")
+# `in` looks for one side in the other as text, so "3.13.1" is in "3.13.10".
+WITHIN = re.compile(
+    r"(?:python_full|implementation)_version\s+(?:not\s+)?in\b"
+    r"|\bin\s+(?:python_full|implementation)_version\b"
+)
+LAST = 99  # stands for a late patch release of a Python: later than any that has been made
 
 
 @dataclass(frozen=True)
@@ -128,11 +138,9 @@ class Target:
         return frozenset(self.order)
 
     @cached_property
-    def environments(self) -> list[dict[str, str]]:
-        """Marker environments. The first and a late patch release are both tried, because some
-        markers compare python_full_version and a client may run either."""
+    def _environment(self) -> dict[str, str]:
         windows = self.platform.glibc is None
-        base = {
+        return {
             "python_version": self.python,
             "implementation_name": "cpython",
             "platform_python_implementation": "CPython",
@@ -143,14 +151,42 @@ class Target:
             "platform_release": "",
             "platform_version": "",
         }
-        return [
-            {
-                **base,
-                "python_full_version": f"{self.python}.{p}",
-                "implementation_version": f"{self.python}.{p}",
-            }
-            for p in (0, 99)
-        ]
+
+    def environment(self, patch: int) -> dict[str, str]:
+        """The marker environment of a client on one patch release of this Python."""
+        full = f"{self.python}.{patch}"
+        return {**self._environment, "python_full_version": full, "implementation_version": full}
+
+    @cached_property
+    def environments(self) -> list[dict[str, str]]:
+        """Marker environments. The first and a late patch release are both tried, because some
+        markers compare python_full_version and a client may run either. For a marker that
+        names a patch release these two are not enough: see `patches`."""
+        return [self.environment(p) for p in (0, LAST)]
+
+    def patches(self, marker: str) -> tuple[int, ...]:
+        """The patch releases of this Python that between them give every answer a marker has.
+
+        A client may run any patch release, and a marker that compares python_full_version
+        can hold for some and not for others. Its answer can only change at a patch release
+        that it names, so it is tried on each of those, on the one before and on the one
+        after, as well as on the first and on a late one. `>= "3.13.1" and < "3.13.4"` is
+        then found to hold for 3.13.1 to 3.13.3, where the first and a late release would
+        both say no.
+
+        A version written without a patch number names the first release, as 3.13 is
+        3.13.0. So `> "3.13"` is tried on 3.13.1 as `> "3.13.0"` is, and whoever goes by
+        the first release a marker holds for finds 3.13.1 for both.
+
+        That is so for a marker that compares versions. One written with `in` looks for
+        the release in a text, and `in "3.13.10"` holds for 3.13.1 as well, which is not
+        beside a release it names. Such a marker is tried on every patch release.
+        """
+        if WITHIN.search(marker):
+            return tuple(range(LAST + 1))
+        named = {int(z or 0) for x, y, z in BOUND.findall(marker) if f"{x}.{y}" == self.python}
+        around = {patch + step for patch in named for step in (-1, 0, 1)}
+        return tuple(sorted(patch for patch in {0, LAST, *around} if patch >= 0))
 
     def __str__(self) -> str:
         return f"python {self.python} on {self.platform.name}"

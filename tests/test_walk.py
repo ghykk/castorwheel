@@ -12,6 +12,7 @@ import random
 from datetime import date
 
 import pytest
+from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.tags import parse_tag
 from packaging.version import Version
@@ -19,16 +20,28 @@ from packaging.version import Version
 from castorwheel.dists import Info
 from castorwheel.pages import File, Page
 from castorwheel.targets import Platform, Target, build, supported
-from castorwheel.walk import Key, Upstream, Walk, WantPage, accepts, builds, fits
+from castorwheel.walk import (
+    Key,
+    Upstream,
+    Walk,
+    WantPage,
+    accepts,
+    builds,
+    fits,
+    limits_on,
+    select,
+)
 
 LINUX = build(["3.12", "3.13"], ["ubuntu-24.04-x86_64"])
 
 
-def run(packages, index, targets=LINUX, extra_upstreams=(), flip=False, **options):
+def run(packages, index, targets=LINUX, extra_upstreams=(), flip=False, python=None, **options):
     """index: {upstream: {project: {version or filename: Info}}}.
 
-    A bare version means a pure Python wheel.
+    A bare version means a pure Python wheel. `python` is the Requires-Python that the
+    page gives for a file, by filename.
     """
+    python = python or {}
     index = index if "pypi" in index else {"pypi": index}
 
     def files(project, versions):
@@ -50,7 +63,13 @@ def run(packages, index, targets=LINUX, extra_upstreams=(), flip=False, **option
             if isinstance(q, WantPage):
                 walk.feed_page(
                     q.key,
-                    Page(q.key.name, [File(n, f"https://f/{n}") for n in files(q.key.name, known)])
+                    Page(
+                        q.key.name,
+                        [
+                            File(n, f"https://f/{n}", requires_python=python.get(n))
+                            for n in files(q.key.name, known)
+                        ],
+                    )
                     if known
                     else None,
                 )
@@ -90,15 +109,22 @@ def test_lowest_version_drops_when_a_later_find_needs_older():
     assert kept(walk, "old-only") == ["5"]
 
 
-def test_a_requirement_without_a_lower_limit_settles_for_what_others_need():
+def test_a_requirement_without_a_lower_limit_brings_every_version_it_accepts():
+    """Decision on #37. Which version a client takes depends on all that it installs, so
+    none is left out for another requirement to have settled on a newer one."""
     index = {
         "a": {"1": Info(["lib", "lib!=4"])},
         "b": {"1": Info(["c"])},
         "c": {"1": Info(["lib>=3"])},
-        "lib": {str(v): Info() for v in range(1, 6)},
+        "lib": {"1": Info(["relic"]), **{str(v): Info() for v in range(2, 6)}},
+        "relic": {"1": Info()},
     }
-    assert kept(run(["a", "b"], index), "lib") == ["3", "4", "5"]
-    assert kept(run(["a"], index), "lib") == ["1", "2", "3", "4", "5"]  # nobody states a limit
+    walk = run(["a", "b"], index)
+    assert kept(walk, "lib") == ["1", "2", "3", "4", "5"]
+    assert kept(walk, "relic") == ["1"]  # and what the oldest of them needs is followed
+    assert kept(run(["b"], index), "lib") == ["3", "4", "5"]
+    index["a"] = {"1": Info(["lib!=1"])}
+    assert kept(run(["a", "b"], index), "lib") == ["2", "3", "4", "5"]
 
 
 def test_an_upper_limit_that_nothing_kept_satisfies_still_counts():
@@ -108,16 +134,18 @@ def test_an_upper_limit_that_nothing_kept_satisfies_still_counts():
     assert kept(walk, "lib") == ["1", "2", "3", "4"] and not walk.gaps()
 
 
-def test_releases_that_would_have_to_be_compiled_are_passed_over_unless_needed():
+def test_a_release_that_would_have_to_be_compiled_is_not_passed_over_for_a_newer_wheel():
+    """Decision on #37. A newer wheel does not raise the lowest version that is asked for."""
     lib = {"lib-1.tar.gz": Info(), "lib-2-py3-none-any.whl": Info(), "lib-3.tar.gz": Info()}
-    index = {"a": {"1": Info(["lib>=0"])}, "b": {"1": Info(["lib==1"])}, "lib": lib}
-    assert kept(run(["a"], index, build_tools=False), "lib") == ["2", "3"]
-    assert kept(run(["a", "b"], index, build_tools=False), "lib") == ["1", "2", "3"]
-    assert kept(run(["lib"], index, build_tools=False), "lib") == [
-        "1",
-        "2",
-        "3",
-    ]  # named: from the very first
+    index = {"a": {"1": Info(["lib>=0"])}, "lib": lib}
+    assert kept(run(["a"], index, build_tools=False), "lib") == ["1", "2", "3"]
+    assert kept(run(["lib"], index, build_tools=False), "lib") == ["1", "2", "3"]
+    # Unless source archives are not mirrored at all.
+    assert kept(run(["a"], index, build_tools=False, sdists="never"), "lib") == ["2"]
+    # A wheel for some patch releases of the one Python leaves the others the archive before.
+    middle = {"lib-2-py3-none-any.whl": ">=3.13.1,<3.13.4"}
+    walk = run(["a"], index, targets=LINUX[1:], build_tools=False, python=middle)
+    assert LINUX[1].python == "3.13" and kept(walk, "lib") == ["1", "2", "3"]
 
 
 def test_the_result_does_not_depend_on_the_order_of_answers():
@@ -265,6 +293,192 @@ def test_requirements_that_contradict_each_other_on_one_target_are_reported():
     ]
 
 
+MIDDLE = "python_full_version >= '3.13.1' and python_full_version < '3.13.4'"
+
+
+def test_a_marker_that_holds_only_between_two_patch_releases_is_not_passed_over():
+    """Issue 31. Neither 3.13.0 nor the last 3.13 meets it, and 3.13.1 to 3.13.3 do."""
+    walk = run([f"lib; {MIDDLE}"], {"lib": {"1": Info()}})
+    assert kept(walk, "lib") == ["1"] and not walk.idle and not walk.gaps()
+    walk = run(["a"], {"a": {"1": Info([f"lib; {MIDDLE}"])}, "lib": {"1": Info()}})
+    assert kept(walk, "lib") == ["1"]
+    # A Python that is no target is still none, whichever of its patch releases is named.
+    elsewhere = "lib; python_full_version >= '3.11.1' and python_full_version < '3.11.4'"
+    walk = run([elsewhere], {"lib": {"1": Info()}})
+    assert kept(walk, "lib") is None and walk.idle == [("pypi", elsewhere)]
+
+
+@pytest.mark.parametrize(
+    "marker, patches",
+    [
+        ("python_version >= '3.12'", (0, 99)),
+        # 3.13 is 3.13.0, so a bound written with two numbers is one at the first release
+        ("python_full_version > '3.13'", (0, 1, 99)),
+        ("python_full_version > '3.13.0'", (0, 1, 99)),
+        ("python_full_version != '3.13.*'", (0, 1, 99)),
+        ("python_full_version >= '3.12.5'", (0, 99)),  # of another Python: nothing to tell apart
+        ("python_full_version == '3.13.0'", (0, 1, 99)),
+        (MIDDLE, (0, 1, 2, 3, 4, 5, 99)),
+        ("python_full_version == '3.13.99'", (0, 98, 99, 100)),
+        ("platform_release >= '6.13.7'", (0, 99)),
+    ],
+)
+def test_a_marker_is_tried_around_each_patch_release_it_names(marker, patches):
+    (target,) = build(["3.13"], ["windows-amd64"])
+    assert target.patches(marker) == patches
+    assert target.environment(4)["python_full_version"] == "3.13.4"
+    assert target.environments == [target.environment(0), target.environment(99)]
+
+
+def limits(target, *requirements):
+    return [str(limit) for limit in limits_on(map(Requirement, requirements), target)]
+
+
+def test_requirements_are_held_together_only_on_the_patch_releases_they_share():
+    """Issue 31. A client runs one patch release, and meets what applies to that one."""
+    old, new = LINUX
+    split = ["lib==1; python_full_version < '3.13.2'", "lib==2; python_full_version >= '3.13.2'"]
+    assert limits(old, *split) == ["==1"]
+    assert limits(new, *split) == ["==1", "==2"]
+    walk = run(split, {"lib": {"1": Info(), "2": Info(), "3": Info()}})
+    assert kept(walk, "lib") == ["1", "2"] and not walk.gaps()
+    # Where two do share patch releases, they must both hold on those, and only on those.
+    shared = ["lib<3; python_full_version < '3.13.5'", "lib>=2; python_full_version >= '3.13.2'"]
+    assert limits(new, *shared) == ["<3", "<3,>=2", ">=2"]
+    assert limits(new, "lib<3", "lib>=2", "lib!=2.5; sys_platform == 'win32'") == ["<3,>=2"]
+    assert limits(new, "lib<3; python_version < '3.13'") == []
+    clash = ["lib<2; python_full_version < '3.13.5'", "lib>=2; python_full_version >= '3.13.2'"]
+    walk = run(clash, {"lib": {"1": Info(), "2": Info()}})
+    assert kept(walk, "lib") == ["1", "2"]  # each is still met where it applies alone
+    assert [(str(k), s, why) for k, s, why in walk.gaps()] == [
+        ("pypi/lib", "<2,>=2", "the configuration for python 3.13 on ubuntu-24.04-x86_64")
+    ]
+
+
+def test_a_marker_that_looks_for_the_release_in_a_text_is_tried_on_every_patch_release():
+    """Review of #37. `in` compares as text, so `in '3.13.10'` holds on 3.13.1 as well, a
+    release that the marker does not name and that is not beside one it names."""
+    _, new = LINUX
+    assert new.patches("python_full_version in '3.13.10'") == tuple(range(100))
+    assert new.patches("'13.1' not in python_full_version") == tuple(range(100))
+    assert new.patches("sys_platform in 'linux' and python_full_version > '3.13.2'") == (
+        *(0, 1, 2, 3),
+        99,
+    )
+    clash = ["lib==1; python_full_version in '3.13.10'", "lib==2; python_full_version in '3.13.12'"]
+    assert limits(new, *clash) == ["==1,==2", "==1", "==2"]  # on 3.13.1, 3.13.10 and 3.13.12
+    walk = run(clash, {"lib": {"1": Info(), "2": Info()}})
+    assert [(str(k), s, why) for k, s, why in walk.gaps()] == [
+        ("pypi/lib", "==1,==2", "the configuration for python 3.13 on ubuntu-24.04-x86_64")
+    ]
+    # A dependency's marker is read the same way.
+    index = {"a": {"1": Info(["lib; '13.1' in python_full_version"])}, "lib": {"1": Info()}}
+    assert kept(run(["a"], index), "lib") == ["1"]
+
+
+def test_patch_releases_that_nothing_is_configured_for_take_what_a_dependency_needs():
+    """Review of #37. `lib==2` is for releases before 3.13.2. Later ones are free, and are
+    not a reason to start from the oldest version there is."""
+    pin = "lib==2; python_full_version < '3.13.2'"
+    index = {"lib": {"1": Info(), "2": Info(), "3": Info()}, "a": {"1": Info(["lib<2"])}}
+    walk = run([pin], index)
+    assert kept(walk, "lib") == ["2", "3"] and not walk.gaps()
+    walk = run([pin, "a"], index)
+    assert kept(walk, "lib") == ["1", "2", "3"] and not walk.gaps()
+    # Python 3.12 is held to the pin on every patch release, and has no part in the rest.
+    old, new = (f"lib-1-cp{v}-cp{v}-manylinux_2_28_x86_64.whl" for v in ("312", "313"))
+    walk = run([pin, "a"], index | {"lib": {old: Info(), new: Info(), "2": Info()}})
+    assert [f.filename for f in walk.projects[Key("pypi", "lib")].kept[Version("1")]] == [new]
+    # A target with no requirement at all is open in the same way, and starts nothing either.
+    by_python = "lib>=2; python_version < '3.13'"
+    assert kept(run([by_python], index), "lib") == ["2", "3"]
+    assert kept(run([by_python, "a"], index), "lib") == ["1", "2", "3"]
+
+
+def test_a_requirement_nothing_meets_does_not_start_a_package_at_its_oldest_release():
+    """Review of #37. The versions are only there for the patch releases the marker leaves
+    out, and nobody has asked for one of them."""
+    index = {
+        "lib": {"1": Info(["legacy"]), "2": Info(), "3": Info()},
+        "legacy": {"1": Info()},
+        "a": {"1": Info(["lib>=2"])},
+    }
+    for absent in (
+        "lib==99; python_full_version == '3.13.2'",
+        "lib==99; python_version >= '3.13'",
+        "lib==99",
+    ):
+        walk = run([absent], index)
+        assert not kept(walk, "lib") and kept(walk, "legacy") is None
+        assert [(str(k), spec) for k, spec, _ in walk.gaps()] == [("pypi/lib", "==99")]
+    # Once something does ask, it starts from there, as for any package.
+    walk = run(["lib==99; python_full_version == '3.13.2'", "a"], index)
+    assert kept(walk, "lib") == ["2", "3"] and kept(walk, "legacy") is None
+
+
+def test_a_requirement_is_met_on_a_target_that_the_newest_version_has_no_file_for():
+    """Review of #37. `lib` 2 is kept for `a` and only Python 3.12 can install it, so what
+    `b` finds on 3.13 is a release before. Every one that it accepts is there."""
+    old, mid, new = (
+        f"lib-{version}-cp{python}-cp{python}-manylinux_2_28_x86_64.whl"
+        for version, python in ((0, 313), (1, 313), (2, 312))
+    )
+    lib = {old: Info(), mid: Info(), new: Info()}
+    for unpinned, lowest in (("lib", "0"), ("lib<3", "0"), ("lib!=0", "1")):
+        index = {"lib": lib, "a": {"1": Info(["lib>=2"])}, "b": {"1": Info([unpinned])}}
+        assert kept(run(["a"], index), "lib") == ["2"]
+        walk = run(["a", "b"], index)
+        assert kept(walk, "lib")[0] == lowest and not walk.gaps()
+    # A pre-release is a version like any other here: the client decides whether it takes one.
+    early = {"lib": {"1rc1": Info(), "2": Info()}, "a": {"1": Info(["lib"])}}
+    assert kept(run(["a"], early), "lib") == ["1rc1", "2"]
+    # A release that has to be compiled is kept for a requirement that accepts it.
+    source = {"lib": {"lib-1.tar.gz": Info(), new: Info()}, "a": {"1": Info(["lib>=1"])}}
+    assert kept(run(["a"], source), "lib") == ["1", "2"]
+    assert kept(run(["a"], source | {"lib": {"lib-1.tar.gz": Info(), "2": Info()}}), "lib") == [
+        "1",
+        "2",
+    ]
+
+
+def test_a_requirement_brings_all_it_accepts_of_a_named_package_that_the_configuration_allows():
+    """Review of #37. `lib` is configured for 3.13 alone, and starts where that line does.
+    What asks for `lib` has every version to choose from that the configuration leaves
+    open, as which one it takes is not for one requirement to say."""
+    by_python = "lib>=2; python_version >= '3.13'"
+    lib = {"lib": {str(v): Info() for v in range(4)}}
+
+    def asked(*requirements, **more):
+        index = lib | {"client": {"1": Info(list(requirements))}} | more
+        walk = run([by_python, "client"], index)
+        assert not walk.gaps()
+        return kept(walk, "lib")
+
+    assert kept(run([by_python], lib), "lib") == ["2", "3"]  # nothing asks, nothing comes
+    assert asked("lib") == asked("lib<3") == ["0", "1", "2", "3"]
+    assert asked("lib!=0") == asked("lib>=1") == ["1", "2", "3"]
+    # Two that a client has at once: 2 meets the first and 3 the second, and only 1 both.
+    assert asked("lib<3", "lib!=2; python_version == '3.12'")[1] == "1"
+    assert asked("lib<3", "plugin", plugin={"1": Info(["lib!=2"])})[1] == "1"
+    # A release that has to be compiled is one of them.
+    assert asked("lib>=1", lib={"lib-1.tar.gz": Info(), "2": Info(), "3": Info()})[0] == "1"
+    # Where the configuration speaks for every target, nothing below its limit is to be had.
+    everywhere = run(["lib>=2", "client"], lib | {"client": {"1": Info(["lib"])}})
+    assert kept(everywhere, "lib") == ["2", "3"] and not everywhere.gaps()
+
+
+def test_a_python_limit_that_only_the_wheel_gives_is_kept_with_the_file():
+    """Review of #37. PyTorch's pages give no Requires-Python. What the wheel says of itself
+    is then what the mirror's page says, whatever is read first."""
+    index = {
+        "lib": {"1": Info(), "2": Info(requires_python=">=3.13")},
+        "a": {"1": Info(["lib>=2"])},
+    }
+    for flip in (False, True):
+        (wheel,) = run(["a"], index, flip=flip).projects[Key("pypi", "lib")].kept[Version("2")]
+        assert wheel.requires_python == ">=3.13"
+
+
 def test_minimums_apply_to_packages_that_are_not_named():
     walk = run(
         ["a"],
@@ -318,6 +532,24 @@ def test_an_extra_spelled_differently_still_matches():
     assert kept(walk, "lib") == ["1"]
 
 
+@pytest.mark.parametrize("marker", ["extra == 'fast'", "'fast' in extra"])
+def test_an_extra_is_followed_however_its_marker_asks_about_it(marker):
+    """Issue 32. `'fast' in extra` holds for the extra `fast` as `extra == 'fast'` does."""
+    index = {
+        "a": {"1": Info(["b"])},
+        "c": {"1": Info(["b[fast]"])},
+        "b": {"1": Info([f"lib; {marker}"], ["fast", "slow"])},
+        "lib": {"1": Info()},
+    }
+    assert kept(run(["a"], index), "lib") is None
+    assert kept(run(["a"], index | {"a": {"1": Info(["b[slow]"])}}), "lib") is None
+    assert kept(run(["a"], index | {"a": {"1": Info(["b[fast]"])}}), "lib") == ["1"]
+    # asked for later, by another package, when the requirement has been judged once
+    assert kept(run(["a", "c"], index), "lib") == ["1"]
+    assert kept(run(["a", "c"], index, flip=True), "lib") == ["1"]
+    assert kept(run(["b"], index), "lib") == ["1"]  # named, so with every extra it declares
+
+
 def test_skipped_extras_are_not_followed():
     walk = run(
         ["a"],
@@ -356,6 +588,55 @@ def test_source_archive_is_kept_only_when_a_target_has_no_wheel():
     assert kept(partial, "hatchling") == ["1"]
     assert kept(complete, "hatchling") is None
     assert kept(run(["lib"], {**index, "lib": both}, build_tools=False), "hatchling") is None
+
+
+def test_a_withdrawn_wheel_does_not_stand_in_for_a_source_archive():
+    """Issue 30. A client passes a withdrawn wheel over unless its very version is asked
+    for, so a target with no other wheel still needs the archive."""
+    old, new, archive = (
+        "lib-1-cp312-cp312-manylinux_2_28_x86_64.whl",
+        "lib-1-cp313-cp313-manylinux_2_28_x86_64.whl",
+        "lib-1.tar.gz",
+    )
+
+    def chosen(withdrawn, sdists="missing"):
+        files = [File(n, f"https://f/{n}", yanked=n in withdrawn) for n in (old, new, archive)]
+        found = select(Page("lib", files), LINUX, sdists)
+        return [f.filename for f in found[Version("1")]]
+
+    assert chosen([]) == [old, new]
+    assert chosen([new]) == [old, new, archive]  # the wheel stays, for whoever pins 1
+    assert chosen([old, new]) == [old, new, archive]
+    assert chosen([new], "never") == [old, new]
+    # A withdrawn archive is read by a pin alone, and that pin has the withdrawn wheel.
+    assert chosen([new, archive]) == [old, new]
+    assert chosen([archive]) == [old, new]
+
+
+def test_a_wheel_for_some_patch_releases_leaves_the_source_archive_to_the_others():
+    """Review of #37. The wheel is for 3.13.1 to 3.13.3. A client on 3.13.0 or 3.13.4 has
+    the archive alone, so it is kept, unless the wheels have every release it is for."""
+    middle, plain, built, archive = (
+        ">=3.13.1,<3.13.4",
+        "lib-1-py3-none-any.whl",
+        "lib-1-cp313-cp313-manylinux_2_28_x86_64.whl",
+        "lib-1.tar.gz",
+    )
+
+    def chosen(bounds, sdists="missing"):
+        files = [File(n, f"https://f/{n}", requires_python=b) for n, b in bounds.items()]
+        found = select(Page("lib", files), LINUX[1:], sdists)
+        return [f.filename for f in found[Version("1")]]
+
+    assert chosen({plain: middle, archive: None}) == [plain, archive]
+    assert chosen({plain: middle, archive: ">=3.13"}) == [plain, archive]
+    assert chosen({plain: middle, archive: None}, "never") == [plain]
+    assert chosen({plain: middle, archive: middle}) == [plain]
+    assert chosen({plain: middle, archive: "==3.13.2"}) == [plain]
+    assert chosen({plain: ">=3.13", archive: None}) == [plain]
+    # Two wheels can have every release between them.
+    assert chosen({plain: "<3.13.2", built: ">=3.13.2", archive: None}) == [built, plain]
+    assert chosen({plain: "<3.13.2", built: ">=3.13.3", archive: None}) == [built, plain, archive]
 
 
 def test_names_owned_by_an_index_are_only_ever_served_from_it():
@@ -446,6 +727,15 @@ def test_files_for_retired_pythons_are_left_out():
     assert not fits(File("x-1-py3-none-any.whl", "", requires_python="<3.11"), LINUX)
     assert fits(File("x-1-py3-none-any.whl", "", requires_python=">=3.13.4"), LINUX)
     assert fits(File("x-1-py3-none-any.whl", "", requires_python="not a version"), LINUX)
+
+
+def test_a_file_that_only_some_patch_releases_of_a_python_can_install_is_one_it_can():
+    """Review of #37. Neither 3.13.0 nor the last 3.13 meets the bound, and 3.13.2 does."""
+    old, new = LINUX
+    middle = File("x-1-py3-none-any.whl", "", requires_python=">=3.13.1,<3.13.4")
+    assert fits(middle, LINUX) == {new}
+    assert fits(File("x-1.tar.gz", "", requires_python="==3.12.7"), LINUX) == {old}
+    assert not fits(File("x-1-py3-none-any.whl", "", requires_python=">=3.12,<3.12.0"), LINUX)
 
 
 def test_platforms_have_names_uv_knows():

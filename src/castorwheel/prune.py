@@ -26,11 +26,8 @@ names a file that is gone.
 import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
-
-from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
 from castorwheel import pages
 from castorwheel.pages import File
@@ -55,27 +52,15 @@ def installable(entry: dict[str, Any], targets: list[Target]) -> bool:
     """Whether some configured target could install the file a page entry names.
 
     This decides what is removed, so wherever it cannot be sure it says yes. A name or a
-    bound that cannot be read is no ground for removing a file. And where a sync asks
-    whether the first or a late patch release of a Python version meets `Requires-Python`,
-    which is enough to choose what to fetch, this asks it of every patch release: a file
-    that 3.13.2 alone can install is still one that a target can install.
+    bound that cannot be read is no ground for removing a file. `Requires-Python` is asked
+    of every patch release, as a sync asks it: a file that 3.13.2 alone can install is
+    still one that a target can install.
     """
+    bound = entry.get("requires-python") or None
     try:
-        by_tags = fits(File(entry["filename"], ""), targets)
+        return bool(fits(File(entry["filename"], "", requires_python=bound), targets))
     except ValueError:
         return True
-    bound = entry.get("requires-python") or ""
-    return any(_admits(bound, t.python) for t in by_tags)
-
-
-@lru_cache(None)
-def _admits(bound: str, python: str) -> bool:
-    """Whether some release of this Python version, such as 3.13, meets a `Requires-Python`."""
-    try:
-        spec = SpecifierSet(bound)
-    except InvalidSpecifier:
-        return True
-    return any(spec.contains(f"{python}.{patch}", prereleases=True) for patch in range(100))
 
 
 def find(mirror: Path, targets: list[Target]) -> Found:

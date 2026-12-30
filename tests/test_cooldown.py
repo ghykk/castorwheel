@@ -11,6 +11,7 @@ vulnerability, and a package or an index that was given a time of its own.
 import asyncio
 import json
 import os
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -20,7 +21,7 @@ from test_cli import run  # noqa: F401  (a fixture)
 from test_mirror import PYTORCH, TOML, config, listed
 from test_walk import LINUX, kept
 
-from castorwheel import prune, report
+from castorwheel import prune, report, targets, verify
 from castorwheel import walk as walk_module
 from castorwheel.config import ConfigError, load
 from castorwheel.dists import Info
@@ -572,6 +573,173 @@ def test_plan_and_sync_say_what_is_waiting_and_until_when(run):  # noqa: F811
     assert json.loads(as_json.stdout)["notes"]["Waiting for the cool-down"] == [line]
     assert sorted(p.name for p in (run.mirror / "pypi" / "files").glob("*/*/*.whl")) == [
         named("lib", "1.0")
+    ]
+
+
+def test_a_dated_file_is_said_to_wait_beside_one_the_index_gives_no_time_for(tmp_path):
+    """Issue 34. The wheel with a date has a day it is through, whatever the other lacks."""
+    cfg = config(tmp_path, '"lib"', WEEK)
+    index = pypi()
+    index.add("lib", wheel("lib", "1.1", tag="cp313-cp313-win_amd64"))
+    mirror, _ = sync(cfg, index)
+    notes = report.notes(mirror.walk)
+    undated = next(
+        lines for heading, lines in notes.items() if heading.startswith("Waiting because")
+    )
+    assert undated == ["pypi/lib: 1 file"]
+    assert notes["Waiting for the cool-down"] == [
+        "pypi/lib 1.1: 1 file, until 2027-01-02 12:00 UTC"
+    ]
+
+
+def test_a_deadline_is_said_in_utc_whatever_zone_the_index_wrote_the_upload_in(tmp_path):
+    """Issue 34. Eight in the evening at +08:00 is noon, and noon is what is called UTC."""
+    cfg = config(tmp_path, '"lib"', WEEK)
+    index = pypi()
+    index.uploaded[named("lib", "1.1")] = "2026-12-26T20:00:00+08:00"
+    mirror, _ = sync(cfg, index)
+    assert report.notes(mirror.walk)["Waiting for the cool-down"] == [
+        "pypi/lib 1.1: 1 file, until 2027-01-02 12:00 UTC"
+    ]
+    # The day a gap closes is a day in UTC too: at +08:00 this upload is on the 27th.
+    walk = Walk(LINUX, [Upstream("pypi", "https://p/", ("lib>=2",))], cooldown=Cooldown(7), now=NOW)
+    (q,) = walk.questions()
+    late = File(named("lib", "2"), "https://f/2", upload_time="2026-12-27T07:00:00+08:00")
+    walk.feed_page(q.key, Page("lib", [late]))
+    assert walk.gaps()[0][2].endswith("inside its cool-down until 2027-01-02")
+
+
+def test_a_waiting_file_for_other_patch_releases_than_the_requirement_is_not_waited_for():
+    """Review of #37. The requirement is for 3.13.2 and the wheel for 3.13.4 onwards. No
+    wait brings that client anything, which is for `unavailable` to say."""
+    asked = "lib; python_full_version == '3.13.2'"
+    on_313 = "python 3.13 on ubuntu-24.04-x86_64"
+
+    def fed(*files):
+        walk = Walk(
+            LINUX, [Upstream("pypi", "https://p/", (asked,))], cooldown=Cooldown(7), now=NOW
+        )
+        (q,) = walk.questions()
+        walk.feed_page(q.key, Page("lib", list(files)))
+        return walk
+
+    late = File(named("lib", "1"), "https://f/1", requires_python=">=3.13.4", upload_time=ago(2))
+    walk = fed(late)
+    assert walk.gaps() == [] and walk.unavailable()["pypi"] == {asked: [on_313]}
+    # One that the client can install is waited for, though an older file is through
+    # that it cannot install.
+    for first in (late, replace(late, upload_time=ago(30))):
+        walk = fed(first, File(named("lib", "2"), "https://f/2", upload_time=ago(3)))
+        (gap,) = walk.gaps()
+        said = f"the configuration for {on_313}. 2 would do, and is inside its cool-down"
+        assert gap[2] == f"{said} until 2027-01-01"
+        assert walk.unavailable()["pypi"] == {}
+
+
+def two_pythons(tmp_path, ages, now=NOW):
+    """`app==1.0` for Python 3.12 and 3.13 on Windows. {tag, or "" for the source archive:
+    its age in days, or None for no upload time}. Gives the configuration and the gaps."""
+    tmp_path.mkdir(exist_ok=True)
+    cfg = config(tmp_path, '"app==1.0"', WEEK)
+    cfg = replace(cfg, targets=targets.build(["3.12", "3.13"], ["windows-amd64"]))
+    index = Index("pypi.test")
+    for tag, age in ages.items():
+        made = wheel("app", "1.0", tag=tag) if tag else sdist("app", "1.0", {"PKG-INFO": ""})
+        index.add("app", made)
+        aged(index, {made[0]: age})
+    stale(cfg)
+    mirror, done = sync(cfg, index, now=now)
+    assert not done.failed
+    return cfg, report.notes(mirror.walk)["Requirements nothing in the mirror can satisfy"]
+
+
+OLD, NEW = "cp312-cp312-win_amd64", "cp313-cp313-win_amd64"
+ON_313 = "pypi/app==1.0, needed by the configuration for python 3.13 on windows-amd64. "
+ON_313 += "1.0 would do, and is inside its cool-down"
+
+
+def test_a_target_whose_only_wheel_is_waiting_is_a_gap_though_another_target_is_served(tmp_path):
+    """Issue 33. The release is mirrored for 3.12, and 3.13 has a date of its own."""
+    cfg, gaps = two_pythons(tmp_path, {OLD: 30, NEW: 2})
+    assert gaps == [f"{ON_313} until 2027-01-02"]
+    assert list(listed(cfg, "app")) == [f"app-1.0-{OLD}.whl"]
+    assert [c.target.python for c in verify.cases(cfg) if c.problem] == ["3.13"]
+    # The wait over, the next sync takes the wheel, and nothing is left to say.
+    cfg, gaps = two_pythons(tmp_path, {OLD: 30, NEW: 2}, now=NOW + timedelta(days=8))
+    assert gaps == [] and len(listed(cfg, "app")) == 2
+    assert not any(c.problem or c.skipped for c in verify.cases(cfg))
+
+
+def test_a_waiting_target_is_served_from_the_day_its_first_file_is_through(tmp_path):
+    """A source archive six days old stands in tomorrow, four days before the wheel."""
+    _, gaps = two_pythons(tmp_path, {OLD: 30, NEW: 2, "": 6})
+    assert gaps == [f"{ON_313} until 2026-12-29"]
+
+
+def test_a_waiting_target_with_no_upload_time_to_go_by_is_said_to_have_none(tmp_path):
+    _, gaps = two_pythons(tmp_path, {OLD: 30, NEW: None})
+    assert gaps == [f"{ON_313}, with no upload time to go by"]
+
+
+def test_a_target_upstream_has_nothing_for_is_not_said_to_be_waiting(tmp_path):
+    """What no wait will bring is for `unavailable` to say, and `verify` skips it."""
+    cfg, gaps = two_pythons(tmp_path, {OLD: 30})
+    assert gaps == []
+    assert [c.target.python for c in verify.cases(cfg) if c.skipped] == ["3.13"]
+    # A release that waits as a whole is still said once, for every target it is asked on.
+    _, gaps = two_pythons(tmp_path / "all", {OLD: 2, NEW: 2})
+    assert gaps == [
+        "pypi/app==1.0, needed by the configuration. "
+        "1.0 would do, and is inside its cool-down until 2027-01-02"
+    ]
+
+
+def test_each_target_has_its_own_day_when_the_whole_release_is_waiting(tmp_path):
+    """Review of #37. Nothing is through yet, and the two wheels are through on different days."""
+    _, gaps = two_pythons(tmp_path, {OLD: 5, NEW: 2})
+    assert gaps == [
+        "pypi/app==1.0, needed by the configuration for python 3.12 on windows-amd64. "
+        "1.0 would do, and is inside its cool-down until 2026-12-30",
+        f"{ON_313} until 2027-01-02",
+    ]
+
+
+def test_a_withdrawn_wheel_does_not_serve_a_target_whose_source_archive_is_waiting(tmp_path):
+    """Review of #37. `app` is not met by a withdrawn wheel, so its target is waiting for
+    the archive. `app==1.0` names the version, reads the wheel, and waits for nothing."""
+
+    def gaps(packages, where):
+        (tmp_path / where).mkdir()
+        cfg = config(tmp_path / where, packages, WEEK)
+        cfg = replace(cfg, targets=targets.build(["3.13"], ["windows-amd64"]))
+        index = Index("pypi.test")
+        gone, source = wheel("app", "1.0"), sdist("app", "1.0", {"PKG-INFO": ""})
+        index.add("app", gone, source)
+        index.yanked.add(gone[0])
+        aged(index, {gone[0]: 30, source[0]: 2})
+        mirror, _ = sync(cfg, index)
+        return report.notes(mirror.walk)["Requirements nothing in the mirror can satisfy"]
+
+    assert gaps('"app"', "any") == [
+        "pypi/app, needed by the configuration. "
+        "1.0 would do, and is inside its cool-down until 2027-01-02"
+    ]
+    assert gaps('"app==1.0"', "pinned") == []
+
+
+def test_a_waiting_requirement_for_some_patch_releases_brings_no_older_version(tmp_path):
+    """Review of #37. Only 4 is asked for, and it is waiting. 1 to 3 are open to the patch
+    releases the marker leaves out, which is no request for them."""
+    cfg = config(tmp_path, "\"app>=4; python_full_version >= '3.13.2'\"", WEEK)
+    cfg = replace(cfg, targets=targets.build(["3.13"], ["manylinux_2_40_x86_64"]))
+    index = Index("pypi.test")
+    index.add("app", *(wheel("app", v) for v in "1234"))
+    aged(index, {named("app", v): 2 if v == "4" else 30 for v in "1234"})
+    mirror, done = sync(cfg, index)
+    assert not done.failed and not listed(cfg, "app")
+    assert report.notes(mirror.walk)["Requirements nothing in the mirror can satisfy"] == [
+        "pypi/app>=4, needed by the configuration. "
+        "4 would do, and is inside its cool-down until 2027-01-02"
     ]
 
 

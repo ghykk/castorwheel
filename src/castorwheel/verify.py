@@ -38,14 +38,23 @@ from urllib.parse import quote
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name, parse_wheel_filename
-from packaging.version import InvalidVersion, Version
+from packaging.version import Version
 
 from castorwheel.config import Config
 from castorwheel.dists import parse_metadata
 from castorwheel.pages import File, render
 from castorwheel.store import PAGES, Store, generation, snapshot
 from castorwheel.targets import UV_GLIBC, Target
-from castorwheel.walk import accepts, builds, file_version, fits, limit_on, wanted_on
+from castorwheel.walk import (
+    accepts,
+    builds,
+    combined,
+    file_version,
+    fits,
+    pinned,
+    releases,
+    together,
+)
 
 NOTHING = "nothing in the mirror satisfies it for this target"
 UPSTREAM = "the upstream index had nothing for this target at the last sync"
@@ -61,27 +70,28 @@ class Case:
     problem: str | None = None
     skipped: str | None = None
     lines: tuple[str, ...] = ()  # what uv is given, where that is not the requirement alone
+    # The patch release of the target's Python that uv is asked about: the first one the
+    # requirement applies to, or the first of those that can install what is mirrored for
+    # it, by `_release`. 0 unless a marker or a Requires-Python keeps it from the first.
+    patch: int = 0
+
+    @property
+    def python(self) -> str:
+        """The Python uv is asked about. A version without a patch number is its first release."""
+        return f"{self.target.python}.{self.patch}" if self.patch else self.target.python
+
+    @property
+    def where(self) -> str:
+        """The target, with the patch release where the check is made on a later one."""
+        return f"python {self.python} on {self.target.platform.name}"
 
 
 def _named(requirement: Requirement) -> Version | None:
     """The one version this requirement names, for which a client reads a withdrawn file.
 
-    PEP 592 lets a client do so for a requirement that pins one version, with `==` and no
-    wildcard, or with `===`. uv does when that is the whole of the requirement: for
-    `radio==1.0`, and not for `radio==1.0,>=0.5`, `radio==1.*` or `radio>=1.0,<=1.0`. It
-    reads withdrawn files of that very version only: `radio==1.0` accepts 1.0+cu1 where
-    that stands, and not where it is withdrawn.
+    Planning goes by the same rule, to tell what a withdrawn file serves: see `pinned`.
     """
-    specifiers = list(requirement.specifier)
-    if len(specifiers) != 1:
-        return None
-    (only,) = specifiers
-    if only.operator not in ("==", "===") or only.version.endswith(".*"):
-        return None
-    try:
-        return Version(only.version)
-    except InvalidVersion:  # `===` can name what is not a version
-        return None
+    return pinned(requirement.specifier)
 
 
 def _held(what: str, version: Version, named: Version | None) -> tuple[str, ...]:
@@ -100,6 +110,48 @@ def _held(what: str, version: Version, named: Version | None) -> tuple[str, ...]
     """
     exact = f"{what}==={version}"
     return (exact if version == named else f"{exact},>={version.public}",)
+
+
+def _applies(r: Requirement, target: Target, patch: int) -> bool:
+    """Whether a requirement applies on one patch release of the target's Python."""
+    return r.marker is None or r.marker.evaluate({**target.environment(patch), "extra": ""})
+
+
+def _exactly(
+    written: list[Requirement], applying: list[Requirement], target: Target, patch: int
+) -> bool:
+    """Whether these, of the requirements written for a package, are the ones that apply
+    on one patch release: whether its clients are the ones `together` gave this set for."""
+    return [r for r in written if _applies(r, target, patch)] == applying
+
+
+def _release(
+    applies: Callable[[int], bool], target: Target, files: list[tuple[File, str]], first: int
+) -> int | None:
+    """The patch release of the target's Python to check one version on, for what is
+    being checked there: a requirement, or several that are held together.
+
+    That is `first`, the first release they apply to, when the target can install one of
+    the version's files there. A version for 3.13.1 to 3.13.3 is otherwise checked on the
+    first release that can install it and that `applies` holds for: asked about 3.13.0, uv
+    would find nothing of it, though the target has the version, as planning sees it, on
+    the releases that can install it. None when no release is both, and the version is
+    then none for this check on this target.
+    """
+    able: frozenset[int] = frozenset()
+    for f, _ in files:
+        if fits(f, [target]):
+            able |= releases(f.requires_python or "", target.python)
+    if first in able:
+        return first
+    return next((patch for patch in sorted(able) if applies(patch)), None)
+
+
+def _checked(first: int, on: Iterable[int]) -> int:
+    """The release to check on, given the one for each version that would do: the first
+    release that is asked about when a version is for it, and else the earliest of them."""
+    on = set(on)
+    return first if first in on or not on else min(on)
 
 
 def _mirrored(
@@ -140,9 +192,11 @@ def _extras(store: Store, files: list[tuple[File, str]], skip: frozenset[str]) -
 def _unmarked(requirement: str) -> str:
     """A requirement without its marker, for uv.
 
-    `cases` has already decided that the requirement applies to the target. uv would decide
-    again for the first patch release of that Python alone, and resolve nothing for a marker
-    such as `python_full_version >= "3.12.1"`.
+    `cases` has already decided that the requirement applies to the target, and on which
+    patch release of its Python uv is to be asked: `Case.patch`. Requirements checked as
+    one apply together on that release, and other lines of the configuration that a
+    marker keeps to other releases are not among them. So nothing is left for the marker
+    to decide.
     """
     r = Requirement(requirement)
     r.marker = None
@@ -159,8 +213,10 @@ def _together(
     """Requirements for one package that apply on the same target, checked as one.
 
     Each can be met by a different version and so pass by itself, while a client that has
-    to meet them all finds nothing. Planning treats them as one limit, by `limit_on`, and so
-    does this.
+    to meet them all finds nothing. Planning treats them as one limit, by `limits_on`, and
+    so does this. Which of them one client meets at once is for `together` to say: markers
+    that tell the patch releases of a Python apart can give a target several such sets, and
+    each is a case, or none at all, where no release is asked for two requirements.
 
     uv is given them one to a line, as a client would be, and not the limit they come to:
     `radio==1.0` beside `radio>=0.5` lets uv read a withdrawn wheel of 1.0, and
@@ -172,25 +228,34 @@ def _together(
         named.setdefault(canonicalize_name(r.name), {})[text] = r
     out = []
     for name, written in named.items():
+        as_written = {id(r): text for text, r in written.items()}
         for t in targets:
-            applying = [r for r in written.values() if wanted_on(r, t)]
-            limit = limit_on(written.values(), t)
-            if len(applying) < 2 or limit is None:
-                continue
-            extras = sorted({canonicalize_name(e) for r in applying for e in r.extras})
-            both = f"{name}{'[' + ','.join(extras) + ']' if extras else ''}{limit}"
-            mirrored = _mirrored(store, name, map(_named, applying))
-            met = any(
-                accepts(limit, version) and any(fits(f, [t]) for f, _ in files)
-                for version, files in mirrored.items()
-            )
-            if met:
-                out.append(Case(upstream, both, t, lines=tuple(str(r) for r in applying)))
-            elif any(str(t) in unavailable.get(text, []) for text in written):
-                out.append(Case(upstream, both, t, skipped=UPSTREAM))
-            else:
-                said = " and ".join(f"`{r}`" for r in applying)
-                out.append(Case(upstream, both, t, problem=f"{said} {TOGETHER}"))
+            for first, applying in together(written.values(), t):
+                if len(applying) < 2:
+                    continue
+                same = functools.partial(_exactly, list(written.values()), applying, t)
+                limit = combined(applying)
+                extras = sorted({canonicalize_name(e) for r in applying for e in r.extras})
+                both = f"{name}{'[' + ','.join(extras) + ']' if extras else ''}{limit}"
+                mirrored = _mirrored(store, name, map(_named, applying))
+                on = [
+                    at
+                    for version, files in mirrored.items()
+                    if accepts(limit, version)
+                    and (at := _release(same, t, files, first)) is not None
+                ]
+                met = bool(on)
+                case = Case(upstream, both, t, patch=_checked(first, on))
+                # What upstream could not serve excuses the requirements it was asked for,
+                # and not one that a marker keeps to other patch releases of this Python.
+                if met:
+                    case.lines = tuple(str(r) for r in applying)
+                elif any(str(t) in unavailable.get(as_written[id(r)], []) for r in applying):
+                    case.skipped = UPSTREAM
+                else:
+                    said = " and ".join(f"`{r}`" for r in applying)
+                    case.problem = f"{said} {TOGETHER}"
+                out.append(case)
     return out
 
 
@@ -200,8 +265,15 @@ def cases(
     """What to check: each configured requirement on each target, then each extra.
 
     The requirement itself is handed to uv as written, so uv picks the version a client would.
+    uv is asked about the first patch release of the target's Python that the requirement
+    applies to, so that what its dependencies ask for there, and the Python they require,
+    are judged as a client on that release meets them. Where no mirrored version is for
+    that release, it is the first one that a version is for, by `_release` and `_checked`:
+    the target has what some release of its Python can install, as it does for planning.
     Extras are checked on the newest version the target can install. With `versions`, every
     mirrored version the requirement accepts is checked too, on each target that can install it.
+    Such a check of one version is made on a patch release that can install that version,
+    by `_release`.
     A withdrawn file counts as mirrored only for a requirement that names its very version,
     by `_named`: uv is then asked, and holds the wheel to its dependencies like any other.
     The pins made here for extras and versions follow the requirement they are made of in
@@ -222,20 +294,24 @@ def cases(
                 if accepts(r.specifier, version)
             }
             for t in config.targets:
-                if not wanted_on(r, t):
+                applying = together([r], t)
+                if not applying:
                     continue
-                usable = sorted(
-                    version
+                patch = applying[0][0]
+                on = {
+                    version: at
                     for version, files in accepted.items()
-                    if any(fits(f, [t]) for f, _ in files)
-                )
+                    if (at := _release(functools.partial(_applies, r, t), t, files, patch))
+                    is not None
+                }
+                usable = sorted(on)
                 if not usable and str(t) in unavailable.get(text, []):
-                    out.append(Case(u.name, text, t, skipped=UPSTREAM))
+                    out.append(Case(u.name, text, t, skipped=UPSTREAM, patch=patch))
                     continue
                 if not usable:
-                    out.append(Case(u.name, text, t, problem=NOTHING))
+                    out.append(Case(u.name, text, t, problem=NOTHING, patch=patch))
                     continue
-                out.append(Case(u.name, text, t))
+                out.append(Case(u.name, text, t, patch=_checked(patch, on.values())))
                 finals = [v for v in usable if not v.is_prerelease] or usable
                 for version in usable if versions else finals[-1:]:
                     installable = [x for x in accepted[version] if fits(x[0], [t])]
@@ -243,7 +319,13 @@ def cases(
                     asked: list[str] = [name] if versions else []
                     asked += [f"{name}[{x}]" for x in extras]
                     out += [
-                        Case(u.name, f"{of}=={version}", t, lines=_held(of, version, _named(r)))
+                        Case(
+                            u.name,
+                            f"{of}=={version}",
+                            t,
+                            lines=_held(of, version, _named(r)),
+                            patch=on[version],
+                        )
                         for of in asked
                     ]
         out += _together(u.name, u.packages, store, unavailable, config.targets)
@@ -479,7 +561,7 @@ async def resolve(
                 "--no-header",
                 "--no-python-downloads",
                 "--python-version",
-                case.target.python,
+                case.python,
                 "--python-platform",
                 case.target.platform.uv_name,
                 *indexes,
