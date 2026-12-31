@@ -32,6 +32,8 @@ _TURNED = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
 
 # The first and the last of what comes before and after a release, for `_around`.
 MARKS = ("", ".dev0", "rc99", ".post0", ".post99")
+# A value that is no version, as of most Linux kernels. No comparison with a version holds.
+NO_VERSION = "0-generic"
 
 Answers = Mapping[str, bool]  # comparison, as the marker has it -> whether it holds
 
@@ -110,32 +112,39 @@ def _kinds(name: str, comparisons: Mapping[str, tuple[str, str]]) -> Iterator[An
         for spelling in _spellings(text)
     }
     versions = {_version(value) for value in named} - {None}
+    # A value that is in some text is a piece of it, so those can all be tried too.
+    for op, text in comparisons.values():
+        if op.removeprefix("not ") == "in":
+            named.update(dict.fromkeys(_pieces(text)))
     others = {
         value: None
         for _, text in comparisons.values()
         for value in _around(text)
         if value not in named and _version(value) not in versions
     }
+    others[NO_VERSION] = None
     tried = [(value in named, answers(value)) for value in (*named, *others)]
-    either: dict[tuple[str, str], list[tuple[str, bool]]] = {}
+    apart: dict[str, None] = {}
+    either: dict[str, list[tuple[str, bool]]] = {}
     for written, (op, text) in comparisons.items():
-        if op.removesuffix(" it").endswith("in"):
-            either.setdefault((op.removeprefix("not "), text), []).append(
-                (written, not op.startswith("not"))
-            )
+        if op.endswith(" it"):
+            either.setdefault(text, []).append((written, not op.startswith("not")))
         elif len({found[written] for _, found in tried}) == 1:
-            either[op, text] = [(written, True)]
+            apart[written] = None
     seen = set()
     for is_named, found in tried:
         for choice in [()] if is_named else product((True, False), repeat=len(either)):
-            if not _agree(dict(zip(either, choice, strict=False))):
+            held = dict(zip(either, choice, strict=False))
+            # What holds `microsoft-standard` holds `microsoft` too.
+            if any(a in b for a, no in held.items() if not no for b, yes in held.items() if yes):
                 continue
-            kind = dict(found)
-            for holds, same in zip(choice, either.values(), strict=False):
-                kind.update({written: holds is plain for written, plain in same})
-            if (key := tuple(kind.values())) not in seen:
-                seen.add(key)
-                yield kind
+            for free in [()] if is_named else product((True, False), repeat=len(apart)):
+                kind = found | dict(zip(apart, free, strict=False))
+                for text, holds in held.items():
+                    kind.update({written: holds is plain for written, plain in either[text]})
+                if (key := tuple(kind.values())) not in seen:
+                    seen.add(key)
+                    yield kind
 
 
 def _holds(marker: Marker, name: str, value: str) -> bool:
@@ -145,20 +154,12 @@ def _holds(marker: Marker, name: str, value: str) -> bool:
         return False  # a value or a text that this comparison is not made for
 
 
-def _agree(holds: Mapping[tuple[str, str], bool]) -> bool:
-    """Whether one value can have these answers on the texts it holds, or is held in.
-
-    What holds `microsoft-standard` holds `microsoft` too.
-    """
-    yes = [key for key, held in holds.items() if held]
-    within = {text for op, text in yes if op == "in it"}
-    around = {text for op, text in yes if op == "in"}
-    return all(a in b for a in within for b in around) and not any(
-        (op == "in it" and any(text in a for a in within))
-        or (op == "in" and any(b in text for b in around))
-        for (op, text), held in holds.items()
-        if not held
-    )
+def _pieces(text: str) -> list[str]:
+    """What is in a text: all of it for a short one, and the words of a long one."""
+    if len(text) > 40:
+        return [text, *re.split(r"[\s,;|]+", text)]
+    pieces = [text[i:j] for i in range(len(text)) for j in range(i + 1, len(text) + 1)]
+    return [piece for piece in pieces if piece == piece.strip()]  # no value has space around it
 
 
 def _spellings(text: str) -> list[str]:
@@ -166,10 +167,8 @@ def _spellings(text: str) -> list[str]:
     version = _version(text)
     if version is None:  # only ever equal to itself
         return [text]
-    return [
-        text,
-        *(v for v in (re.sub(r"(\.0+)+$", "", text), f"{text}.0") if _version(v) == version),
-    ]
+    others = (re.sub(r"(\.0+)+$", "", text), f"{text}.0", f"{text}.0.0")
+    return [text, *(value for value in others if _version(value) == version)]
 
 
 def _around(text: str) -> list[str]:
@@ -188,7 +187,8 @@ def _around(text: str) -> list[str]:
     # And the next one at the last place: 10rc1 has 10rc2, which is before 10rc3.
     following = re.sub(r"\d+$", lambda m: str(int(m[0]) + 1), version.public)
     beside += [f"{v}{mark}" for v in (version.public, following) for mark in ("", ".dev0")]
-    found = ["0", f"{release}.0.0.0.1", *beside, "999999999"]
+    # 10.0 is the version 10 is, and is not in the text `10 11`.
+    found = ["0", "0.0.0.0.1", f"{release}.0", f"{release}.0.0.0.1", *beside, "999999999"]
     return [value for value in found if _version(value) is not None]
 
 
