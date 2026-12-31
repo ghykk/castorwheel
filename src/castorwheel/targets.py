@@ -148,6 +148,8 @@ class Target:
             "sys_platform": "win32" if windows else "linux",
             "platform_system": "Windows" if windows else "Linux",
             "platform_machine": "AMD64" if windows else self.platform.arch,
+            # Not known, as a target does not name them. No marker is left to compare them
+            # with this: `systems` settles every such comparison first.
             "platform_release": "",
             "platform_version": "",
         }

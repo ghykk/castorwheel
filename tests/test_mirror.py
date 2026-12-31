@@ -27,6 +27,7 @@ from castorwheel import store as store_module
 from castorwheel import sync as sync_module
 from castorwheel.cli import only_run
 from castorwheel.config import ConfigError, load
+from castorwheel.dists import read_sdist
 from castorwheel.net import Net, retry_after
 from castorwheel.pages import File
 from castorwheel.store import Busy, Store, digest, generation, writing
@@ -456,6 +457,43 @@ def test_source_archives_bring_their_build_tools(tmp_path):
         "wheel",
     }  # nobody declared extra x
     assert list(listed(cfg, "setuptools")) == ["setuptools-80-py3-none-any.whl"]
+
+
+@pytest.mark.parametrize(
+    "project, requires, complete",
+    [
+        ('dependencies = ["lib", "win; os_name == \'nt\'"]', ["lib", 'win; os_name == "nt"'], True),
+        ("", [], True),  # what the table leaves out and does not call dynamic is none
+        ('dynamic = ["dependencies"]', [], False),
+        ('dynamic = ["optional-dependencies"]\ndependencies = ["lib"]', ["lib"], False),
+        (
+            "[project.optional-dependencies]\nx = [\"lib; os_name == 'nt' or os_name == 'posix'\"]",
+            ['lib; (os_name == "nt" or os_name == "posix") and extra == "x"'],
+            True,
+        ),
+        ('dependencies = "lib"', [], False),  # not a list: no build accepts this
+        ("[project.optional-dependencies]\nx = 1", [], False),
+        ('optional-dependencies = ["lib"]', [], False),
+    ],
+)
+def test_what_pyproject_toml_states_stands_in_for_metadata_that_is_not_there(
+    tmp_path, project, requires, complete
+):
+    """Issue 38. Only what the table leaves to the build is still unknown."""
+    name, data = sdist(
+        "old",
+        "1",
+        {
+            "PKG-INFO": "Metadata-Version: 2.1\nName: old\nVersion: 1\n",
+            "pyproject.toml": f'[project]\nname = "old"\nversion = "1"\n{project}\n',
+        },
+    )
+    (tmp_path / name).write_bytes(data)
+    info = read_sdist(tmp_path / name)
+    assert (list(map(Requirement, info.requires)), info.complete) == (
+        list(map(Requirement, requires)),
+        complete,
+    )
 
 
 def test_a_dropped_connection_resumes(tmp_path):

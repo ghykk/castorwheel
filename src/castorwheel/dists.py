@@ -12,8 +12,11 @@ import zlib
 from collections.abc import Generator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
+from packaging.markers import InvalidMarker, Marker
 from packaging.metadata import parse_email
+from packaging.requirements import InvalidRequirement, Requirement
 
 LIMIT = 8 << 20  # no honest metadata file is larger
 
@@ -147,20 +150,56 @@ def read_sdist(path: Path) -> Info:
     if not info.requires and "requires.txt" in found:
         info.requires = parse_requires_txt(found["requires.txt"].decode("utf-8", "replace"))
     info.complete = static or bool(info.requires) or "requires.txt" in found
-    build = None
-    if "pyproject.toml" in found:
-        try:
-            build = (
-                tomllib.loads(found["pyproject.toml"].decode("utf-8"))
-                .get("build-system", {})
-                .get("requires")
-            )
-        except (tomllib.TOMLDecodeError, UnicodeDecodeError, AttributeError):
-            build = None
+    try:
+        pyproject = tomllib.loads(found.get("pyproject.toml", b"").decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        pyproject = {}
+    if not info.complete and isinstance(project := pyproject.get("project"), dict):
+        _add_project(info, project)
+    system = pyproject.get("build-system")
+    build = system.get("requires") if isinstance(system, dict) else None
     info.build = (
         [str(r) for r in build] if isinstance(build, list) else ["setuptools>=40.8.0", "wheel"]
     )
     return info
+
+
+def _add_project(info: Info, project: dict[str, Any]) -> None:
+    """Add the dependencies that the [project] table of a pyproject.toml states.
+
+    Whatever the table does not list as dynamic is final: a build may not change it, nor
+    add what is left out. uv goes by that and reads the table without a build, so this is
+    what a client asks for. The archive stays incomplete where the table leaves the
+    dependencies, or those of the extras, to the build.
+    """
+    dynamic = project.get("dynamic", [])
+    needs, optional = project.get("dependencies", []), project.get("optional-dependencies", {})
+    if not (
+        isinstance(dynamic, list)
+        and isinstance(needs, list)
+        and isinstance(optional, dict)
+        and all(isinstance(wanted, list) for wanted in optional.values())
+    ):
+        return  # not a table that a build would accept
+    if "dependencies" not in dynamic:
+        info.requires += map(str, needs)
+    if "optional-dependencies" not in dynamic:
+        for extra, wanted in optional.items():
+            if extra not in info.extras:
+                info.extras.append(extra)
+            info.requires += [_for_extra(str(r), extra) for r in wanted]
+    info.complete = not {"dependencies", "optional-dependencies"} & set(map(str, dynamic))
+
+
+def _for_extra(text: str, extra: str) -> str:
+    """A requirement of an extra as METADATA has it, with the extra in its marker."""
+    try:
+        r = Requirement(text)
+        only = f'extra == "{extra}"'
+        r.marker = Marker(f"({r.marker}) and {only}" if r.marker else only)
+    except (InvalidRequirement, InvalidMarker):
+        return text  # reported as unreadable by whoever follows it
+    return str(r)
 
 
 def parse_requires_txt(text: str) -> list[str]:
