@@ -1,0 +1,238 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+"""What a sync says when it cannot be sure what a package needs."""
+
+import json
+
+import pytest
+from fake import Index, sdist, wheel
+from test_cli import run as run
+from test_verify import needs_uv
+from test_walk import kept
+from test_walk import run as walk
+
+from castorwheel.config import load
+from castorwheel.dists import Info, read_sdist
+from castorwheel.doubts import KINDS, Doubt
+from castorwheel.store import Store
+from castorwheel.targets import build
+
+BOTH = build(["3.12"], ["ubuntu-24.04-x86_64", "windows-amd64"])
+OLD = "Metadata-Version: 2.1\nName: core\nVersion: 1\n"
+TOML = """
+[targets]
+python = ["3.12"]
+platforms = ["manylinux_2_40_x86_64"]
+[upstream.pypi]
+url = "https://pypi.test/simple"
+packages = ["pkg"]
+"""
+
+
+def doubts(info, packages=("pkg",), others=(), **options):
+    index = {"pkg": {"1": info}, **{name: {"1": Info()} for name in ("lib", *others)}}
+    w = walk(list(packages), index, **options)
+    return w, [(d.kind, d.project) for d in w.doubts()]
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "sys_platform ~= 'linux'",
+        "sys_platform === 'linux'",
+        "python_full_version ~= '3'",
+        "extras == 'x'",
+        "'x' in dependency_groups",
+        "python_version >= platform_release",
+        "platform_release == platform_version",
+    ],
+)
+def test_a_condition_with_no_answer_is_followed_and_said(marker):
+    """Most of these ended the whole sync, in an error that named no package."""
+    w, found = doubts(Info([f"lib; {marker}"]))
+    assert kept(w, "lib") == ["1"]
+    assert found == [("undecided", "pypi/pkg")]
+
+
+@pytest.mark.parametrize(
+    "marker, said",
+    [
+        ("platform_release == '10'", True),
+        ("platform_release == '10' and sys_platform == 'win32'", True),
+        # what no target meets on any release, or every one on all of them, is not in doubt
+        ("platform_release == '10' and sys_platform == 'darwin'", False),
+        ("platform_release == '10' or os_name in 'posix nt'", False),
+    ],
+)
+def test_a_dependency_for_some_releases_of_the_system_is_said(marker, said):
+    _, found = doubts(Info([f"lib; {marker}"]), targets=BOTH)
+    assert found == ([("system", "pypi/pkg")] if said else [])
+
+
+def test_a_dependency_at_an_address_is_said():
+    w, found = doubts(Info(["lib @ https://example.test/lib.zip"]))
+    assert kept(w, "lib") == ["1"] and found == [("address", "pypi/pkg")]
+
+
+def test_a_dependency_that_cannot_be_parsed_is_said_where_it_matters():
+    """gluonts 0.10.5 has such lines for extras, which most who need gluonts never ask for."""
+    bad = "lib (<3.*,>=2.9.*) ; extra == 'r'"
+    info = Info([bad], extras=["r"])
+    w, found = doubts(info)
+    assert found == [("unparsed", "pypi/pkg")] and bad in w.doubts()[0].detail
+    assert doubts(info, skip_extras=frozenset({"r"}))[1] == []
+    user = {"app": {"1": Info(["pkg"])}, "pkg": {"1": info}}
+    assert walk(["app"], user).doubts() == []
+    # with a condition that cannot be read either, nothing says that it does not matter
+    assert doubts(Info(["lib (<3.*) ; nonsense"]))[1] == [("unparsed", "pypi/pkg")]
+
+
+def test_an_extra_that_no_version_has_is_said():
+    index = {"pkg": {"1": Info(["lib[fast,Old_Name]"])}}
+    index["lib"] = {"1": Info(), "2": Info(extras=["old-name"])}
+    (doubt,) = walk(["pkg"], index).doubts()
+    assert (doubt.kind, doubt.project) == ("extra", "pypi/lib")
+    assert doubt.detail == "[fast], asked for by pypi/pkg"
+    # an extra left out by the configuration is known, and so is one only a condition names
+    index["lib"]["1"] = Info(["dep; extra == 'fast'"])
+    assert walk(["pkg"], index, skip_extras=frozenset({"old-name"})).doubts() == []
+    # what is asked for in the configuration counts too
+    (doubt,) = walk(["lib[typo]"], {"lib": {"1": Info()}}).doubts()
+    assert doubt.detail == "[typo], asked for by the configuration"
+
+
+def test_a_wheel_speaks_for_the_source_archive_of_its_version():
+    unsure = Info(complete=False, doubts={"undeclared": "x", "build": "y"})
+    index = {"pkg": {"pkg-1.tar.gz": unsure, "pkg-2.tar.gz": unsure}}
+    index["pkg"]["pkg-2-cp312-cp312-win_amd64.whl"] = Info()
+    found = walk(["pkg"], index, targets=BOTH).doubts()
+    # the archive still has to be built where the wheel does not install
+    assert [(d.kind, d.versions) for d in found] == [("build", ("1", "2")), ("undeclared", ("1",))]
+    found = walk(["pkg"], index, targets=BOTH, build_tools=False).doubts()
+    assert [d.kind for d in found] == ["undeclared"]
+
+
+def test_a_tool_that_a_build_backend_adds_is_said_unless_it_is_mirrored():
+    index = {"pkg": {"pkg-1.tar.gz": Info(backend="mesonpy")}, "ninja": {"1": Info()}}
+    (doubt,) = walk(["pkg"], index).doubts()
+    assert doubt.kind == "build" and "ninja and patchelf" in doubt.detail
+    (doubt,) = walk(["pkg", "ninja"], index).doubts()
+    assert "ninja" not in doubt.detail and "patchelf" in doubt.detail
+    windows = build(["3.12"], ["windows-amd64"])
+    assert walk(["pkg", "ninja"], index, targets=windows).doubts() == []
+
+
+@pytest.mark.parametrize(
+    "info, script, project, kinds",
+    [
+        (OLD, "setup(name='core')", "", {"undeclared"}),
+        # as in requests 1.2.3
+        (OLD, "requires = []\nsetup(install_requires=requires)", "", {"hidden"}),
+        (OLD, "setup(install_requires=[], extras_require={})", "", {"undeclared"}),
+        (OLD, "setup(**{'install_requires': ['leaf']})", "", {"hidden"}),
+        (OLD + "Requires-Dist: leaf\n", "setup(install_requires=['leaf'])", "", set()),
+        (
+            OLD + "Requires-Dist: leaf\n",
+            "if sys.platform == 'win32': r.append('x')\nsetup(install_requires=r)",
+            "",
+            {"conditional"},
+        ),
+        # what a build may not change is settled, whatever the script looks at
+        (
+            OLD.replace("2.1", "2.3") + "Requires-Dist: leaf\n",
+            "if sys.platform == 'win32': r.append('x')\nsetup(install_requires=r)",
+            "",
+            set(),
+        ),
+        (
+            OLD + "Requires-Dist: leaf\n",
+            "sys.platform\nsetup(install_requires=r)",
+            "[project]\nname = 'core'\nversion = '1'\ndependencies = ['leaf']",
+            set(),
+        ),
+        (
+            OLD + "Requires-Dist: leaf\n",
+            "setup(setup_requires=['pbr'])",
+            "",
+            {"build"},
+        ),
+        (OLD + "Requires-Dist: leaf\n", "setup(setup_requires=[])", "", set()),
+        (OLD + "Requires-Dist: leaf\n", "", "[project", {"build"}),
+    ],
+)
+def test_what_a_build_script_gives_away(tmp_path, info, script, project, kinds):
+    files = {"PKG-INFO": info, "setup.py": script, "pyproject.toml": project}
+    name, data = sdist("core", "1", files)
+    (tmp_path / name).write_bytes(data)
+    assert set(read_sdist(tmp_path / name).doubts) == kinds
+
+
+def test_doubts_do_not_depend_on_the_order_of_the_answers():
+    """They are published, and a sync that finds nothing new must make no generation."""
+    texts = ["lib[a]", "lib[b]; platform_release == '1'", "lib (>=1.0", "lib[a]; os_name ~= 'x'"]
+    index = {
+        "pkg": {str(v): Info(texts[v % 3 :], extras=["e"]) for v in range(1, 6)},
+        "app": {"1": Info(["pkg[e]", "lib[a]"])},
+        "lib": {"1": Info(["pkg[z]"]), "2": Info()},
+    }
+    one, other = (walk(["app", "pkg"], index, flip=flip).doubts() for flip in (False, True))
+    assert one == other and {d.kind for d in one} == {"unparsed", "extra", "undecided", "system"}
+
+
+def test_a_long_run_of_versions_is_shortened_for_reading_only():
+    doubt = Doubt("pypi/pkg", "undeclared", "why", tuple("123456"))
+    assert str(doubt) == "pypi/pkg 1 to 6 (6 versions): why"
+    assert doubt.entry()["versions"] == list("123456")
+
+
+def uncertain_index():
+    index = Index("pypi.test")
+    index.add("pkg", wheel("pkg", "1", ["core", "lib; platform_release in '7'"]))
+    index.add("core", sdist("core", "1", {"PKG-INFO": OLD, "setup.py": "install_requires=x"}))
+    for name in ("setuptools", "wheel"):
+        index.add(name, wheel(name, "70"))
+    return index
+
+
+def test_a_sync_publishes_its_doubts_and_goes_on(run, tmp_path):
+    index = uncertain_index()
+    index.add("lib", wheel("lib", "1"))
+    done = run("sync", toml=TOML, index=index)
+    assert done.exit_code == 0 and "Switched to generation" in done.stdout
+    assert "Uncertain dependencies: 1 hidden, 1 system. See uncertain.json" in done.stdout
+    assert KINDS["hidden"] in done.stdout
+    written = json.loads((run.mirror / "current/pypi/uncertain.json").read_bytes())
+    assert [(e["kind"], e["project"], e["versions"]) for e in written] == [
+        ("hidden", "core", ["1"]),
+        ("system", "pkg", ["1"]),
+    ]
+    planned = json.loads(run("plan", "--json", toml=TOML).stdout)["uncertain"]
+    assert [e | {"project": e["project"].partition("/")[2]} for e in planned] == written
+    store = Store(load(tmp_path / "castorwheel.toml").mirror, "pypi")
+    assert [d.entry() for d in store.uncertain()] == written
+    assert "Nothing changed" in run("sync", toml=TOML).stdout
+
+
+def test_a_mirror_made_before_doubts_were_kept_has_none(run):
+    assert run("sync").exit_code == 0
+    where = run.mirror / "current/pypi/uncertain.json"
+    assert json.loads(where.read_bytes()) == []
+    where.unlink()
+    assert Store(run.mirror, "pypi").uncertain() == []
+
+
+@needs_uv
+@pytest.mark.parametrize("there", [True, False])
+def test_verify_says_what_uv_could_not_be_asked(run, there):
+    """Issue 39. uv takes the release to be empty, and the empty text is in every other."""
+    index = Index("pypi.test")
+    index.add("pkg", wheel("pkg", "1", ["lib; platform_release in '7'"]))
+    if there:
+        index.add("lib", wheel("lib", "1"))
+    assert run("sync", toml=TOML, index=index).exit_code == 0
+    result = run("verify", "--resolve", toml=TOML)
+    assert "Not checked, as uv takes the release of the system to be empty (1):" in result.stdout
+    assert result.exit_code == (0 if there else 1)  # what is said changes no verdict
+    assert ("This may be no fault of the mirror" in result.stdout) is not there

@@ -4,15 +4,19 @@
 
 """Turn the outcome of a command into text or JSON. Nothing here decides or fetches anything."""
 
+from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from castorwheel.doubts import KINDS, Doubt
 from castorwheel.output import Out
 from castorwheel.pages import File
 from castorwheel.sync import Report
 from castorwheel.verify import Case
-from castorwheel.walk import Key, Walk, WantInfo, file_version, uploaded
+from castorwheel.walk import Key, Walk, uploaded
 
+UNASKED = "Not checked, as uv takes the release of the system to be empty"
 SHORT = 25  # entries of a list shown unless everything is asked for
 
 
@@ -81,28 +85,14 @@ def _waiting(walk: Walk) -> tuple[list[str], list[str], list[str]]:
 def notes(walk: Walk) -> dict[str, list[str]]:
     """Things a person should look at, by heading."""
     fixes, waiting, undated = _waiting(walk)
-    # A source archive's silence only matters when no wheel of the same version speaks for it.
-    silent: dict[str, list[str]] = {}
-    for key, filename in walk.incomplete:
-        p = walk.projects[key]
-        version = file_version(walk.file(WantInfo(key, filename)))
-        if version is not None and not any(f.is_wheel for f in p.kept.get(version, [])):
-            versions = silent.setdefault(str(key), [])
-            if str(version) not in versions:
-                versions.append(str(version))
+    doubts: dict[str, list[str]] = {heading: [] for heading in KINDS.values()}
+    for doubt in walk.doubts():
+        doubts[KINDS[doubt.kind]].append(str(doubt))
     return {
         "Requirements nothing in the mirror can satisfy": [
             f"{k}{spec}, needed by {why}" for k, spec, why in walk.gaps()
         ],
-        "Files whose dependencies could not be read": [
-            f"{k}: {f}: {why}" for k, f, why in walk.unreadable
-        ],
-        "Source-only releases that may need more than they declare": [
-            f"{k}: {', '.join(vs)}" for k, vs in sorted(silent.items())
-        ],
-        "Dependencies written in a form that cannot be parsed": [
-            f"{t}: {e}" for t, e in walk.invalid.items()
-        ],
+        **doubts,
         "Configured requirements whose marker applies to no target, so nothing is mirrored": [
             f"{upstream}: {text}" for upstream, text in walk.idle
         ],
@@ -111,6 +101,14 @@ def notes(walk: Walk) -> dict[str, list[str]]:
         "Waiting because the index gives no upload time. To take them, set cooldown-days = 0 "
         "for the index": undated,
     }
+
+
+def _tally(out: Out, doubts: list[Doubt], where: str = "") -> None:
+    """One line that says how much is uncertain, for whoever does not read the lists."""
+    if doubts:
+        count = Counter(d.kind for d in doubts)
+        kinds = ", ".join(f"{count[kind]} {kind}" for kind in KINDS if count[kind])
+        out.line(f"Uncertain dependencies: {kinds}{where}")
 
 
 def _bytes(files: list[File]) -> int:
@@ -141,6 +139,7 @@ def plan_data(
         "download-files": sum(map(len, pending.values())),
         "download-bytes": sum(map(_bytes, pending.values())),
         "notes": notes(walk),
+        "uncertain": [d.entry() for d in walk.doubts()],
     }
 
 
@@ -178,6 +177,7 @@ def show_plan(
     }
     if len(per) > 1:
         out.line("By index: " + ", ".join(f"{u} {size(n)}" for u, n in per.items()))
+    _tally(out, walk.doubts())
     out.line(f"{requests} requests made while planning")
 
 
@@ -193,6 +193,8 @@ def show_sync(out: Out, walk: Walk, report: Report, limit: int) -> None:
         f"Downloaded {report.downloaded} files, {size(report.bytes)}. "
         f"Changed {report.pages} project pages. {report.written} files written in the mirror"
     )
+    published = report.switched or not report.failed
+    _tally(out, walk.doubts(), ". See uncertain.json beside each index's pages" * published)
     if report.switched:
         out.line(f"Switched to generation {report.generation}")
     elif report.failed:
@@ -220,11 +222,14 @@ def _grouped(cases: list[tuple[Case, str]]) -> list[str]:
     ]
 
 
-def show_resolution(out: Out, results: list[Case], limit: int) -> None:
+def show_resolution(
+    out: Out, results: list[Case], limit: int, unasked: Sequence[Doubt] = ()
+) -> None:
     failed = [(c, c.problem) for c in results if c.problem]
     skipped = [(c, c.skipped) for c in results if c.skipped]
     out.line(
         f"uv: {len(results) - len(skipped)} checks, {len(failed)} failed, {len(skipped)} skipped"
     )
     _section(out, "Skipped", _grouped(skipped), limit)
+    _section(out, UNASKED, [str(d) for d in unasked], limit)
     _section(out, "FAILED", _grouped(failed), limit, "bold red")

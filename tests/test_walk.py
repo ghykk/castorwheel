@@ -863,7 +863,7 @@ def test_missing_projects_and_unparsable_requirements_are_reported_not_fatal():
         ["a"], {"a": {"1": Info(["requestes>=0.0.1", "lib (>=1.0", "ok"])}, "ok": {"1": Info()}}
     )
     assert [str(k) for k, *_ in walk.gaps()] == ["pypi/requestes"]
-    assert list(walk.invalid) == ["lib (>=1.0"] and kept(walk, "ok") == ["1"]
+    assert [d.kind for d in walk.doubts()] == ["unparsed"] and kept(walk, "ok") == ["1"]
 
 
 def test_circular_dependencies_end():

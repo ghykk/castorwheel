@@ -18,6 +18,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from packaging.version import InvalidVersion, Version
 
@@ -503,6 +504,10 @@ class Mirror:
                 yield f"{where}/index.json", made[0]
                 yield f"{where}/index.html", made[1]
         unavailable = self.walk.unavailable()
+        uncertain: dict[str, list[dict[str, Any]]] = {name: [] for name in self.stores}
+        for doubt in self.walk.doubts():
+            upstream, _, project = doubt.project.partition("/")
+            uncertain[upstream].append(doubt.entry() | {"project": project})
         # The mirror only grows: what an index served, and may still serve, stays.
         misplaced = []
         for name, store in self.stores.items():
@@ -533,6 +538,8 @@ class Mirror:
             yield f"{name}/simple/index.html", root[1]
             found = json.dumps(unavailable[name], indent=1, sort_keys=True).encode() + b"\n"
             yield f"{name}/unavailable.json", found
+            unsure = json.dumps(uncertain[name], indent=1, sort_keys=True).encode() + b"\n"
+            yield f"{name}/uncertain.json", unsure
             if fixes[name]:  # only ever added to: a version passes its cool-down once
                 record = json.dumps(fixes[name], indent=1, sort_keys=True).encode() + b"\n"
                 yield f"{name}/fixes.json", record

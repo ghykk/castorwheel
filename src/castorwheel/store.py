@@ -8,6 +8,7 @@
     generations/<n>/<upstream>/simple/<project>/index.json, index.html
     generations/<n>/<upstream>/simple/index.json, index.html
     generations/<n>/<upstream>/unavailable.json             what upstream could not serve
+    generations/<n>/<upstream>/uncertain.json               see `Store.uncertain`
     generations/<n>/<upstream>/fixes.json                   see `Store.fixes`, if there are any
     generations/<n>/<upstream>/files -> the files above     a symbolic link
     current -> generations/<n>                              a symbolic link, and what is served
@@ -40,6 +41,7 @@ from urllib.parse import quote, unquote
 import aiofiles
 
 from castorwheel import pages
+from castorwheel.doubts import Doubt
 
 
 def write(path: Path, data: bytes) -> bool:
@@ -207,6 +209,14 @@ class Store:
             return dict(json.loads((self.live / "unavailable.json").read_bytes()))
         except FileNotFoundError:
             return {}
+
+    def uncertain(self) -> list[Doubt]:
+        """What the last sync could not be sure of about what the packages here need."""
+        try:
+            entries = json.loads((self.live / "uncertain.json").read_bytes())
+        except FileNotFoundError:  # a mirror last synced before this was written down
+            return []
+        return [Doubt(e["project"], e["kind"], e["detail"], tuple(e["versions"])) for e in entries]
 
     def fixes(self) -> dict[str, list[str]]:
         """The versions taken inside a cool-down as security fixes: {project: [version, ...]}.

@@ -23,6 +23,7 @@ from typer import rich_utils
 from castorwheel import prune as prune_module
 from castorwheel import report
 from castorwheel.config import Config, ConfigError, load
+from castorwheel.doubts import Doubt
 from castorwheel.net import FetchError, Net
 from castorwheel.output import LOG, SYSLOG_SOCKET, Out, setup_logging
 from castorwheel.pages import PageError
@@ -37,10 +38,11 @@ from castorwheel.store import (
     writing,
 )
 from castorwheel.sync import Mirror
-from castorwheel.verify import Case, resolve, steady
+from castorwheel.verify import Case, resolve, steady, unasked
 
-# each index's files, and the cases, or None where what a client can install was not looked into
-Checked = tuple[dict[str, tuple[int, list[str]]], list[Case] | None]
+# each index's files, and the cases, or None where what a client can install was not looked into.
+# Then what those cases leave open
+Checked = tuple[dict[str, tuple[int, list[str]]], list[Case] | None, list[Doubt]]
 EXPECTED = (
     ConfigError,
     FetchError,
@@ -267,14 +269,14 @@ def verify(
             faulty = any(bad for _, bad in files.values()) or any(
                 c.problem or (strict and c.skipped) for c in results or []
             )
-            return (files, results), faulty
+            return (files, results, unasked(stores) if results is not None else []), faulty
 
-        files, results = await steady(config, once)
+        files, results, left = await steady(config, once)
         for name, (count, bad) in files.items():
             report.show_files(out, name, count, bad, limit)
             problems += len(bad)
         if results is not None:
-            report.show_resolution(out, results, limit)
+            report.show_resolution(out, results, limit, left)
             problems += sum(1 for c in results if c.problem or (strict and c.skipped))
         elif with_uv:
             out.line(

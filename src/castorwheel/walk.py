@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 
+from packaging.markers import InvalidMarker, Marker, UndefinedComparison, UndefinedEnvironmentName
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import (
@@ -50,8 +51,9 @@ from packaging.utils import (
 from packaging.version import InvalidVersion, Version
 
 from castorwheel.dists import Info
+from castorwheel.doubts import BACKENDS, KINDS, LINUX_ONLY, Doubt
 from castorwheel.pages import Advisory, File, Page
-from castorwheel.systems import possible, settled, systems
+from castorwheel.systems import COMPARISON, possible, settled, systems
 from castorwheel.targets import LAST, PATCH, WITHIN, Target
 
 # A version that passes its cool-down as a security fix does so with the files of its release:
@@ -62,6 +64,7 @@ from castorwheel.targets import LAST, PATCH, WITHIN, Target
 RELEASE = timedelta(hours=6)
 
 EXTRA = re.compile(r"""extra\s*==\s*["']([^"']+)["']|["']([^"']+)["']\s*==\s*extra""")
+SYSTEM = re.compile(r"\bplatform_(?:release|version)\b")
 QUOTED = re.compile(r"""'[^']*'|"[^"]*\"""")
 
 
@@ -165,6 +168,18 @@ class WantInfo:
     filename: str
 
 
+@dataclass(frozen=True)
+class Read:
+    """A dependency as read from its text, with what is uncertain about it."""
+
+    requirement: Requirement | None  # None when the text cannot be parsed
+    marker: Marker | None = None  # what decides whether it applies, where that can be read
+    named: frozenset[str] | None = frozenset()  # `_extras_named` of the marker
+    # Why the marker cannot be worked out for a target. The dependency then counts everywhere.
+    undecided: str = ""
+    doubt: tuple[str, str] | None = None  # (kind, what of it), see `doubts`
+
+
 @dataclass
 class Project:
     key: Key
@@ -198,6 +213,14 @@ class Project:
     # When a version that has nothing through yet gets its first usable file. None when no
     # file of it has an upload time.
     opens: dict[Version, datetime | None] = field(default_factory=dict)
+    # For `Walk.doubts`. Which versions each doubt about a file is about, by (kind, what).
+    unsure: dict[tuple[str, str], set[Version]] = field(default_factory=dict)
+    # The same for each uncertain dependency, by (text, whether it is one of a build).
+    vague: dict[tuple[str, bool], set[Version]] = field(default_factory=dict)
+    backends: dict[str, set[Version]] = field(default_factory=dict)
+    # Who asks for each extra by name, and the extras that some file read has.
+    asked: dict[str, set[str]] = field(default_factory=dict)
+    offered: set[str] = field(default_factory=set)
 
 
 @lru_cache(None)
@@ -564,15 +587,13 @@ class Walk:
         # (project, requirement, who asks and why it waits) where a configured requirement
         # is only waiting for the cool-down, on all of its targets or on some: see `_stall`.
         self.stalled: list[tuple[Key, str, str]] = []
-        self.incomplete: list[tuple[Key, str]] = []
         self.unreadable: list[tuple[Key, str, str]] = []
-        self.invalid: dict[str, str] = {}
         self.idle: list[tuple[str, str]] = []  # (upstream, requirement) that no target wants
         self._queue: deque[WantPage | WantInfo] = deque()
         self._files: dict[tuple[Key, str], File] = {}
-        # Each requirement as read, once, with `_extras_named` of its marker. Then whether
-        # it applies, for each set of the extras in play that can decide that.
-        self._read: dict[str, tuple[Requirement | None, frozenset[str] | None]] = {}
+        # Each requirement as read, once. Then whether it applies, for each set of the
+        # extras in play that can decide that.
+        self._read: dict[str, Read] = {}
         self._relevant_memo: dict[tuple[str, frozenset[str]], bool] = {}
         self._envs = self._environments("")
 
@@ -593,6 +614,8 @@ class Walk:
         for key, requirements in named.items():
             p = self._project(key, "named in the configuration")
             p.all_extras = p.named = True
+            for extra in {canonicalize_name(e) for r in requirements for e in r.extras}:
+                p.asked.setdefault(extra, set()).add("the configuration")
             for t in targets:
                 if limits := limits_on(requirements, t):
                     p.limits[t] = limits
@@ -761,10 +784,11 @@ class Walk:
         f = self._files[key, filename]
         if f.is_wheel and not f.requires_python and info.requires_python:
             f.requires_python = info.requires_python  # PyTorch's pages leave it out
-        new = {canonicalize_name(e) for e in info.extras} - p.declared - self.skip_extras
+        extras = {canonicalize_name(e) for e in info.extras}
+        new = extras - p.declared - self.skip_extras
         p.declared |= new
-        if not info.complete:
-            self.incomplete.append((key, filename))
+        p.offered |= extras
+        self._note(p, f, info)
         fresh = [r for r in info.requires if r not in p.requirements]
         for text in fresh:
             p.requirements[text] = filename
@@ -775,6 +799,23 @@ class Walk:
             for text in info.build:
                 if r := self._relevant(text, frozenset()):
                     self._reach(key, r, f"{filename} (to build)")
+
+    def _note(self, p: Project, f: File, info: Info) -> None:
+        """Keep what is uncertain about one file, for `doubts` to weigh once all is read.
+
+        Every file is noted and not only the first with a given text, so that what is said
+        in the end does not depend on the order in which the answers came in.
+        """
+        if (version := file_version(f)) is None:
+            return
+        for doubt in info.doubts.items():
+            p.unsure.setdefault(doubt, set()).add(version)
+        if info.backend in BACKENDS:
+            p.backends.setdefault(info.backend, set()).add(version)
+        for texts, build in ((info.requires, False), (info.build, True)):
+            for text in texts:
+                if self._reading(text).doubt:
+                    p.vague.setdefault((text, build), set()).add(version)
 
     def feed_unreadable(self, key: Key, filename: str, reason: str) -> None:
         self.unreadable.append((key, filename, reason))
@@ -934,6 +975,8 @@ class Walk:
         for upstream in self.route(name, source.upstream):
             p = self._project(Key(upstream, name), why)
             extras = {canonicalize_name(e) for e in r.extras}
+            for extra in extras:
+                p.asked.setdefault(extra, set()).add(str(source))
             if not extras <= p.extras:
                 p.extras |= extras
                 for text in list(p.requirements):
@@ -981,9 +1024,13 @@ class Walk:
                 self._queue.append(WantInfo(p.key, f.filename))
 
     def _follow(self, p: Project, text: str) -> None:
-        extras = frozenset(p.declared | p.extras if p.all_extras else p.extras)
-        if r := self._relevant(text, extras):
+        if r := self._relevant(text, self._extras_of(p)):
             self._reach(p.key, r, p.requirements[text])
+
+    @staticmethod
+    def _extras_of(p: Project) -> frozenset[str]:
+        """The extras of a project that are in play."""
+        return frozenset(p.declared | p.extras if p.all_extras else p.extras)
 
     def _environments(self, marker: str) -> list[dict[str, str]]:
         """Every marker environment the targets have between them that this marker could
@@ -991,33 +1038,74 @@ class Walk:
         found = (t.environment(patch) for t in self.targets for patch in t.patches(marker))
         return list({tuple(sorted(e.items())): e for e in found}.values())
 
+    def _reading(self, text: str) -> Read:
+        if text not in self._read:
+            self._read[text] = self._parse(text)
+        return self._read[text]
+
+    def _parse(self, text: str) -> Read:
+        try:
+            r = Requirement(text)
+        except InvalidRequirement as e:
+            unparsed = "unparsed", str(e).splitlines()[0]
+            # The condition can often be read all the same, and says whether it matters.
+            try:
+                marker = Marker(text.rpartition(";")[2]) if ";" in text else None
+            except InvalidMarker:
+                marker = None
+            if marker is None or self._undecided(marker):
+                return Read(None, doubt=unparsed)
+            return Read(None, marker, _extras_named(str(marker)), doubt=unparsed)
+        doubt = ("address", "only the package of that name on the index is") if r.url else None
+        if r.marker is None:
+            return Read(r, doubt=doubt)
+        undecided = self._undecided(r.marker)
+        if undecided:
+            doubt = doubt or ("undecided", undecided)
+        elif COMPARISON.search(str(r.marker)):
+            doubt = doubt or ("system", "a target does not say which release its system is")
+        return Read(r, r.marker, _extras_named(str(r.marker)), undecided, doubt)
+
+    def _undecided(self, marker: Marker) -> str:
+        """Why a marker has no answer for the targets. Empty when it has one."""
+        open_ = possible(marker)
+        # Left over when the release is compared with something other than a text.
+        if left := SYSTEM.search(QUOTED.sub("", str(open_))):
+            return f"it compares {left[0]} with no value of its own"
+        try:
+            for e in self._envs:
+                open_.evaluate({**e, "extra": ""})
+        except (
+            UndefinedComparison,
+            UndefinedEnvironmentName,
+            InvalidSpecifier,
+            InvalidVersion,
+        ) as e:
+            return f"{type(e).__name__}: {e}"
+        return ""
+
     def _relevant(self, text: str, extras: frozenset[str]) -> Requirement | None:
         """The requirement, if it applies on some target with none or one of these extras."""
-        if text not in self._read:
-            try:
-                read = Requirement(text)
-                self._read[text] = (
-                    read,
-                    _extras_named(str(read.marker)) if read.marker else frozenset(),
-                )
-            except InvalidRequirement as e:
-                self.invalid[text] = str(e).splitlines()[0]
-                self._read[text] = None, frozenset()
-        r, named = self._read[text]
-        if r is None or r.marker is None:
-            return r
+        read = self._reading(text)
+        return read.requirement if self._applies(text, read, extras) else None
+
+    def _applies(self, text: str, read: Read, extras: frozenset[str]) -> bool:
+        if read.marker is None or read.undecided:
+            return True  # what cannot be worked out is mirrored, and said: see `doubts`
         # Only the extras that can change the answer are part of what is remembered, so
         # that an extra asked for later is tried, and one that cannot matter is not.
-        memo = (text, extras if named is None else extras & named)
+        memo = (text, extras if read.named is None else extras & read.named)
         if memo not in self._relevant_memo:
-            open_ = possible(r.marker)  # a target does not say which release its system is
-            marker = str(r.marker)
-            by_patch = PATCH.search(marker) or WITHIN.search(marker)
-            envs = self._environments(marker) if by_patch else self._envs
-            self._relevant_memo[memo] = any(
-                open_.evaluate({**e, "extra": x}) for e in envs for x in ("", *memo[1])
-            )
-        return r if self._relevant_memo[memo] else None
+            # a target does not say which release its system is
+            self._relevant_memo[memo] = self._holds(read.marker, possible(read.marker), memo[1])
+        return self._relevant_memo[memo]
+
+    def _holds(self, marker: Marker, asked: Marker, extras: frozenset[str]) -> bool:
+        """Whether `asked`, which is `marker` with some answers put in, holds on some target."""
+        written = str(marker)
+        by_patch = PATCH.search(written) or WITHIN.search(written)
+        envs = self._environments(written) if by_patch else self._envs
+        return any(asked.evaluate({**e, "extra": x}) for e in envs for x in ("", *extras))
 
     # -------------------------------------------------------------- results
     def unavailable(self) -> dict[str, dict[str, list[str]]]:
@@ -1052,6 +1140,85 @@ class Walk:
                 if lacking:
                     out[u.name][text] = lacking
         return out
+
+    def doubts(self) -> list[Doubt]:
+        """What stayed uncertain about what the mirrored versions need, in a fixed order.
+
+        The answers come in whatever order the network gives them, and this is published
+        with the pages, so nothing here may go by which of them was first.
+        """
+        found: dict[tuple[str, str, str], set[Version]] = {}
+        linux = any(t.platform.glibc for t in self.targets)
+        for p in self.projects.values():
+
+            def add(
+                kind: str, detail: str, versions: Iterable[Version] = (), name: str = str(p.key)
+            ) -> None:
+                found.setdefault((name, kind, detail), set()).update(versions)
+
+            # Where a release has a wheel, the wheel speaks for its source archive: a client
+            # that locks reads the wheel, and takes what it needs to hold everywhere.
+            spoken = {v for v, files in p.kept.items() if any(f.is_wheel for f in files)}
+            for (kind, detail), versions in p.unsure.items():
+                if kind != "build":
+                    versions = versions - spoken
+                elif not self.build_tools:
+                    continue
+                if versions:
+                    add(kind, detail, versions)
+            for backend, versions in p.backends.items():
+                lacking = [
+                    tool
+                    for tool in BACKENDS[backend]
+                    if (linux or tool not in LINUX_ONLY) and not self._mirrored(p.key, tool)
+                ]
+                if lacking and self.build_tools:
+                    also = " and ".join(lacking)
+                    why = f"{backend} also asks for {also} where the machine has none"
+                    add("build", why, versions)
+            extras = self._extras_of(p)
+            for (text, build), versions in p.vague.items():
+                read = self._reading(text)
+                if (
+                    read.doubt is None
+                    or (build and not self.build_tools)
+                    or not self._applies(text, read, frozenset() if build else extras)
+                    or (read.doubt[0] == "system" and self._regardless(read, extras))
+                ):
+                    continue
+                kind, why = read.doubt
+                add(kind, f"`{text}`{' (to build)' if build else ''}: {why}", versions)
+            # A project with no version has a gap already, which says more.
+            if p.kept and (unknown := p.asked.keys() - p.offered):
+                for text in p.requirements:  # one that no file declares can still be in use
+                    unknown = unknown - (self._reading(text).named or frozenset())
+                for extra in unknown:
+                    who = sorted(p.asked[extra])
+                    more = f" and {len(who) - 3} more" if len(who) > 3 else ""
+                    add("extra", f"[{extra}], asked for by {', '.join(who[:3])}{more}")
+        for key, filename, why in self.unreadable:
+            found[str(key), "unreadable", f"{filename}: {why}"] = set()
+        order = list(KINDS)
+        return sorted(
+            (
+                Doubt(project, kind, detail, tuple(map(str, sorted(versions))))
+                for (project, kind, detail), versions in found.items()
+            ),
+            key=lambda d: (order.index(d.kind), d),
+        )
+
+    def _mirrored(self, asking: Key, name: str) -> bool:
+        """Whether a package is mirrored on an index that a client of `asking` gets it from."""
+        on = (self.projects.get(Key(u, name)) for u in self.route(name, asking.upstream))
+        return any(p is not None and p.kept for p in on)
+
+    def _regardless(self, read: Read, extras: frozenset[str]) -> bool:
+        """Whether a dependency applies whatever the release of the system is."""
+        if read.marker is None:
+            return True
+        no = {m[0]: False for m in COMPARISON.finditer(str(read.marker))}
+        asked = extras if read.named is None else extras & read.named
+        return self._holds(read.marker, settled(read.marker, no), asked)
 
     def gaps(self) -> list[tuple[Key, str, str]]:
         """Requirements of mirrored versions that nothing in the mirror satisfies.

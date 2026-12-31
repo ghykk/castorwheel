@@ -18,6 +18,8 @@ from packaging.markers import InvalidMarker, Marker
 from packaging.metadata import parse_email
 from packaging.requirements import InvalidRequirement, Requirement
 
+from castorwheel.doubts import of_script
+
 LIMIT = 8 << 20  # no honest metadata file is larger
 
 
@@ -34,6 +36,9 @@ class Info:
     complete: bool = (
         True  # False when the archive only knows its dependencies after running its build script
     )
+    # What stays uncertain about a source archive, by kind: see `doubts`.
+    doubts: dict[str, str] = field(default_factory=dict)
+    backend: str = ""  # the module that builds a source archive, where pyproject.toml names it
 
 
 def parse_metadata(data: bytes) -> Info:
@@ -150,18 +155,37 @@ def read_sdist(path: Path) -> Info:
     if not info.requires and "requires.txt" in found:
         info.requires = parse_requires_txt(found["requires.txt"].decode("utf-8", "replace"))
     info.complete = static or bool(info.requires) or "requires.txt" in found
+    unread = ""
     try:
         pyproject = tomllib.loads(found.get("pyproject.toml", b"").decode("utf-8"))
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
-        pyproject = {}
-    if not info.complete and isinstance(project := pyproject.get("project"), dict):
-        _add_project(info, project)
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        pyproject, unread = {}, f"pyproject.toml cannot be read: {e}"
+    if isinstance(project := pyproject.get("project"), dict):
+        if not info.complete:
+            _add_project(info, project)
+        # A client reads a table that settles the dependencies, and needs no build for them.
+        static = static or not _LEFT_TO_A_BUILD & set(_texts(project.get("dynamic")))
     system = pyproject.get("build-system")
     build = system.get("requires") if isinstance(system, dict) else None
     info.build = (
         [str(r) for r in build] if isinstance(build, list) else ["setuptools>=40.8.0", "wheel"]
     )
+    if isinstance(system, dict):
+        info.backend = str(system.get("build-backend") or "").partition(":")[0].partition(".")[0]
+    script = b"\n".join(found.get(name, b"") for name in ("setup.py", "setup.cfg"))
+    info.doubts = of_script(
+        script.decode("utf-8", "replace"), complete=info.complete, static=static
+    )
+    if unread:
+        info.doubts["build"] = unread
     return info
+
+
+_LEFT_TO_A_BUILD = frozenset({"dependencies", "optional-dependencies"})
+
+
+def _texts(value: object) -> list[str]:
+    return [str(v) for v in value] if isinstance(value, list) else []
 
 
 def _add_project(info: Info, project: dict[str, Any]) -> None:
@@ -188,7 +212,7 @@ def _add_project(info: Info, project: dict[str, Any]) -> None:
             if extra not in info.extras:
                 info.extras.append(extra)
             info.requires += [_for_extra(str(r), extra) for r in wanted]
-    info.complete = not {"dependencies", "optional-dependencies"} & set(map(str, dynamic))
+    info.complete = not _LEFT_TO_A_BUILD & set(map(str, dynamic))
 
 
 def _for_extra(text: str, extra: str) -> str:
