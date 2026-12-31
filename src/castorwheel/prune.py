@@ -24,14 +24,17 @@ names a file that is gone.
 """
 
 import json
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from packaging.version import Version
+
 from castorwheel import pages
+from castorwheel.doubts import BadRecord, dump
 from castorwheel.pages import File
-from castorwheel.store import CURRENT, PAGES, Store, discard, forget, switch, unlisted
+from castorwheel.store import CURRENT, PAGES, RECORD, Store, discard, forget, switch, unlisted
 from castorwheel.targets import Target
 from castorwheel.walk import file_version, fits
 
@@ -137,7 +140,7 @@ def _trimmed(stores: dict[str, Store], targets: list[Target]) -> Iterator[tuple[
     files that are about to go could not be told from files whose pages were lost.
     """
     for name, store in stores.items():
-        listed = []
+        listed: dict[str, set[Version]] = {}  # with the versions that stay
         for project in store.projects():
             as_served = store.page(project)
             if as_served is None:
@@ -146,12 +149,12 @@ def _trimmed(stores: dict[str, Store], targets: list[Target]) -> Iterator[tuple[
             kept = [e for e in data["files"] if installable(e, targets)]
             if not kept:
                 continue
-            listed.append(project)
+            versions = {v for e in kept if (v := file_version(File(e["filename"], "")))}
+            listed[project] = versions
             made = as_served
             if len(kept) < len(data["files"]):
-                versions = sorted({v for e in kept if (v := file_version(File(e["filename"], "")))})
                 made = pages.render(
-                    project, kept, [str(v) for v in versions], data.get("project-status")
+                    project, kept, [str(v) for v in sorted(versions)], data.get("project-status")
                 )
             for page, content in zip(PAGES, made, strict=True):
                 yield f"{name}/simple/{project}/{page}", content
@@ -159,10 +162,28 @@ def _trimmed(stores: dict[str, Store], targets: list[Target]) -> Iterator[tuple[
         if (simple / PAGES[0]).is_file():
             root = (
                 ((simple / PAGES[0]).read_bytes(), (simple / PAGES[1]).read_bytes())
-                if listed == store.projects()
-                else pages.render_root(listed)
+                if list(listed) == store.projects()
+                else pages.render_root(list(listed))
             )
             for page, content in zip(PAGES, root, strict=True):
                 yield f"{name}/simple/{page}", content
         for rel in store.beside():
-            yield f"{name}/{rel}", (store.live / rel).read_bytes()
+            body = (store.live / rel).read_bytes()
+            yield f"{name}/{rel}", _uncertain(store, listed, body) if rel == RECORD else body
+
+
+def _uncertain(store: Store, listed: Mapping[str, set[Version]], body: bytes) -> bytes:
+    """An index's `uncertain.json` without the versions that leave its pages.
+
+    One that cannot be read stays as it is, for `verify` to name.
+    """
+    try:
+        doubts = store.uncertain()
+    except BadRecord:
+        return body
+    out = []
+    for doubt in doubts:
+        left = tuple(v for v in doubt.versions if Version(v) in listed.get(doubt.project, ()))
+        if left or (not doubt.versions and doubt.project in listed):
+            out.append(replace(doubt, versions=left))
+    return dump(out)
