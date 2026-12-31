@@ -227,10 +227,26 @@ Two things to know. The directory needs a file system with symbolic links, and c
     uv sync                                   # the tool and its development tools
     uv run pytest                             # in-memory index, no network. A few tests need uv on the PATH
     uv run ruff check && uv run ruff format --check
-    uv run mypy src
+    uv run mypy src parity
     uv run reuse lint                         # every file carries its licence
 
-CI names each GitHub Action by the commit of a release, with the release in a comment beside it, and installs one stated uv in every job. Dependabot proposes newer actions each week (`.github/dependabot.yml`). The uv version is the `UV_VERSION` line at the top of `.github/workflows/ci.yml`: raise it by hand, and raise the `uv_build` range in `pyproject.toml` with it when the minor version changes.
+CI names each GitHub Action by the commit of a release, with the release in a comment beside it, and installs one stated uv in every job. Dependabot proposes newer actions each week (`.github/dependabot.yml`). The uv version is the `UV_VERSION` line at the top of `ci.yml` and `parity.yml` in `.github/workflows`: raise both by hand, and raise the `uv_build` range in `pyproject.toml` with it when the minor version changes.
+
+### Lock parity
+
+A client that changes only its index to the mirror should get the same `uv.lock`. `parity/parity.py` measures how often that holds for real projects:
+
+    uv run python parity/parity.py              # every project in parity/projects.toml
+    uv run python parity/parity.py jupyterlab   # one of them
+
+For each project it plans and publishes a mirror of what the project requires, locks the project with uv from upstream and from that mirror, and compares the versions, the dependencies and their markers. Addresses and lists of files are left out, since a mirror has its own. The score is the number of projects whose locks are identical, and the number of packages locked just the same.
+
+- **It reports and does not block.** A difference leaves the exit status at 0. It is 1 only when nothing could be measured.
+- **New releases are not differences.** Every index page is fetched once a run, and the planner and both locks read that copy. A project that uv cannot lock from upstream either is listed as not measured and is left out of the score.
+- **No wheel is stored.** Pages and metadata are made as a sync makes them. If uv asks for a file itself, it is sent on to upstream.
+- **What it does not cover.** Both sides see the releases of the last two years, and the last three versions of each package from before that. Following all of history takes hours (`--years 0` does it). The mirror holds only the extras the project asks for, and no cool-down or `[minimums]`. Each project is locked for Python 3.13 on Linux x86_64 and Windows.
+
+`.github/workflows/parity.yml` runs it every Monday, and by hand from the Actions tab. Each run shows its report as the job summary and keeps it, with the scores of all runs before it, in the `lock-parity` artifact. In a report, "Not in the mirror" names the versions uv chose upstream that the mirror lacks. Start there: a package that differs with nothing in that column was changed by another one.
 
 The code is licensed under MIT. See `LICENSES/MIT.txt`.
 

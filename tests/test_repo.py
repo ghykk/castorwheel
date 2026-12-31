@@ -25,11 +25,13 @@ from castorwheel.targets import build
 
 ROOT = Path(__file__).parent.parent
 CI = (ROOT / ".github/workflows/ci.yml").read_text()
+PARITY = (ROOT / ".github/workflows/parity.yml").read_text()
 
 
-def test_every_action_is_named_by_the_commit_of_a_release():
-    uses = re.findall(r"^\s*-? *uses: *(.+)$", CI, re.M)
-    assert len(uses) >= 4
+@pytest.mark.parametrize("workflow", [CI, PARITY], ids=["ci", "parity"])
+def test_every_action_is_named_by_the_commit_of_a_release(workflow):
+    uses = re.findall(r"^\s*-? *uses: *(.+)$", workflow, re.M)
+    assert len(uses) >= 3
     for line in uses:
         assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+", line), line
     assert "github-actions" in (ROOT / ".github/dependabot.yml").read_text()
@@ -48,6 +50,14 @@ def test_every_job_installs_the_same_uv_and_says_which():
 def test_the_workflow_can_only_read_the_repository():
     assert re.findall(r"^permissions:\n((?:  .+\n)+)", CI, re.M) == ["  contents: read\n"]
     assert "persist-credentials: false" in CI and "pull_request_target" not in CI
+
+
+def test_the_parity_run_uses_the_uv_of_ci_and_can_change_nothing():
+    pin = r'^  UV_VERSION: "([\d.]+)"$'
+    assert re.findall(pin, PARITY, re.M) == re.findall(pin, CI, re.M)
+    (granted,) = re.findall(r"^permissions:\n((?:  .+\n)+)", PARITY, re.M)
+    assert "write" not in granted and "permissions" not in PARITY.partition("\njobs:\n")[2]
+    assert "persist-credentials: false" in PARITY and "pull_request" not in PARITY
 
 
 GUIDE = (ROOT / "docs/air-gap-transfer.md").read_text()
