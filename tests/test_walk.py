@@ -12,6 +12,7 @@ import random
 from datetime import date
 
 import pytest
+from packaging.markers import Marker
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.tags import parse_tag
@@ -19,6 +20,7 @@ from packaging.version import Version
 
 from castorwheel.dists import Info
 from castorwheel.pages import File, Page
+from castorwheel.systems import systems
 from castorwheel.targets import Platform, Target, build, supported
 from castorwheel.walk import (
     EVERY,
@@ -467,6 +469,19 @@ def test_a_marker_on_the_release_of_the_system_is_judged_by_the_rest_of_it(marke
             ["lib<3; platform_release === '10'", "lib>=2; platform_release == '10.0'"],
             ["<3,>=2", ">=2"],
         ),
+        # An order between versions leaves out what comes just before or after a release.
+        (
+            ["lib==1; platform_release < '11'", "lib==2; platform_release == '11rc1'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; platform_release > '10'", "lib==2; platform_release == '10.post1'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; platform_release < '11'", "lib==2; platform_release >= '11rc1'"],
+            ["==1", "==2"],
+        ),
     ],
 )
 def test_requirements_are_held_together_only_on_the_systems_they_share(requirements, expected):
@@ -477,6 +492,23 @@ def test_requirements_are_held_together_only_on_the_systems_they_share(requireme
     assert spans(parsed, target) == dict.fromkeys(limits_on(parsed, target), EVERY)
     walk = run(requirements, {"lib": {"1": Info(), "2": Info(), "3": Info()}}, WINDOWS)
     assert not walk.gaps()
+
+
+def test_the_kinds_of_system_are_those_that_some_release_is():
+    """Issue 39. Every combination of answers that a release gives is found, and no other."""
+    texts = ("10", "10.0", "10.2", "11", "11rc1", "10.post1")
+    markers = [f"platform_release {op} '{t}'" for op in ("==", "!=", "===") for t in texts]
+    markers += [f"platform_release {op} '{t}'" for op in ("<", "<=", ">", ">=") for t in texts]
+    markers += [f"platform_release {op}" for op in ("== '10.*'", "!= '11.*'", "~= '10.2'")]
+    marks = ("", ".0", ".dev0", "rc1", "rc2", "rc99", ".post1", ".post2", ".post99", ".0.0.0.1")
+    numbers = ("0", "9", "10", "10.1", "10.2", "10.2.5", "10.3", "10.9", "11", "11.1", "12")
+    real = [f"{number}{mark}" for number in numbers for mark in marks] + ["10.0.0"]
+    pick = random.Random(39)
+    for _ in range(300):
+        asked = [Marker(m) for m in pick.sample(markers, pick.choice((2, 3)))]
+        found = {tuple(kind[str(m)] for m in asked) for kind in systems(asked)}
+        given = {tuple(m.evaluate({"platform_release": r}) for m in asked) for r in real}
+        assert found == given, list(map(str, asked))
 
 
 def test_patch_releases_that_nothing_is_configured_for_take_what_a_dependency_needs():
