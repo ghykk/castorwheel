@@ -87,9 +87,10 @@ def systems(markers: Iterable[Marker | None]) -> list[Answers]:
 def _kinds(comparisons: Mapping[str, tuple[str, str]]) -> Iterator[Answers]:
     """The combinations of answers that one value, such as the release, can give."""
     named = {
-        _order(text): text
+        spelling: _order(spelling)
         for op, text in comparisons.values()
         if op in ("==", "===", "!=") and not text.endswith(".*")
+        for spelling in _spellings(text)
     }
     ends = {_order(text) for op, text in comparisons.values() if op in _TURNED}
     for op, text in comparisons.values():
@@ -116,17 +117,19 @@ def _kinds(comparisons: Mapping[str, tuple[str, str]]) -> Iterator[Answers]:
                     ">": at > there,
                     ">=": at >= there,
                 }[op]
+            elif op == "===":
+                out[written] = value == text
             else:
                 out[written] = (value is not None and _order(value) == _order(text)) is (op != "!=")
         return out
 
     def places() -> Iterator[tuple[float, str | None]]:
-        for order, text in named.items():  # a client with the very value that is named
+        for text, order in named.items():  # a client with the very value that is named
             below = sum(bound < order for bound in bounds)
             yield below if order in bounds else below - 0.5, text
         for i in range(len(bounds) + 1):  # and one with any other: beside a bound, or at it
             yield i - 0.5, None
-            if i < len(bounds) and bounds[i] not in named:
+            if i < len(bounds) and bounds[i] not in named.values():
                 yield i, None
 
     for at, value in places():
@@ -136,6 +139,16 @@ def _kinds(comparisons: Mapping[str, tuple[str, str]]) -> Iterator[Answers]:
             if (same := tuple(answers.values())) not in seen:
                 seen.add(same)
                 yield answers
+
+
+def _spellings(text: str) -> list[str]:
+    """A value that is named, and others that `==` takes for the same version.
+
+    `===` goes by the text and tells them apart: 10 is `== "10.0"` and not `=== "10.0"`.
+    """
+    if _order(text)[0]:  # no version, so only ever equal to itself
+        return [text]
+    return list(dict.fromkeys([text, re.sub(r"(\.0+)+$", "", text), f"{text}.0"]))
 
 
 def _range(op: str, text: str) -> tuple[Order, Order] | None:

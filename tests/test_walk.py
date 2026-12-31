@@ -423,10 +423,10 @@ def test_a_marker_on_the_release_of_the_system_is_judged_by_the_rest_of_it(marke
             ["lib<3; platform_release == '10'", "lib>=2; platform_version >= '10.0.2'"],
             ["<3", "<3,>=2", ">=2"],
         ),
-        # 10 is one of the releases that the text names.
+        # 10 is one of the releases that the text names, and 10.0 equals 10 and is not.
         (
             ["lib<3; platform_release in '10 11'", "lib>=2; platform_release == '10'"],
-            ["<3", "<3,>=2"],
+            ["<3", "<3,>=2", ">=2"],
         ),
         # 10 and 11 again, by the first number only.
         (
@@ -452,6 +452,20 @@ def test_a_marker_on_the_release_of_the_system_is_judged_by_the_rest_of_it(marke
         (
             ["lib<3; platform_release == '10.*'", "lib>=2; platform_release ~= '10.2'"],
             ["<3", "<3,>=2"],
+        ),
+        # `===` goes by the text, where `==` has 10 and 10.0 for one version.
+        (
+            ["lib==1; platform_release === '10'", "lib==2; platform_release === '10.0'"],
+            ["==1", "==2"],
+        ),
+        (["lib<3; platform_release == '10'", "lib>=2; platform_release == '10.0'"], ["<3,>=2"]),
+        (
+            ["lib<3; platform_release == '10'", "lib>=2; platform_release === '10.0'"],
+            ["<3", "<3,>=2"],
+        ),
+        (
+            ["lib<3; platform_release === '10'", "lib>=2; platform_release == '10.0'"],
+            ["<3,>=2", ">=2"],
         ),
     ],
 )
