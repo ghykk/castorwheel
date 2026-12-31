@@ -1355,7 +1355,6 @@ def test_requirements_for_different_patch_releases_are_not_checked_as_one(tmp_pa
     assert all(not c.problem and not c.skipped for c in found)
 
 
-@needs_uv
 def test_requirements_for_different_releases_of_the_system_are_not_checked_as_one(tmp_path):
     """Issue 39. Both are mirrored and each is checked, and no client has to meet the two."""
     cfg = config(
@@ -1370,6 +1369,7 @@ def test_requirements_for_different_releases_of_the_system_are_not_checked_as_on
     assert len(found) == 2 and not any(c.problem or c.skipped for c in found)
 
 
+@needs_uv
 def test_requirements_that_share_some_patch_releases_are_checked_as_one_as_well(tmp_path):
     packages = "\"app<2; python_full_version < '3.13.5'\", "
     packages += "\"app>=2; python_full_version >= '3.13.2'\""
