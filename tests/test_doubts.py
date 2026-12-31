@@ -322,10 +322,14 @@ def recorded(run):
     return [(d.kind, d.project, d.versions) for d in Store(run.mirror, "pypi").uncertain()]
 
 
-def later(run, tmp_path, toml=TOML):
-    """Sync again, once the pages kept from the sync before have gone stale."""
+def stale(tmp_path):
     for p in tmp_path.rglob("cache/pages/**/*"):
         os.utime(p, (0, 0))
+
+
+def later(run, tmp_path, toml=TOML):
+    """Sync again, once the pages kept from the sync before have gone stale."""
+    stale(tmp_path)
     done = run("sync", toml=toml)
     assert done.exit_code == 0, done.output
     return done.output
@@ -388,6 +392,56 @@ def test_a_wheel_that_comes_later_settles_the_doubts_of_an_archive(run, tmp_path
     later(run, tmp_path)
     assert len(Store(run.mirror, "pypi").entries("core")) == 2
     assert recorded(run) == [("system", "pkg", ("1",))]
+
+
+def test_a_wheel_settles_nothing_until_it_is_published(run, tmp_path):
+    """A partial sync publishes without the files it could not fetch."""
+    index = uncertain_index()
+    script = "setup(install_requires=x, setup_requires=y)"
+    index.add("core", sdist("core", "1", {"PKG-INFO": OLD, "setup.py": script}))
+    assert run("sync", toml=TOML, index=index).exit_code == 0
+    before = recorded(run)
+    index.add("core", wheel("core", "1"))
+    index.add("pkg", wheel("pkg", "2", ["lib; platform_release in '7'", "core[no]"]))
+    index.refuse |= {"core-1-py3-none-any.whl": 99, "pkg-2-py3-none-any.whl": 99}
+    stale(tmp_path)
+    done = run("sync", "--partial", toml=TOML)
+    assert done.exit_code == 1 and len(Store(run.mirror, "pypi").entries("core")) == 1
+    # nor is anything said of pkg 2, or of the extra it asks for, as it is not there
+    assert recorded(run) == before
+    index.refuse.clear()
+    later(run, tmp_path)
+    assert recorded(run) == [("extra", "core", ()), ("system", "pkg", ("1", "2"))]
+
+
+def test_a_withdrawn_wheel_does_not_speak_for_an_archive_the_mirror_kept(run, tmp_path):
+    index = uncertain_index()
+    assert run("sync", toml=TOML, index=index).exit_code == 0
+    before = recorded(run)
+    assert ("hidden", "core", ("1",)) in before
+    index.projects["core"].clear()
+    index.add("core", wheel("core", "1"))
+    index.yanked.add("core-1-py3-none-any.whl")
+    later(run, tmp_path)
+    assert len(Store(run.mirror, "pypi").entries("core")) == 2
+    assert recorded(run) == before
+
+
+def test_what_the_mirror_kept_counts_for_what_is_found_now(run, tmp_path):
+    index = Index("pypi.test")
+    index.add("pkg", wheel("pkg", "1", ["lib[fast]", "core"]))
+    index.add("lib", wheel("lib", "1", extras=["Fast"]), wheel("lib", "2"))
+    index.add("core", wheel("core", "1"))
+    assert run("sync", toml=TOML, index=index).exit_code == 0
+    assert recorded(run) == []
+    # the extra is one that a kept release has, and the kept wheel speaks for the new archive
+    del index.projects["lib"]["lib-1-py3-none-any.whl"]
+    del index.projects["core"]["core-1-py3-none-any.whl"]
+    index.add("core", sdist("core", "1", {"PKG-INFO": OLD, "setup.py": "install_requires=x"}))
+    for name in ("setuptools", "wheel"):
+        index.add(name, wheel(name, "70"))
+    later(run, tmp_path)
+    assert recorded(run) == []
 
 
 BAD = ["[{}]", "{}", "[1]", "nonsense", '[{"project":"a","kind":"b","detail":"c","versions":[]}]']

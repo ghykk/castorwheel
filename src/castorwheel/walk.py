@@ -33,7 +33,7 @@ package or an index given a shorter time of its own.
 
 import re
 from collections import deque
-from collections.abc import Collection, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -213,14 +213,16 @@ class Project:
     # When a version that has nothing through yet gets its first usable file. None when no
     # file of it has an upload time.
     opens: dict[Version, datetime | None] = field(default_factory=dict)
-    # For `Walk.doubts`. Which versions each doubt about a file is about, by (kind, what).
-    unsure: dict[tuple[str, str], set[Version]] = field(default_factory=dict)
+    # For `Walk.doubts`. Which files each doubt about a file is about, by (kind, what).
+    unsure: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     # The same for each uncertain dependency, by (text, whether it is one of a build).
-    vague: dict[tuple[str, bool], set[Version]] = field(default_factory=dict)
-    backends: dict[str, set[Version]] = field(default_factory=dict)
-    # Who asks for each extra by name, and the extras that some file read has.
-    asked: dict[str, set[str]] = field(default_factory=dict)
-    offered: set[str] = field(default_factory=set)
+    vague: dict[tuple[str, bool], set[str]] = field(default_factory=dict)
+    backends: dict[str, set[str]] = field(default_factory=dict)
+    # The dependencies that name an extra, the same way. Then the extras of this package that
+    # the configuration names, and which files have each extra.
+    asking: dict[tuple[str, bool], set[str]] = field(default_factory=dict)
+    asked: set[str] = field(default_factory=set)
+    offered: dict[str, set[str]] = field(default_factory=dict)
 
 
 @lru_cache(None)
@@ -592,7 +594,10 @@ class Walk:
         # is only waiting for the cool-down, on all of its targets or on some: see `_stall`.
         self.stalled: list[tuple[Key, str, str]] = []
         self.unreadable: list[tuple[Key, str, str]] = []
-        self.earlier: list[Doubt] = []  # see `recall`
+        # For `doubts` once a sync has pages: see `published`.
+        self.earlier: list[Doubt] = []
+        self._lost: Collection[tuple[Key, str]] = frozenset()
+        self._served: Callable[[Key], dict[Version, list[File]]] | None = None
         self.idle: list[tuple[str, str]] = []  # (upstream, requirement) that no target wants
         self._queue: deque[WantPage | WantInfo] = deque()
         self._files: dict[tuple[Key, str], File] = {}
@@ -619,8 +624,7 @@ class Walk:
         for key, requirements in named.items():
             p = self._project(key, "named in the configuration")
             p.all_extras = p.named = True
-            for extra in {canonicalize_name(e) for r in requirements for e in r.extras}:
-                p.asked.setdefault(extra, set()).add("the configuration")
+            p.asked = {canonicalize_name(e) for r in requirements for e in r.extras}
             for t in targets:
                 if limits := limits_on(requirements, t):
                     p.limits[t] = limits
@@ -792,7 +796,8 @@ class Walk:
         extras = {canonicalize_name(e) for e in info.extras}
         new = extras - p.declared - self.skip_extras
         p.declared |= new
-        p.offered |= extras
+        for extra in extras:
+            p.offered.setdefault(extra, set()).add(filename)
         self._note(p, f, info)
         fresh = [r for r in info.requires if r not in p.requirements]
         for text in fresh:
@@ -811,16 +816,17 @@ class Walk:
         Every file is noted and not only the first with a given text, so that what is said
         in the end does not depend on the order in which the answers came in.
         """
-        if (version := file_version(f)) is None:
-            return
         for doubt in info.doubts.items():
-            p.unsure.setdefault(doubt, set()).add(version)
+            p.unsure.setdefault(doubt, set()).add(f.filename)
         if info.backend in BACKENDS:
-            p.backends.setdefault(info.backend, set()).add(version)
+            p.backends.setdefault(info.backend, set()).add(f.filename)
         for texts, build in ((info.requires, False), (info.build, True)):
             for text in texts:
-                if self._reading(text).doubt:
-                    p.vague.setdefault((text, build), set()).add(version)
+                read = self._reading(text)
+                if read.doubt:
+                    p.vague.setdefault((text, build), set()).add(f.filename)
+                if read.requirement and read.requirement.extras:
+                    p.asking.setdefault((text, build), set()).add(f.filename)
 
     def feed_unreadable(self, key: Key, filename: str, reason: str) -> None:
         self.unreadable.append((key, filename, reason))
@@ -980,8 +986,6 @@ class Walk:
         for upstream in self.route(name, source.upstream):
             p = self._project(Key(upstream, name), why)
             extras = {canonicalize_name(e) for e in r.extras}
-            for extra in extras:
-                p.asked.setdefault(extra, set()).add(str(source))
             if not extras <= p.extras:
                 p.extras |= extras
                 for text in list(p.requirements):
@@ -1153,28 +1157,36 @@ class Walk:
     def doubts(self) -> list[Doubt]:
         """What stayed uncertain about what the mirrored versions need, in a fixed order.
 
+        Before a sync has pages this is about the files it would mirror, and from then on
+        about those the pages list: see `published`.
+
         The answers come in whatever order the network gives them, and this is published
         with the pages, so nothing here may go by which of them was first.
         """
         found: dict[tuple[str, str, str], set[Version]] = {}
+        unknown = self.unknown_extras()
         for p in self.projects.values():
+            if not (p.unsure or p.backends or p.vague or p.key in unknown):
+                continue  # most of them, whose pages are then not looked into
 
             def add(
                 kind: str, detail: str, versions: Iterable[Version] = (), name: str = str(p.key)
             ) -> None:
                 found.setdefault((name, kind, detail), set()).update(versions)
 
-            spoken = self._spoken(p)
-            for (kind, detail), versions in p.unsure.items():
+            files = self._listed(p.key)
+            spoken = self._spoken(files)
+            for (kind, detail), names in p.unsure.items():
+                versions = self._versions(p, names)
                 if kind != "build":
                     versions = versions - spoken
                 elif not self.build_tools:
                     continue
                 if versions:
                     add(kind, detail, versions)
-            for backend, versions in p.backends.items() if self.build_tools else ():
-                for version in versions:
-                    building = self._building(p.kept.get(version, []))
+            for backend, names in p.backends.items() if self.build_tools else ():
+                for version in self._versions(p, names):
+                    building = self._building(files.get(version, []))
                     lacking = [
                         tool
                         for tool in BACKENDS[backend]
@@ -1194,7 +1206,7 @@ class Walk:
                         why += "not every target that has to build this finds it here"
                         add("build", why, [version])
             extras = self._extras_of(p)
-            for (text, build), versions in p.vague.items():
+            for (text, build), names in p.vague.items():
                 read = self._reading(text)
                 active = frozenset() if build else extras  # a build is asked for with none
                 if (
@@ -1205,16 +1217,17 @@ class Walk:
                 ):
                     continue
                 kind, why = read.doubt
-                add(kind, f"`{text}`{' (to build)' if build else ''}: {why}", versions)
+                if versions := self._versions(p, names):
+                    add(kind, f"`{text}`{' (to build)' if build else ''}: {why}", versions)
             # A project with no version has a gap already, which says more.
-            if p.kept and (unknown := p.asked.keys() - p.offered):
-                for text in p.requirements:  # one that no file declares can still be in use
-                    unknown = unknown - (self._reading(text).named or frozenset())
-                for extra in unknown:
-                    who = sorted(p.asked[extra])
+            if files:
+                for extra, asking in unknown.get(p.key, {}).items():
+                    who = sorted(asking)
                     more = f" and {len(who) - 3} more" if len(who) > 3 else ""
                     add("extra", f"[{extra}], asked for by {', '.join(who[:3])}{more}")
         for key, filename, why in self.unreadable:
+            if (key, filename) in self._lost:
+                continue
             about = file_version(File(filename, ""))
             found[str(key), "unreadable", f"{filename}: {why}"] = {about} if about else set()
         for d in self.earlier:
@@ -1228,31 +1241,85 @@ class Walk:
             key=lambda d: (order.index(d.kind), d),
         )
 
-    def recall(self, key: Key, doubts: Iterable[Doubt], left: Collection[Version]) -> None:
+    def published(
+        self,
+        served: Callable[[Key], dict[Version, list[File]]],
+        lost: Collection[tuple[Key, str]],
+    ) -> None:
+        """Have `doubts` go by the pages from here on, and not by what was to be mirrored.
+
+        `served` gives the files a project's new page lists, by version. They differ from
+        what the walk kept: files that could not be fetched, which are `lost`, are not
+        there, and files that an earlier sync mirrored still are.
+        """
+        self._served, self._lost, self.earlier = served, lost, []
+
+    def _listed(self, key: Key) -> dict[Version, list[File]]:
+        if self._served is not None:
+            return self._served(key)
+        return self.projects[key].kept if key in self.projects else {}
+
+    def _versions(self, p: Project, names: Iterable[str]) -> set[Version]:
+        """The versions of these files, without the files that are not mirrored after all."""
+        found = {file_version(File(n, "")) for n in names if (p.key, n) not in self._lost}
+        return {v for v in found if v is not None}
+
+    def unknown_extras(self) -> dict[Key, dict[str, set[str]]]:
+        """The extras asked for that no file read has, by project, each with who asks."""
+        asked: dict[Key, dict[str, set[str]]] = {
+            p.key: {extra: {"the configuration"} for extra in p.asked}
+            for p in self.projects.values()
+        }
+        for p in self.projects.values():
+            for (text, build), names in p.asking.items():
+                active = frozenset() if build else self._extras_of(p)
+                if (build and not self.build_tools) or not self._versions(p, names):
+                    continue
+                if r := self._relevant(text, active):
+                    name = canonicalize_name(r.name)
+                    for upstream in self.route(name, p.key.upstream):
+                        of = asked.setdefault(Key(upstream, name), {})
+                        for extra in r.extras:
+                            of.setdefault(canonicalize_name(extra), set()).add(str(p.key))
+        for key, extras in asked.items():
+            of_it = self.projects[key]  # what applies has been followed, so it is there
+            known = {e for e, names in of_it.offered.items() if self._versions(of_it, names)}
+            for text in of_it.requirements:  # one that no file declares can still be in use
+                known |= self._reading(text).named or frozenset()
+            for extra in known & extras.keys():
+                del extras[extra]
+        return {key: extras for key, extras in asked.items() if extras}
+
+    def recall(self, key: Key, doubts: Iterable[Doubt]) -> None:
         """Take over what an earlier sync was unsure of about versions of a package.
 
-        `left` are those the mirror goes on listing a file of that this walk did not read:
-        it is no longer upstream, or no longer asked for. Clients are still given it, and
-        its doubts would otherwise end with the walk that read it. They are taken as they
-        were written, for the targets of that time. One that names no version is about what
-        was asked for then, and ends.
+        That is for the versions the mirror lists a file of that this walk did not read: it
+        is no longer upstream, or no longer asked for. Clients are still given it, and its
+        doubts would otherwise end with the walk that read it. They are taken as they were
+        written, for the targets of that time. One that names no version is about what was
+        asked for then, and ends.
         """
-        p = self.projects.get(key)
+        files = self._listed(key)
+        left = {v for v, some in files.items() if any(not self.read(key, f) for f in some)}
+        spoken = self._spoken(files)
         for doubt in doubts:
             if doubt.kind == "build" and not self.build_tools:
                 continue
             versions = {v for v in map(Version, doubt.versions) if v in left}
-            if p and doubt.kind in OF_SCRIPT:  # a wheel that came since speaks for the archive
-                versions -= self._spoken(p)
-            elif p and doubt.kind == "build":  # and nobody builds where each target has one
-                archive = File("any-1.tar.gz", "")
-                versions = {v for v in versions if self._building([*p.kept.get(v, []), archive])}
+            if doubt.kind in OF_SCRIPT:  # a wheel that came since speaks for the archive
+                versions -= spoken
+            elif doubt.kind == "build":  # and nobody builds where each target has one
+                versions = {v for v in versions if self._building(files[v])}
             if versions:
                 names = tuple(map(str, sorted(versions)))
                 self.earlier.append(replace(doubt, project=str(key), versions=names))
 
+    def read(self, key: Key, f: File) -> bool:
+        """Whether this walk is what put a file on its page, and so has read it."""
+        return (key, f.filename) in self._files and (key, f.filename) not in self._lost
+
     @staticmethod
-    def _spoken(p: Project) -> set[Version]:
+    def _spoken(listed: Mapping[Version, list[File]]) -> set[Version]:
         """The versions whose wheel speaks for their source archive.
 
         A client that locks reads the wheel, and takes what it needs to hold everywhere. A
@@ -1260,7 +1327,7 @@ class Walk:
         """
         return {
             v
-            for v, files in p.kept.items()
+            for v, files in listed.items()
             if any(f.is_wheel and (not f.yanked or all(o.yanked for o in files)) for f in files)
         }
 
@@ -1283,9 +1350,9 @@ class Walk:
         that names its version, and a build backend asks for no version by name.
         """
 
-        def serves(p: Project | None) -> bool:
+        def serves(key: Key) -> bool:
             left = dict(clients)
-            for f in (f for files in p.kept.values() for f in files) if p else ():
+            for f in (f for files in self._listed(key).values() for f in files):
                 for t in fits(f, list(left)) if not f.yanked else ():
                     left[t] -= releases(f.requires_python or "", t.python)
                     if not left[t]:
@@ -1293,7 +1360,7 @@ class Walk:
             return not left
 
         on = self.route(name, asking.upstream)
-        return all(serves(self.projects.get(Key(upstream, name))) for upstream in on)
+        return all(serves(Key(upstream, name)) for upstream in on)
 
     def _regardless(self, read: Read, extras: frozenset[str]) -> bool:
         """Whether no client's need for a dependency hangs on the release of its system.
