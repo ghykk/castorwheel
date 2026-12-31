@@ -41,6 +41,7 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import Version
 
@@ -50,7 +51,7 @@ from castorwheel.net import Net, Reply
 from castorwheel.pages import File
 from castorwheel.sync import Mirror, Report
 from castorwheel.targets import build
-from castorwheel.walk import Key, Upstream, file_version, pinned, uploaded
+from castorwheel.walk import Key, Upstream, accepts, file_version, uploaded
 
 HERE = Path(__file__).parent
 JSON = "application/vnd.pypi.simple.v1+json"
@@ -108,9 +109,9 @@ def projects(path: Path) -> list[Project]:
 
 
 # ------------------------------------------------------------------ one view of upstream
-def recent(files: list[File], since: datetime, pins: Collection[Version] = ()) -> list[File]:
+def recent(files: list[File], since: datetime, pins: Collection[SpecifierSet] = ()) -> list[File]:
     """The files of the versions released since then, of the last few from before, and of those
-    that a project names.
+    that a project pins.
 
     Following every release a package ever had, and what each of those needed, takes hours.
     Both sides are shown the same shortened history, so what is compared stays comparable.
@@ -121,7 +122,7 @@ def recent(files: list[File], since: datetime, pins: Collection[Version] = ()) -
             at, known = uploaded(f), first.get(version)
             first[version] = at if known is None or (at is not None and at < known) else known
     old = sorted(v for v, at in first.items() if at is not None and at < since)
-    dropped = set(old[:-OLDER]) - set(pins)
+    dropped = {v for v in old[:-OLDER] if not any(accepts(pin, v) for pin in pins)}
     return [f for f in files if (v := file_version(f)) is not None and v not in dropped]
 
 
@@ -146,7 +147,7 @@ class Snapshot(Net):
     """The network, with every index page fetched once and then the same for the whole run."""
 
     since: datetime | None = None
-    pins: Mapping[str, Collection[Version]] = {}  # versions to have however old they are
+    pins: Mapping[str, Collection[SpecifierSet]] = {}  # what to have however old it is
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -211,12 +212,15 @@ class Hollow(Mirror):
         self.origin[f"{key.upstream}/files/{sha[:2]}/{sha}/{f.filename}"] = f.url
 
 
-def pins(listed: list[Project]) -> dict[str, set[Version]]:
-    """The versions that projects ask for by name, such as `out==0.80`."""
-    found: dict[str, set[Version]] = defaultdict(set)
+def pins(listed: list[Project]) -> dict[str, set[SpecifierSet]]:
+    """What projects ask for by exact version, such as `out==0.80`.
+
+    The specifier and not its version: `==1.0` also takes 1.0+cpu, and `==1.0+cpu` that alone.
+    """
+    found: dict[str, set[SpecifierSet]] = defaultdict(set)
     for r in (Requirement(text) for p in listed for text in p.requires):
-        if (version := pinned(r.specifier)) is not None:
-            found[canonicalize_name(r.name)].add(version)
+        if any(s.operator in ("==", "===") and not s.version.endswith(".*") for s in r.specifier):
+            found[canonicalize_name(r.name)].add(r.specifier)
     return found
 
 
@@ -340,7 +344,30 @@ def client(project: Project, base: str) -> str:
 
 
 class LockError(RuntimeError):
-    pass
+    """uv made no lock. `verdict` says whether that is down to what the index holds."""
+
+    def __init__(self, said: str, base: str) -> None:
+        said = said.replace(base, "").strip()
+        super().__init__(said[-3000:])
+        self.verdict = verdict(said)
+
+
+# With the address of the index taken out, what is left of one below it starts with a slash.
+WRONG = re.compile(r"unexpected JSON from `/|\((?:404 Not Found|410 Gone)\) for url \(/")
+
+
+def verdict(said: str) -> bool:
+    """Whether uv gave up over what the index holds, going by what it said.
+
+    That is so when it found no solution, and when the index answered with a page that is no
+    page, or without a file that its own page lists. A request that failed says nothing of the
+    kind: not a timeout, nor a 503, nor anything that went wrong upstream behind a redirect.
+    What is not recognised is not held against the index either. uv's exit status does not
+    tell these apart: it is 1 for some of both.
+    """
+    if WRONG.search(said):
+        return True
+    return "No solution found" in said and "Failed to fetch" not in said
 
 
 def lock(project: Project, base: str, where: Path) -> dict[str, Any]:
@@ -361,7 +388,7 @@ def lock(project: Project, base: str, where: Path) -> dict[str, Any]:
         check=False,
     )
     if done.returncode:
-        raise LockError(done.stderr.replace(base, "").strip()[-3000:])
+        raise LockError(done.stderr, base)
     locked = tomllib.loads((where / "uv.lock").read_text("utf-8"))
     # Two locks from anywhere else would agree, and say nothing.
     for p in locked["package"]:
@@ -412,7 +439,7 @@ class Result:
     packages: int = 0  # in the lock from upstream
     matched: int = 0  # of those, how many the lock from the mirror has just the same
     differences: list[Difference] = field(default_factory=list)
-    refused: str = ""  # uv could not lock from the mirror, and why
+    refused: str = ""  # uv could not lock from what the mirror holds, and why
     unmeasured: str = ""  # there is nothing to compare, and why. Says nothing about the mirror
 
     @property
@@ -465,6 +492,9 @@ async def measure(project: Project, net: Snapshot, server: Server, where: Path) 
         base = f"{server.url}/mirror/{project.name}"
         copy = graph(await asyncio.to_thread(lock, project, base, where / "copy"))
     except LockError as e:
+        if not e.verdict:
+            result.unmeasured = f"uv could not finish locking from the mirror: {e}"
+            return result
         result.refused = str(e)
         copy = {}
     _, result.matched, differences = compare(full, copy)
@@ -518,12 +548,14 @@ def percent(part: int, whole: int) -> str:
 def markdown(runs: list[dict[str, Any]]) -> str:
     """The latest run in full, and the scores of the ones before it."""
     run = runs[-1]
+    lost = len(run["results"]) - run["projects"]
     lines = [
         "# Lock parity with uv",
         "",
         f"**{run['identical']} of {run['projects']} projects lock identically**, and "
         f"{run['matched']} of {run['packages']} packages "
-        f"({percent(run['matched'], run['packages'])}).",
+        f"({percent(run['matched'], run['packages'])})."
+        + (f" **{lost} could not be measured** and are left out of the score." if lost else ""),
         "",
         f"{run['at']}, castorwheel {run['castorwheel']}, {run['uv']}. "
         "Reported only: a difference does not fail this run.",
@@ -546,6 +578,8 @@ def markdown(runs: list[dict[str, Any]]) -> str:
             for d in r["differences"]:
                 cells = [", ".join(d[key]) or "none" for key in ("upstream", "mirror")]
                 lines.append(f"| {d['package']} | {' | '.join(cells)} | {', '.join(d['absent'])} |")
+        elif missing := [f"`{d['package']}=={v}`" for d in r["differences"] for v in d["absent"]]:
+            lines += [f"Locked from upstream and not in the mirror: {', '.join(missing)}"]
         if r["message"]:
             lines += ["", "```", r["message"].replace("```", "'''"), "```"]
     if len(runs) > 1:
@@ -553,15 +587,16 @@ def markdown(runs: list[dict[str, Any]]) -> str:
             "",
             "## Over time",
             "",
-            "| Run | Castorwheel | uv | Projects | Packages |",
-            "| --- | --- | --- | --- | --- |",
+            "| Run | Castorwheel | uv | Projects | Packages | Not measured |",
+            "| --- | --- | --- | --- | --- | --- |",
         ]
         for old in reversed(runs[-20:]):
             lines.append(
                 f"| {old['at'][:10]} | {old['castorwheel']} | {old['uv']} | "
                 f"{old['identical']} of {old['projects']} | "
                 f"{old['matched']} of {old['packages']} "
-                f"({percent(old['matched'], old['packages'])}) |"
+                f"({percent(old['matched'], old['packages'])}) | "
+                f"{len(old['results']) - old['projects'] or ''} |"
             )
     return "\n".join(lines) + "\n"
 
