@@ -21,6 +21,7 @@ from castorwheel.dists import Info
 from castorwheel.pages import File, Page
 from castorwheel.targets import Platform, Target, build, supported
 from castorwheel.walk import (
+    EVERY,
     Key,
     Upstream,
     Walk,
@@ -30,6 +31,7 @@ from castorwheel.walk import (
     fits,
     limits_on,
     select,
+    spans,
 )
 
 LINUX = build(["3.12", "3.13"], ["ubuntu-24.04-x86_64"])
@@ -374,6 +376,68 @@ def test_a_marker_that_looks_for_the_release_in_a_text_is_tried_on_every_patch_r
     # A dependency's marker is read the same way.
     index = {"a": {"1": Info(["lib; '13.1' in python_full_version"])}, "lib": {"1": Info()}}
     assert kept(run(["a"], index), "lib") == ["1"]
+
+
+WINDOWS = build(["3.13"], ["windows-amd64"])
+
+
+@pytest.mark.parametrize(
+    "marker, wanted",
+    [
+        ("platform_release == '10'", True),
+        ("'10' == platform_release", True),
+        ("platform_release not in '10 11'", True),
+        ("platform_release ~= '10.0'", True),
+        ("platform_version < '10.0.19045' and platform_version >= '10'", True),
+        # Both at once is what a kernel of WSL is, and no version number can be.
+        ("platform_release >= '5.15' and 'microsoft' in platform_release", True),
+        ("platform_release == '10' and sys_platform == 'win32'", True),
+        ("platform_release == '10' and sys_platform == 'darwin'", False),
+        ("sys_platform == 'linux' and (platform_release > '5' or os_name == 'nt')", False),
+        ("platform_release == '10' and extra == 'fast'", False),  # nobody asked for the extra
+    ],
+)
+def test_a_marker_on_the_release_of_the_system_is_judged_by_the_rest_of_it(marker, wanted):
+    """Issue 39. A target does not name the release, so a client can run any."""
+    index = {"a": {"1": Info([f"lib; {marker}"])}, "lib": {"1": Info()}}
+    assert kept(run(["a"], index, WINDOWS), "lib") == (["1"] if wanted else None)
+    walk = run([f"lib; {marker}"], index, WINDOWS)
+    assert (kept(walk, "lib"), walk.idle) == (
+        (["1"], []) if wanted else (None, [("pypi", f"lib; {marker}")])
+    )
+
+
+@pytest.mark.parametrize(
+    "requirements, expected",
+    [
+        (["lib==1; platform_release == '10'", "lib==2; platform_release == '11'"], ["==1", "==2"]),
+        (["lib==1; platform_release < '11'", "lib==2; platform_release >= '11'"], ["==1", "==2"]),
+        (
+            ["lib==1; '10' in platform_release", "lib==2; '10' not in platform_release"],
+            ["==1", "==2"],
+        ),
+        (["lib<3; platform_release >= '10'", "lib>=2; platform_release >= '11'"], ["<3", "<3,>=2"]),
+        (["lib<3; platform_release < '10.0'", "lib>=2; platform_release == '10'"], ["<3", ">=2"]),
+        # The release says nothing about the version, so these two can meet.
+        (
+            ["lib<3; platform_release == '10'", "lib>=2; platform_version >= '10.0.2'"],
+            ["<3", "<3,>=2", ">=2"],
+        ),
+        # 10 is one of the releases that the text names.
+        (
+            ["lib<3; platform_release in '10 11'", "lib>=2; platform_release == '10'"],
+            ["<3", "<3,>=2"],
+        ),
+    ],
+)
+def test_requirements_are_held_together_only_on_the_systems_they_share(requirements, expected):
+    """Issue 39. No client runs release 10 and release 11, so pins for the two do not clash."""
+    (target,) = WINDOWS
+    assert sorted(limits(target, *requirements)) == sorted(expected)
+    parsed = list(map(Requirement, requirements))
+    assert spans(parsed, target) == dict.fromkeys(limits_on(parsed, target), EVERY)
+    walk = run(requirements, {"lib": {"1": Info(), "2": Info(), "3": Info()}}, WINDOWS)
+    assert not walk.gaps()
 
 
 def test_patch_releases_that_nothing_is_configured_for_take_what_a_dependency_needs():
