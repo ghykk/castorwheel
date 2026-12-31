@@ -22,7 +22,8 @@ applies to. `lib<2; python_version < "3.13"` beside `lib>=2; python_version >= "
 for old versions on one Python and new ones on the other, and the files of both are kept. Two
 requirements that apply to the same target must both hold there. A marker can also tell
 the patch releases of one Python apart, with python_full_version. Requirements are then held
-together on the releases they share, and each is met by itself on the rest.
+together on the releases they share, and each is met by itself on the rest. It is the same for
+the release of the operating system, which a target leaves open: see `systems`.
 
 With a cool-down, a file counts only once it has been on its index for the time set, as if
 the page were read that much earlier. Three things pass sooner: a file the mirror already
@@ -50,6 +51,7 @@ from packaging.version import InvalidVersion, Version
 
 from castorwheel.dists import Info
 from castorwheel.pages import Advisory, File, Page
+from castorwheel.systems import possible, settled, systems
 from castorwheel.targets import LAST, PATCH, WITHIN, Target
 
 # A version that passes its cool-down as a security fix does so with the files of its release:
@@ -222,7 +224,8 @@ def wanted_on(r: Requirement, target: Target) -> bool:
 
     The one rule for a configured requirement: planning limits a package by it on these
     targets only, and verification checks it on these targets only. It applies when it
-    does on any patch release of the target's Python: see `Target.patches`.
+    does on any patch release of the target's Python, and on any release of its operating
+    system: see `Target.patches` and `systems`.
     """
     return bool(together([r], target))
 
@@ -234,22 +237,28 @@ def clients(
     for one package, apply to them: (the first patch release of that kind, the requirements).
 
     Clients on a target differ in the patch release of their Python, and a marker that
-    compares python_full_version applies to some of them only. Each set of requirements
-    that some patch release has applying is given once, in the order of the releases. One
-    of the sets can be the empty one, for the releases to which none applies.
+    compares python_full_version applies to some of them only. They differ in the release
+    of their operating system too, which a target does not name. Each set of requirements
+    that some client has applying is given once, in the order of the patch releases. One
+    of the sets can be the empty one, for the clients to which none applies.
     """
     requirements = list(requirements)
+    kinds = [
+        [r.marker and settled(r.marker, answers) for r in requirements]
+        for answers in systems(r.marker for r in requirements)
+    ]
     patches = {p for r in requirements if r.marker for p in target.patches(str(r.marker))}
     found: dict[tuple[int, ...], tuple[int, list[Requirement]]] = {}
     for patch in sorted(patches or {0}):
         environment = {**target.environment(patch), "extra": ""}
-        applying = tuple(
-            i
-            for i, r in enumerate(requirements)
-            if r.marker is None or r.marker.evaluate(environment)
-        )
-        if applying not in found:
-            found[applying] = patch, [requirements[i] for i in applying]
+        for markers in kinds:
+            applying = tuple(
+                i
+                for i, marker in enumerate(markers)
+                if marker is None or marker.evaluate(environment)
+            )
+            if applying not in found:
+                found[applying] = patch, [requirements[i] for i in applying]
     return list(found.values())
 
 
@@ -267,14 +276,17 @@ def together(
     return [(patch, applying) for patch, applying in clients(requirements, target) if applying]
 
 
-def held(r: Requirement, target: Target) -> frozenset[int]:
+def held(
+    r: Requirement, target: Target, answers: Mapping[str, bool] | None = None
+) -> frozenset[int]:
     """The patch releases of the target's Python on which a requirement applies.
 
-    All of them or none, unless its marker goes by the full version of the Python.
+    All of them or none, unless its marker goes by the full version of the Python. That is
+    for the clients whose system gives these `answers`, by `systems`, or else for any.
     """
-    marker = r.marker
-    if marker is None:
+    if r.marker is None:
         return EVERY
+    marker = possible(r.marker) if answers is None else settled(r.marker, answers)
 
     def applies(patch: int) -> bool:
         return marker.evaluate({**target.environment(patch), "extra": ""})
@@ -380,11 +392,12 @@ def spans(
     """The patch releases of the target's Python on which each limit of `limits_on` is the
     one asked. A file that none of them can install does nothing for that limit."""
     requirements = list(requirements)
-    on = [held(r, target) for r in requirements]
     out: dict[SpecifierSet, frozenset[int]] = {}
-    for patch in sorted(frozenset[int]().union(*on)):
-        limit = combined(r for r, there in zip(requirements, on, strict=True) if patch in there)
-        out[limit] = out.get(limit, frozenset()) | {patch}
+    for answers in systems(r.marker for r in requirements):
+        on = [held(r, target, answers) for r in requirements]
+        for patch in sorted(frozenset[int]().union(*on)):
+            limit = combined(r for r, there in zip(requirements, on, strict=True) if patch in there)
+            out[limit] = out.get(limit, frozenset()) | {patch}
     return out
 
 
@@ -997,11 +1010,12 @@ class Walk:
         # that an extra asked for later is tried, and one that cannot matter is not.
         memo = (text, extras if named is None else extras & named)
         if memo not in self._relevant_memo:
+            open_ = possible(r.marker)  # a target does not say which release its system is
             marker = str(r.marker)
             by_patch = PATCH.search(marker) or WITHIN.search(marker)
             envs = self._environments(marker) if by_patch else self._envs
             self._relevant_memo[memo] = any(
-                r.marker.evaluate({**e, "extra": x}) for e in envs for x in ("", *memo[1])
+                open_.evaluate({**e, "extra": x}) for e in envs for x in ("", *memo[1])
             )
         return r if self._relevant_memo[memo] else None
 

@@ -7,20 +7,24 @@
 Plain values in and out: nothing here touches a network or a disk.
 """
 
+import functools
 import itertools
 import random
 from datetime import date
 
 import pytest
+from packaging.markers import Marker
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.tags import parse_tag
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 from castorwheel.dists import Info
 from castorwheel.pages import File, Page
+from castorwheel.systems import systems
 from castorwheel.targets import Platform, Target, build, supported
 from castorwheel.walk import (
+    EVERY,
     Key,
     Upstream,
     Walk,
@@ -30,6 +34,7 @@ from castorwheel.walk import (
     fits,
     limits_on,
     select,
+    spans,
 )
 
 LINUX = build(["3.12", "3.13"], ["ubuntu-24.04-x86_64"])
@@ -374,6 +379,186 @@ def test_a_marker_that_looks_for_the_release_in_a_text_is_tried_on_every_patch_r
     # A dependency's marker is read the same way.
     index = {"a": {"1": Info(["lib; '13.1' in python_full_version"])}, "lib": {"1": Info()}}
     assert kept(run(["a"], index), "lib") == ["1"]
+
+
+WINDOWS = build(["3.13"], ["windows-amd64"])
+
+
+@pytest.mark.parametrize(
+    "marker, wanted",
+    [
+        ("platform_release == '10'", True),
+        ("'10' == platform_release", True),
+        ("platform_release not in '10 11'", True),
+        ("platform_release ~= '10.0'", True),
+        ("platform_version < '10.0.19045' and platform_version >= '10'", True),
+        # Both at once is what a kernel of WSL is, and no version number can be.
+        ("platform_release >= '5.15' and 'microsoft' in platform_release", True),
+        ("platform_release == '10' and sys_platform == 'win32'", True),
+        ("platform_release == '10' and sys_platform == 'darwin'", False),
+        ("sys_platform == 'linux' and (platform_release > '5' or os_name == 'nt')", False),
+        ("platform_release == '10' and extra == 'fast'", False),  # nobody asked for the extra
+    ],
+)
+def test_a_marker_on_the_release_of_the_system_is_judged_by_the_rest_of_it(marker, wanted):
+    """Issue 39. A target does not name the release, so a client can run any."""
+    index = {"a": {"1": Info([f"lib; {marker}"])}, "lib": {"1": Info()}}
+    assert kept(run(["a"], index, WINDOWS), "lib") == (["1"] if wanted else None)
+    walk = run([f"lib; {marker}"], index, WINDOWS)
+    assert (kept(walk, "lib"), walk.idle) == (
+        (["1"], []) if wanted else (None, [("pypi", f"lib; {marker}")])
+    )
+
+
+@pytest.mark.parametrize(
+    "requirements, expected",
+    [
+        (["lib==1; platform_release == '10'", "lib==2; platform_release == '11'"], ["==1", "==2"]),
+        (["lib==1; platform_release < '11'", "lib==2; platform_release >= '11'"], ["==1", "==2"]),
+        (
+            ["lib==1; '10' in platform_release", "lib==2; '10' not in platform_release"],
+            ["==1", "==2"],
+        ),
+        (["lib<3; platform_release >= '10'", "lib>=2; platform_release >= '11'"], ["<3", "<3,>=2"]),
+        (["lib<3; platform_release < '10.0'", "lib>=2; platform_release == '10'"], ["<3", ">=2"]),
+        # The release says nothing about the version, so these two can meet.
+        (
+            ["lib<3; platform_release == '10'", "lib>=2; platform_version >= '10.0.2'"],
+            ["<3", "<3,>=2", ">=2"],
+        ),
+        # 10 is one of the releases that the text names, and 10.0 equals 10 and is not.
+        (
+            ["lib<3; platform_release in '10 11'", "lib>=2; platform_release == '10'"],
+            ["<3", "<3,>=2", ">=2"],
+        ),
+        # 10 and 11 again, by the first number only.
+        (
+            ["lib==1; platform_release == '10.*'", "lib==2; platform_release == '11.*'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; platform_release == '10.*'", "lib==2; platform_release != '10.*'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; platform_release ~= '10.0'", "lib==2; platform_release >= '11'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; platform_release ~= '10.2'", "lib==2; platform_release < '10.2'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib<3; platform_release == '10.*'", "lib>=2; platform_release == '10.5'"],
+            ["<3", "<3,>=2"],
+        ),
+        (
+            ["lib<3; platform_release == '10.*'", "lib>=2; platform_release ~= '10.2'"],
+            ["<3", "<3,>=2"],
+        ),
+        # `===` goes by the text, where `==` has 10 and 10.0 for one version.
+        (
+            ["lib==1; platform_release === '10'", "lib==2; platform_release === '10.0'"],
+            ["==1", "==2"],
+        ),
+        (["lib<3; platform_release == '10'", "lib>=2; platform_release == '10.0'"], ["<3,>=2"]),
+        (
+            ["lib<3; platform_release == '10'", "lib>=2; platform_release === '10.0'"],
+            ["<3", "<3,>=2"],
+        ),
+        (
+            ["lib<3; platform_release === '10'", "lib>=2; platform_release == '10.0'"],
+            ["<3,>=2", ">=2"],
+        ),
+        # An order between versions leaves out what comes just before or after a release.
+        (
+            ["lib==1; platform_release < '11'", "lib==2; platform_release == '11rc1'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; platform_release > '10'", "lib==2; platform_release == '10.post1'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; platform_release < '11'", "lib==2; platform_release >= '11rc1'"],
+            ["==1", "==2"],
+        ),
+        # What holds the longer text holds the shorter one as well.
+        (
+            [
+                "lib==1; 'microsoft-standard' in platform_release",
+                "lib==2; 'microsoft' not in platform_release",
+            ],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; platform_release in '10 11'", "lib==2; platform_release not in '9 10 11'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; 'WSL' in platform_release", "lib==2; platform_release in '10 11'"],
+            ["==1", "==2"],
+        ),
+        (["lib<3; platform_release > '10rc1' and platform_release < '10rc3'"], ["<3"]),
+        # Nothing that is in the text is 12 or above.
+        (
+            ["lib==1; platform_release in '10 11'", "lib==2; platform_release >= '12'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib<3; platform_release in '10 11'", "lib>=2; platform_release >= '11'"],
+            ["<3", "<3,>=2", ">=2"],
+        ),
+        # 5.15+microsoft is the version 5.15 is.
+        (["lib; platform_release == '5.15' and 'microsoft' in platform_release"], [""]),
+        (["lib; platform_release == '5.15' and '-microsoft' in platform_release"], [""]),
+    ],
+)
+def test_requirements_are_held_together_only_on_the_systems_they_share(requirements, expected):
+    """Issue 39. No client runs release 10 and release 11, so pins for the two do not clash."""
+    (target,) = WINDOWS
+    assert sorted(limits(target, *requirements)) == sorted(expected)
+    parsed = list(map(Requirement, requirements))
+    assert spans(parsed, target) == dict.fromkeys(limits_on(parsed, target), EVERY)
+    walk = run(requirements, {"lib": {"1": Info(), "2": Info(), "3": Info()}}, WINDOWS)
+    assert not walk.gaps()
+
+
+def test_the_kinds_of_system_are_those_that_some_release_is():
+    """Issue 39. Every combination of answers that a release gives is found, and no other."""
+    texts = ("10", "10.0", "10.2", "11", "10rc1", "10rc3", "11rc1", "11a2", "10.post1", "10.post3")
+    texts += ("10.dev2", "10.dev4")
+    markers = [f"platform_release {op} '{t}'" for op in ("==", "!=", "===") for t in texts]
+    markers += [f"platform_release {op} '{t}'" for op in ("<", "<=", ">", ">=") for t in texts]
+    markers += [f"platform_release {op}" for op in ("== '10.*'", "!= '11.*'", "~= '10.2'")]
+    within = ("10 11", "10.2,11rc1", "9 10 10.0")
+    markers += [f"platform_release {op} '{text}'" for op in ("in", "not in") for text in within]
+    held = ("microsoft", "microsoft-standard", "-standard")
+    markers += [f"'{text}' {op} platform_release" for op in ("in", "not in") for text in held]
+    marks = ["", ".0", ".0.0", ".0.0.0.1", *(f".dev{n}" for n in (0, 2, 3, 4, 5))]
+    marks += [f"{kind}{n}" for kind in ("a", "rc", ".post") for n in (0, 1, 2, 3, 4, 99)]
+    marks += [f"{kind}{n}.dev0" for kind in ("a", "rc", ".post") for n in (1, 2, 3, 4)]
+    numbers = ("0", "9", "10", "10.1", "10.2", "10.2.5", "10.3", "10.9", "11", "11.1", "12")
+    real = [f"{number}{mark}" for number in numbers for mark in marks]
+    local = ("microsoft", "microsoft-standard", "my-standard", "microsoft.my-standard")
+    real += [f"{release}+{part}" for release in real for part in local]
+    real += ["6.8.0-45-generic", *(f"6.8.0-45-{part}" for part in local)]
+    pieces = {t[i:j] for t in within for i in range(len(t)) for j in range(i + 1, len(t) + 1)}
+    real += [piece for piece in pieces if piece == piece.strip()]
+
+    @functools.cache
+    def holds(marker: Marker, release: str) -> bool:
+        try:
+            return marker.evaluate({"platform_release": release})
+        except InvalidVersion:  # packaging 24.2 has no answer for what is not a version
+            return False
+
+    pick = random.Random(39)
+    for _ in range(300):
+        asked = [Marker(m) for m in pick.sample(markers, pick.choice((2, 3)))]
+        found = {tuple(kind[str(m)] for m in asked) for kind in systems(asked)}
+        given = {tuple(holds(m, r) for m in asked) for r in real}
+        assert found == given, list(map(str, asked))
 
 
 def test_patch_releases_that_nothing_is_configured_for_take_what_a_dependency_needs():

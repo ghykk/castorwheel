@@ -44,6 +44,7 @@ from castorwheel.config import Config
 from castorwheel.dists import parse_metadata
 from castorwheel.pages import File, render
 from castorwheel.store import PAGES, Store, generation, snapshot
+from castorwheel.systems import possible, settled, systems
 from castorwheel.targets import UV_GLIBC, Target
 from castorwheel.walk import (
     accepts,
@@ -113,16 +114,24 @@ def _held(what: str, version: Version, named: Version | None) -> tuple[str, ...]
 
 
 def _applies(r: Requirement, target: Target, patch: int) -> bool:
-    """Whether a requirement applies on one patch release of the target's Python."""
-    return r.marker is None or r.marker.evaluate({**target.environment(patch), "extra": ""})
+    """Whether a requirement applies on one patch release of the target's Python, to a
+    client on some release of its operating system."""
+    return r.marker is None or possible(r.marker).evaluate(
+        {**target.environment(patch), "extra": ""}
+    )
 
 
 def _exactly(
     written: list[Requirement], applying: list[Requirement], target: Target, patch: int
 ) -> bool:
     """Whether these, of the requirements written for a package, are the ones that apply
-    on one patch release: whether its clients are the ones `together` gave this set for."""
-    return [r for r in written if _applies(r, target, patch)] == applying
+    on one patch release: whether it has clients that `together` gave this set for."""
+    environment = {**target.environment(patch), "extra": ""}
+    return any(
+        applying
+        == [r for r in written if not r.marker or settled(r.marker, answers).evaluate(environment)]
+        for answers in systems(r.marker for r in written)
+    )
 
 
 def _release(
