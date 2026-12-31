@@ -34,6 +34,8 @@ _TURNED = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
 MARKS = ("", ".dev0", "rc99", ".post0", ".post99")
 # A value that is no version, as of most Linux kernels. No comparison with a version holds.
 NO_VERSION = "0-generic"
+# The local part of a version, which `==` and `<=` pass over.
+LOCAL = "+local"
 
 Answers = Mapping[str, bool]  # comparison, as the marker has it -> whether it holds
 
@@ -96,55 +98,69 @@ def _kinds(name: str, comparisons: Mapping[str, tuple[str, str]]) -> Iterator[An
     versions that are. What a comparison says of a value is left to `packaging`, whose rules
     are many: `< "11"` is no for 11rc1, and `=== "10"` is no for 10.0.
 
-    A client can also have a value that nobody named and that holds more than a version, as
-    `5.15.90-microsoft` does. So for a value that is not named, whether some text is in it
-    can be answered either way. So can a comparison that none of the values tell apart.
+    A client can also have a value that holds more than a version, as `5.15.90-microsoft`
+    does, or 5.15+microsoft, which is still the version 5.15 is. So a text that is asked for
+    can be in such a value or not. And a comparison that none of the values tell apart can
+    be answered either way.
     """
     markers = {written: Marker(written) for written in comparisons}
-
-    def answers(value: str) -> dict[str, bool]:
-        return {written: _holds(marker, name, value) for written, marker in markers.items()}
-
     named = {
         spelling: None
         for op, text in comparisons.values()
         if op in ("==", "===", "!=") and not text.endswith(".*")
         for spelling in _spellings(text)
     }
-    versions = {_version(value) for value in named} - {None}
+    values = [*named, *(value for _, text in comparisons.values() for value in _around(text))]
     # A value that is in some text is a piece of it, so those can all be tried too.
     for op, text in comparisons.values():
         if op.removeprefix("not ") == "in":
             named.update(dict.fromkeys(_pieces(text)))
-    others = {
-        value: None
-        for _, text in comparisons.values()
-        for value in _around(text)
-        if value not in named and _version(value) not in versions
-    }
-    others[NO_VERSION] = None
-    tried = [(value in named, answers(value)) for value in (*named, *others)]
-    apart: dict[str, None] = {}
-    either: dict[str, list[tuple[str, bool]]] = {}
+    longer = [value + LOCAL for value in values if _version(value + LOCAL)]
+    longer += [value for value in values if value not in named and not _version(value)]
+    longer.append(NO_VERSION)
+
+    def answers(value: str) -> dict[str, bool]:
+        return {written: _holds(marker, name, value) for written, marker in markers.items()}
+
+    tried = {value: answers(value) for value in (*named, *values, *longer)}
+    texts: dict[str, list[tuple[str, bool]]] = {}
+    apart = []
     for written, (op, text) in comparisons.items():
         if op.endswith(" it"):
-            either.setdefault(text, []).append((written, not op.startswith("not")))
-        elif len({found[written] for _, found in tried}) == 1:
-            apart[written] = None
-    seen = set()
-    for is_named, found in tried:
-        for choice in [()] if is_named else product((True, False), repeat=len(either)):
-            held = dict(zip(either, choice, strict=False))
-            # What holds `microsoft-standard` holds `microsoft` too.
-            if any(a in b for a, no in held.items() if not no for b, yes in held.items() if yes):
-                continue
-            for free in [()] if is_named else product((True, False), repeat=len(apart)):
-                kind = found | dict(zip(apart, free, strict=False))
-                for text, holds in held.items():
-                    kind.update({written: holds is plain for written, plain in either[text]})
-                if (key := tuple(kind.values())) not in seen:
-                    seen.add(key)
-                    yield kind
+            texts.setdefault(text, []).append((written, not op.startswith("not")))
+        elif len({found[written] for found in tried.values()}) == 1:
+            apart.append(written)
+    kinds = [
+        found | dict(zip(apart, free, strict=True))
+        for value, found in tried.items()
+        for free in (
+            [()] if value in named or not apart else product((True, False), repeat=len(apart))
+        )
+    ]
+    for value in dict.fromkeys(longer):
+        for held in _texts_in(value, list(texts)):
+            more = {
+                written: (text in held) is plain
+                for text, asked in texts.items()
+                for written, plain in asked
+            }
+            for free in product((True, False), repeat=len(apart)):
+                kinds.append(tried[value] | dict(zip(apart, free, strict=True)) | more)
+    yield from {tuple(kind.values()): kind for kind in kinds}.values()
+
+
+def _texts_in(value: str, texts: list[str]) -> Iterator[set[str]]:
+    """The texts that can be together in a value that starts like this one."""
+    start = value.removesuffix(LOCAL)
+    fixed = {text for text in texts if text in start}
+    may = [text for text in texts if text not in fixed]
+    if start != value:  # a version, where the local part has only letters, digits, `-_.`
+        may = [text for text in may if _version(f"0+x{text.removeprefix('+')}x")]
+    for choice in product((True, False), repeat=len(may)):
+        held = fixed.union(text for text, yes in zip(may, choice, strict=True) if yes)
+        # What holds `microsoft-standard` holds `microsoft` too.
+        if not any(text in other for text in may if text not in held for other in held):
+            yield held
 
 
 def _holds(marker: Marker, name: str, value: str) -> bool:

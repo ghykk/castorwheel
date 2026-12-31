@@ -7,6 +7,7 @@
 Plain values in and out: nothing here touches a network or a disk.
 """
 
+import functools
 import itertools
 import random
 from datetime import date
@@ -508,6 +509,9 @@ def test_a_marker_on_the_release_of_the_system_is_judged_by_the_rest_of_it(marke
             ["lib<3; platform_release in '10 11'", "lib>=2; platform_release >= '11'"],
             ["<3", "<3,>=2", ">=2"],
         ),
+        # 5.15+microsoft is the version 5.15 is.
+        (["lib; platform_release == '5.15' and 'microsoft' in platform_release"], [""]),
+        (["lib; platform_release == '5.15' and '-microsoft' in platform_release"], [""]),
     ],
 )
 def test_requirements_are_held_together_only_on_the_systems_they_share(requirements, expected):
@@ -529,15 +533,20 @@ def test_the_kinds_of_system_are_those_that_some_release_is():
     markers += [f"platform_release {op}" for op in ("== '10.*'", "!= '11.*'", "~= '10.2'")]
     within = ("10 11", "10.2,11rc1", "9 10 10.0")
     markers += [f"platform_release {op} '{text}'" for op in ("in", "not in") for text in within]
+    held = ("microsoft", "microsoft-standard", "-standard")
+    markers += [f"'{text}' {op} platform_release" for op in ("in", "not in") for text in held]
     marks = ["", ".0", ".0.0", ".0.0.0.1", *(f".dev{n}" for n in (0, 2, 3, 4, 5))]
     marks += [f"{kind}{n}" for kind in ("a", "rc", ".post") for n in (0, 1, 2, 3, 4, 99)]
     marks += [f"{kind}{n}.dev0" for kind in ("a", "rc", ".post") for n in (1, 2, 3, 4)]
     numbers = ("0", "9", "10", "10.1", "10.2", "10.2.5", "10.3", "10.9", "11", "11.1", "12")
     real = [f"{number}{mark}" for number in numbers for mark in marks]
-    real += ["6.8.0-45-generic"]
+    local = ("microsoft", "microsoft-standard", "my-standard", "microsoft.my-standard")
+    real += [f"{release}+{part}" for release in real for part in local]
+    real += ["6.8.0-45-generic", *(f"6.8.0-45-{part}" for part in local)]
     pieces = {t[i:j] for t in within for i in range(len(t)) for j in range(i + 1, len(t) + 1)}
     real += [piece for piece in pieces if piece == piece.strip()]
 
+    @functools.cache
     def holds(marker: Marker, release: str) -> bool:
         try:
             return marker.evaluate({"platform_release": release})
