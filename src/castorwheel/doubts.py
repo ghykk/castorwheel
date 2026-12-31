@@ -10,9 +10,13 @@ have to assume something, that is kept as a `Doubt`. A doubt is a report and not
 It never keeps a sync from publishing, nor changes an exit status.
 """
 
+import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
+
+from packaging.version import Version
 
 # Each kind of doubt with its heading, in the order they are shown: what most likely left
 # something out comes first. With the last two, nothing is left out: the dependency is mirrored.
@@ -37,6 +41,8 @@ BACKENDS = {
     "scikit_build_core": ("cmake", "ninja"),
     "maturin": ("puccinialin",),
 }
+# The kinds that go by a source archive's build script, which a wheel settles.
+OF_SCRIPT = frozenset({"hidden", "conditional", "undeclared"})
 LINUX_ONLY = frozenset({"patchelf"})
 
 _NOTHING = r"""(?:\[\s*\]|\(\s*\)|\{\s*\}|None\b|["']{2})"""
@@ -69,6 +75,32 @@ class Doubt:
             "detail": self.detail,
             "versions": list(self.versions),
         }
+
+
+class BadRecord(ValueError):
+    """An `uncertain.json` that cannot be read. The message names it."""
+
+
+def dump(doubts: Iterable[Doubt]) -> bytes:
+    """`uncertain.json`, with the same bytes for the same doubts."""
+    return json.dumps([d.entry() for d in doubts], indent=1, sort_keys=True).encode() + b"\n"
+
+
+def load(data: bytes) -> list[Doubt]:
+    """What `dump` wrote. Raises ValueError, KeyError or TypeError for anything else."""
+    entries, out = json.loads(data), []
+    if not isinstance(entries, list):
+        raise TypeError("not a list")
+    for e in entries:
+        project, kind, detail, versions = e["project"], e["kind"], e["detail"], e["versions"]
+        if not isinstance(versions, list) or kind not in KINDS:
+            raise TypeError("not an uncertain dependency")
+        if not all(isinstance(text, str) for text in (project, detail, *versions)):
+            raise TypeError("not text")
+        for text in versions:
+            Version(text)
+        out.append(Doubt(project, kind, detail, tuple(versions)))
+    return out
 
 
 def of_script(script: str, *, complete: bool, static: bool) -> dict[str, str]:

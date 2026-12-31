@@ -42,7 +42,7 @@ from castorwheel.verify import Case, resolve, steady, unasked
 
 # each index's files, and the cases, or None where what a client can install was not looked into.
 # Then what those cases leave open
-Checked = tuple[dict[str, tuple[int, list[str]]], list[Case] | None, list[Doubt]]
+Checked = tuple[dict[str, tuple[int, list[str]]], list[Case] | None, tuple[list[Doubt], list[str]]]
 EXPECTED = (
     ConfigError,
     FetchError,
@@ -269,14 +269,14 @@ def verify(
             faulty = any(bad for _, bad in files.values()) or any(
                 c.problem or (strict and c.skipped) for c in results or []
             )
-            return (files, results, unasked(stores) if results is not None else []), faulty
+            return (files, results, unasked(stores)), faulty
 
         files, results, left = await steady(config, once)
         for name, (count, bad) in files.items():
             report.show_files(out, name, count, bad, limit)
             problems += len(bad)
         if results is not None:
-            report.show_resolution(out, results, limit, left)
+            report.show_resolution(out, results, limit, *left)
             problems += sum(1 for c in results if c.problem or (strict and c.skipped))
         elif with_uv:
             out.line(

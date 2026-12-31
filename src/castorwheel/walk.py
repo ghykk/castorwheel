@@ -34,7 +34,7 @@ package or an index given a shorter time of its own.
 import re
 from collections import deque
 from collections.abc import Collection, Generator, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 
@@ -51,7 +51,7 @@ from packaging.utils import (
 from packaging.version import InvalidVersion, Version
 
 from castorwheel.dists import Info
-from castorwheel.doubts import BACKENDS, KINDS, LINUX_ONLY, Doubt
+from castorwheel.doubts import BACKENDS, KINDS, LINUX_ONLY, OF_SCRIPT, Doubt
 from castorwheel.pages import Advisory, File, Page
 from castorwheel.systems import COMPARISON, possible, settled, systems
 from castorwheel.targets import LAST, PATCH, WITHIN, Target
@@ -592,6 +592,7 @@ class Walk:
         # is only waiting for the cool-down, on all of its targets or on some: see `_stall`.
         self.stalled: list[tuple[Key, str, str]] = []
         self.unreadable: list[tuple[Key, str, str]] = []
+        self.earlier: list[Doubt] = []  # see `recall`
         self.idle: list[tuple[str, str]] = []  # (upstream, requirement) that no target wants
         self._queue: deque[WantPage | WantInfo] = deque()
         self._files: dict[tuple[Key, str], File] = {}
@@ -1104,15 +1105,16 @@ class Walk:
         return self._relevant_memo[memo]
 
     def _answers(self, marker: Marker, extras: frozenset[str]) -> Iterator[tuple[bool, bool]]:
-        """For each kind of client, with none or one of these extras: whether the marker holds
-        on some release of its system, and whether it does on every one."""
+        """For each kind of client, one with none of these extras and one with each: whether
+        the marker holds on some release of its system, and whether it does on every one."""
         written = str(marker)
         by_patch = PATCH.search(written) or WITHIN.search(written)
         some = possible(marker)
         every = settled(marker, {m[0]: False for m in COMPARISON.finditer(written)})
         for e in self._environments(written) if by_patch else self._envs:
-            clients = [{**e, "extra": x} for x in ("", *extras)]
-            yield any(map(some.evaluate, clients)), any(map(every.evaluate, clients))
+            for x in ("", *extras):
+                client = {**e, "extra": x}
+                yield some.evaluate(client), every.evaluate(client)
 
     # -------------------------------------------------------------- results
     def unavailable(self) -> dict[str, dict[str, list[str]]]:
@@ -1162,14 +1164,7 @@ class Walk:
             ) -> None:
                 found.setdefault((name, kind, detail), set()).update(versions)
 
-            # Where a release has a wheel, the wheel speaks for its source archive: a client
-            # that locks reads the wheel, and takes what it needs to hold everywhere.
-            # A withdrawn wheel does so only where the archive is withdrawn as well.
-            spoken = {
-                v
-                for v, files in p.kept.items()
-                if any(f.is_wheel and (not f.yanked or all(o.yanked for o in files)) for f in files)
-            }
+            spoken = self._spoken(p)
             for (kind, detail), versions in p.unsure.items():
                 if kind != "build":
                     versions = versions - spoken
@@ -1220,7 +1215,10 @@ class Walk:
                     more = f" and {len(who) - 3} more" if len(who) > 3 else ""
                     add("extra", f"[{extra}], asked for by {', '.join(who[:3])}{more}")
         for key, filename, why in self.unreadable:
-            found[str(key), "unreadable", f"{filename}: {why}"] = set()
+            about = file_version(File(filename, ""))
+            found[str(key), "unreadable", f"{filename}: {why}"] = {about} if about else set()
+        for d in self.earlier:
+            found.setdefault((d.project, d.kind, d.detail), set()).update(map(Version, d.versions))
         order = list(KINDS)
         return sorted(
             (
@@ -1229,6 +1227,42 @@ class Walk:
             ),
             key=lambda d: (order.index(d.kind), d),
         )
+
+    def recall(self, key: Key, doubts: Iterable[Doubt], left: Collection[Version]) -> None:
+        """Take over what an earlier sync was unsure of about versions of a package.
+
+        `left` are those the mirror goes on listing a file of that this walk did not read:
+        it is no longer upstream, or no longer asked for. Clients are still given it, and
+        its doubts would otherwise end with the walk that read it. They are taken as they
+        were written, for the targets of that time. One that names no version is about what
+        was asked for then, and ends.
+        """
+        p = self.projects.get(key)
+        for doubt in doubts:
+            if doubt.kind == "build" and not self.build_tools:
+                continue
+            versions = {v for v in map(Version, doubt.versions) if v in left}
+            if p and doubt.kind in OF_SCRIPT:  # a wheel that came since speaks for the archive
+                versions -= self._spoken(p)
+            elif p and doubt.kind == "build":  # and nobody builds where each target has one
+                archive = File("any-1.tar.gz", "")
+                versions = {v for v in versions if self._building([*p.kept.get(v, []), archive])}
+            if versions:
+                names = tuple(map(str, sorted(versions)))
+                self.earlier.append(replace(doubt, project=str(key), versions=names))
+
+    @staticmethod
+    def _spoken(p: Project) -> set[Version]:
+        """The versions whose wheel speaks for their source archive.
+
+        A client that locks reads the wheel, and takes what it needs to hold everywhere. A
+        withdrawn wheel does so only where the archive is withdrawn as well.
+        """
+        return {
+            v
+            for v, files in p.kept.items()
+            if any(f.is_wheel and (not f.yanked or all(o.yanked for o in files)) for f in files)
+        }
 
     def _building(self, files: list[File]) -> dict[Target, frozenset[int]]:
         """The targets that have to build a version from its source archive, each with the
@@ -1265,7 +1299,8 @@ class Walk:
         """Whether no client's need for a dependency hangs on the release of its system.
 
         Each kind of client is looked at by itself: that all on Windows need it says nothing
-        about those on Linux.
+        about those on Linux, and that all who take an extra do says nothing about a plain
+        install.
         """
         if read.marker is None:
             return True

@@ -40,8 +40,8 @@ from urllib.parse import quote, unquote
 
 import aiofiles
 
-from castorwheel import pages
-from castorwheel.doubts import Doubt
+from castorwheel import doubts, pages
+from castorwheel.doubts import BadRecord, Doubt
 
 
 def write(path: Path, data: bytes) -> bool:
@@ -83,6 +83,7 @@ async def aread(path: Path) -> bytes | None:
 T = TypeVar("T")
 CURRENT, GENERATIONS = "current", "generations"
 PAGES = ("index.json", "index.html")
+RECORD = "uncertain.json"  # see `Store.uncertain`
 NEXT = f".{CURRENT}-next"  # the link that becomes `current`, from just before a switch
 LOCK = ".lock"  # in the mirror directory, beside `current`, where no web server looks
 
@@ -211,12 +212,20 @@ class Store:
             return {}
 
     def uncertain(self) -> list[Doubt]:
-        """What the last sync could not be sure of about what the packages here need."""
+        """What is not certain about what the packages here need, as the last sync left it.
+
+        Raises `BadRecord` when the file is there and cannot be read. It is only a report,
+        so whoever asks says so and goes on.
+        """
+        here = f"{self.upstream}/{RECORD}"
         try:
-            entries = json.loads((self.live / "uncertain.json").read_bytes())
+            return doubts.load((self.live / RECORD).read_bytes())
         except FileNotFoundError:  # a mirror last synced before this was written down
             return []
-        return [Doubt(e["project"], e["kind"], e["detail"], tuple(e["versions"])) for e in entries]
+        except OSError as e:
+            raise BadRecord(f"{here}: {e.strerror}") from e
+        except (ValueError, KeyError, TypeError) as e:
+            raise BadRecord(f"{here} does not hold a list of uncertain dependencies") from e
 
     def fixes(self) -> dict[str, list[str]]:
         """The versions taken inside a cool-down as security fixes: {project: [version, ...]}.

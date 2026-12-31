@@ -5,6 +5,7 @@
 """What a sync says when it cannot be sure what a package needs."""
 
 import json
+import os
 
 import pytest
 from fake import Index, sdist, wheel
@@ -78,7 +79,17 @@ def test_an_extra_in_use_settles_nothing_for_a_build():
     text = "lib; extra == 'fast' or platform_release == '7'"
     index = {"lib": {"1": Info()}, "pkg": {"pkg-1.tar.gz": Info(extras=["fast"], build=[text])}}
     assert [d.kind for d in walk(["pkg"], index).doubts()] == ["system"]
-    index["pkg"] = {"1": Info([text], extras=["fast"])}
+
+
+def test_an_extra_that_needs_a_dependency_everywhere_does_not_speak_for_a_plain_install():
+    text = "lib; extra == 'fast' or platform_release == '10'"
+    index = {"lib": {"1": Info()}, "pkg": {"1": Info([text], extras=["fast"])}}
+    assert [(d.kind, d.versions) for d in walk(["pkg"], index).doubts()] == [("system", ("1",))]
+    # nor does an extra that only another version has
+    index["pkg"] = {"1": Info([text]), "2": Info(extras=["fast"])}
+    assert [(d.kind, d.versions) for d in walk(["pkg"], index).doubts()] == [("system", ("1",))]
+    # every client is sure of its own answer here, though they differ
+    index["pkg"] = {"1": Info(["lib; extra == 'fast'"], extras=["fast"])}
     assert walk(["pkg"], index).doubts() == []
 
 
@@ -302,3 +313,97 @@ def test_verify_says_what_uv_could_not_be_asked(run, there):
     assert "Not checked, as uv takes the release of the system to be empty (1):" in result.stdout
     assert result.exit_code == (0 if there else 1)  # what is said changes no verdict
     assert ("This may be no fault of the mirror" in result.stdout) is not there
+
+
+SYSTEM = "lib; platform_release == '10'"
+
+
+def recorded(run):
+    return [(d.kind, d.project, d.versions) for d in Store(run.mirror, "pypi").uncertain()]
+
+
+def later(run, tmp_path, toml=TOML):
+    """Sync again, once the pages kept from the sync before have gone stale."""
+    for p in tmp_path.rglob("cache/pages/**/*"):
+        os.utime(p, (0, 0))
+    done = run("sync", toml=toml)
+    assert done.exit_code == 0, done.output
+    return done.output
+
+
+def retained(run, tmp_path):
+    """A mirror that lists pkg 1, whose need for lib is uncertain, after upstream dropped it."""
+    index = Index("pypi.test")
+    index.add("pkg", wheel("pkg", "1", [SYSTEM]), wheel("pkg", "2"))
+    index.add("lib", wheel("lib", "1"))
+    assert run("sync", toml=TOML, index=index).exit_code == 0
+    assert recorded(run) == [("system", "pkg", ("1",))]
+    del index.projects["pkg"]["pkg-1-py3-none-any.whl"]
+    return index, later(run, tmp_path)
+
+
+def test_a_doubt_stays_while_the_mirror_lists_the_release(run, tmp_path):
+    index, said = retained(run, tmp_path)
+    assert "Kept, though no longer upstream" in said and "Uncertain dependencies: 1 system" in said
+    assert recorded(run) == [("system", "pkg", ("1",))]
+    assert "Nothing changed" in later(run, tmp_path)
+    # it joins what is found now, and stays when the package is no longer asked for
+    index.add("pkg", wheel("pkg", "3", [SYSTEM]))
+    later(run, tmp_path)
+    assert recorded(run) == [("system", "pkg", ("1", "3"))]
+    later(run, tmp_path, TOML.replace('"pkg"', '"lib"'))
+    assert recorded(run) == [("system", "pkg", ("1", "3"))]
+
+
+@needs_uv
+def test_verify_still_says_what_it_did_not_check_of_a_release_gone_upstream(run, tmp_path):
+    retained(run, tmp_path)
+    result = run("verify", "--resolve", "--every-version", toml=TOML)
+    assert result.exit_code == 0 and "3 checks, 0 failed" in result.stdout
+    assert "to be empty (1):" in result.stdout and "pypi/pkg 1: " in result.stdout
+
+
+def test_a_doubt_goes_when_a_prune_takes_the_release_off_the_pages(run, tmp_path):
+    both = TOML.replace('["3.12"]', '["3.11", "3.12"]')
+    index = Index("pypi.test")
+    index.add("pkg", *(wheel("pkg", v, [SYSTEM], tag=f"cp31{v}-none-any") for v in "12"))
+    index.add("old", wheel("old", "1", [SYSTEM], tag="cp311-none-any"))
+    index.add("lib", wheel("lib", "1"))
+    both = both.replace('"pkg"', '"pkg", "old"')
+    assert run("sync", toml=both, index=index).exit_code == 0
+    assert recorded(run) == [("system", "old", ("1",)), ("system", "pkg", ("1", "2"))]
+    assert run("prune", "--delete", toml=TOML).exit_code == 0
+    assert recorded(run) == [("system", "pkg", ("2",))]
+    later(run, tmp_path)
+    assert recorded(run) == [("system", "pkg", ("2",))]
+
+
+def test_a_wheel_that_comes_later_settles_the_doubts_of_an_archive(run, tmp_path):
+    index = uncertain_index()
+    script = "setup(install_requires=x, setup_requires=y)"
+    index.add("core", sdist("core", "1", {"PKG-INFO": OLD, "setup.py": script}))
+    assert run("sync", toml=TOML, index=index).exit_code == 0
+    assert {kind for kind, *_ in recorded(run)} == {"hidden", "build", "system"}
+    index.add("core", wheel("core", "1"))
+    later(run, tmp_path)
+    assert len(Store(run.mirror, "pypi").entries("core")) == 2
+    assert recorded(run) == [("system", "pkg", ("1",))]
+
+
+BAD = ["[{}]", "{}", "[1]", "nonsense", '[{"project":"a","kind":"b","detail":"c","versions":[]}]']
+
+
+@needs_uv
+@pytest.mark.parametrize("text", BAD)
+def test_a_record_that_cannot_be_read_ends_nothing(run, tmp_path, text):
+    retained(run, tmp_path)
+    where = run.mirror / "current/pypi/uncertain.json"
+    where.unlink()  # it can share its content with the generation before
+    where.write_text(text)
+    result = run("verify", "--resolve", toml=TOML)
+    assert result.exit_code == 0 and "1 checks, 0 failed" in result.stdout
+    named = "pypi/uncertain.json does not hold a list of uncertain dependencies"
+    assert "as the record of it cannot be read (1):" in result.stdout and named in result.stdout
+    # the next sync writes a sound one, and says that something is lost
+    assert f"{named}. What it said of files no longer upstream is lost" in later(run, tmp_path)
+    assert recorded(run) == []

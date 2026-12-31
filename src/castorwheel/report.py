@@ -17,6 +17,7 @@ from castorwheel.verify import Case
 from castorwheel.walk import Key, Walk, uploaded
 
 UNASKED = "Not checked, as uv takes the release of the system to be empty"
+UNKNOWN = "What uv could not be asked is not known, as the record of it cannot be read"
 SHORT = 25  # entries of a list shown unless everything is asked for
 
 
@@ -223,7 +224,11 @@ def _grouped(cases: list[tuple[Case, str]]) -> list[str]:
 
 
 def show_resolution(
-    out: Out, results: list[Case], limit: int, unasked: Sequence[Doubt] = ()
+    out: Out,
+    results: list[Case],
+    limit: int,
+    unasked: Sequence[Doubt] = (),
+    unknown: Sequence[str] = (),
 ) -> None:
     failed = [(c, c.problem) for c in results if c.problem]
     skipped = [(c, c.skipped) for c in results if c.skipped]
@@ -232,4 +237,5 @@ def show_resolution(
     )
     _section(out, "Skipped", _grouped(skipped), limit)
     _section(out, UNASKED, [str(d) for d in unasked], limit)
+    _section(out, UNKNOWN, list(unknown), limit)
     _section(out, "FAILED", _grouped(failed), limit, "bold red")

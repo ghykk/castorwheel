@@ -18,16 +18,17 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 from packaging.version import InvalidVersion, Version
 
 from castorwheel import dists, pages
 from castorwheel.config import Config
+from castorwheel.doubts import BadRecord, Doubt, dump
 from castorwheel.net import FetchError, Net
 from castorwheel.output import LOG
 from castorwheel.pages import File
 from castorwheel.store import (
+    RECORD,
     Abandoned,
     Store,
     aread,
@@ -504,10 +505,6 @@ class Mirror:
                 yield f"{where}/index.json", made[0]
                 yield f"{where}/index.html", made[1]
         unavailable = self.walk.unavailable()
-        uncertain: dict[str, list[dict[str, Any]]] = {name: [] for name in self.stores}
-        for doubt in self.walk.doubts():
-            upstream, _, project = doubt.project.partition("/")
-            uncertain[upstream].append(doubt.entry() | {"project": project})
         # The mirror only grows: what an index served, and may still serve, stays.
         misplaced = []
         for name, store in self.stores.items():
@@ -529,6 +526,7 @@ class Mirror:
                 listed[name].append(project)
                 yield f"{name}/simple/{project}/index.json", old[0]
                 yield f"{name}/simple/{project}/index.html", old[1]
+        uncertain = self._uncertain(listed, lost)
         for name in self.stores:
             # Every index gets its list of projects, an empty one too. An index with no
             # list is then one whose pages were lost, or that no sync has published, and
@@ -538,13 +536,43 @@ class Mirror:
             yield f"{name}/simple/index.html", root[1]
             found = json.dumps(unavailable[name], indent=1, sort_keys=True).encode() + b"\n"
             yield f"{name}/unavailable.json", found
-            unsure = json.dumps(uncertain[name], indent=1, sort_keys=True).encode() + b"\n"
-            yield f"{name}/uncertain.json", unsure
+            yield f"{name}/{RECORD}", dump(uncertain[name])
             if fixes[name]:  # only ever added to: a version passes its cool-down once
                 record = json.dumps(fixes[name], indent=1, sort_keys=True).encode() + b"\n"
                 yield f"{name}/fixes.json", record
         for name in gone:  # an index taken out of the configuration: lock files still name it
             yield from carried(self.config.mirror, name)
+
+    def _uncertain(
+        self, listed: dict[str, list[str]], lost: set[tuple[Key, str]]
+    ) -> dict[str, list[Doubt]]:
+        """What to write down as uncertain, by index: what this walk was unsure of, and what
+        an earlier sync was, for files the walk did not read and the pages still list."""
+        walk = self.walk
+        walk.earlier = []
+        for name, store in self.stores.items():
+            try:
+                before = store.uncertain()
+            except BadRecord as e:
+                LOG.warning("%s. What it said of files no longer upstream is lost", e)
+                continue
+            for project in sorted({d.project for d in before}.intersection(listed[name])):
+                key = Key(name, project)
+                kept = walk.projects[key].kept if key in walk.projects else {}
+                read = {f.filename for files in kept.values() for f in files}
+                read -= {filename for k, filename in lost if k == key}
+                left = {
+                    version
+                    for e in store.entries(project)
+                    if e["filename"] not in read
+                    and (version := file_version(File(e["filename"], ""))) is not None
+                }
+                walk.recall(key, [d for d in before if d.project == project], left)
+        out: dict[str, list[Doubt]] = {name: [] for name in self.stores}
+        for doubt in walk.doubts():
+            upstream, _, project = doubt.project.partition("/")
+            out[upstream].append(replace(doubt, project=project))
+        return out
 
     async def _place(self, key: Key, f: File, report: Report) -> None:
         store = self.stores[key.upstream]

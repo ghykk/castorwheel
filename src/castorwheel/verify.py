@@ -42,7 +42,7 @@ from packaging.version import Version
 
 from castorwheel.config import Config
 from castorwheel.dists import parse_metadata
-from castorwheel.doubts import Doubt
+from castorwheel.doubts import BadRecord, Doubt
 from castorwheel.pages import File, render
 from castorwheel.store import PAGES, Store, generation, snapshot
 from castorwheel.systems import possible, settled, systems
@@ -486,19 +486,25 @@ def _views(
     return out
 
 
-def unasked(stores: dict[str, Store]) -> list[Doubt]:
+def unasked(stores: dict[str, Store]) -> tuple[list[Doubt], list[str]]:
     """The dependencies that hang on the release of the system, which uv cannot be asked about.
 
     Asked about another platform, uv takes `platform_release` and `platform_version` to be
     empty. A dependency that some release needs then goes unchecked, and one that no real
     release needs can be asked for and fail. The mirror holds the first kind all the same.
+
+    Returned with what is wrong with the records of them, for each index whose record cannot
+    be read. That is no fault in what the mirror serves.
     """
-    return [
-        replace(doubt, project=f"{name}/{doubt.project}")
-        for name, store in stores.items()
-        for doubt in store.uncertain()
-        if doubt.kind == "system"
-    ]
+    out, bad = [], []
+    for name, store in stores.items():
+        try:
+            found = store.uncertain()
+        except BadRecord as e:
+            bad.append(str(e))
+            continue
+        out += [replace(d, project=f"{name}/{d.project}") for d in found if d.kind == "system"]
+    return out, bad
 
 
 T = TypeVar("T")
@@ -571,7 +577,7 @@ async def resolve(
     env = {k: v for k, v in os.environ.items() if not k.startswith("UV_")}
     env["UV_CACHE_DIR"] = str((config.state / "uv").resolve())
     gate = asyncio.Semaphore(jobs)
-    open_ = {doubt.project.partition("/")[2] for doubt in unasked(stores)}
+    open_ = {doubt.project.partition("/")[2] for doubt in unasked(stores)[0]}
     beyond = {c.target for c in pending if (c.target.platform.glibc or UV_GLIBC) > UV_GLIBC}
     renamed: dict[tuple[Target, str], str] = {}
 
