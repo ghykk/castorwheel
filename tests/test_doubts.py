@@ -61,6 +61,8 @@ def test_a_condition_with_no_answer_is_followed_and_said(marker):
     [
         ("platform_release == '10'", True),
         ("platform_release == '10' and sys_platform == 'win32'", True),
+        # that every client on Windows needs it says nothing about those on Linux
+        ("sys_platform == 'win32' or platform_release == '7'", True),
         # what no target meets on any release, or every one on all of them, is not in doubt
         ("platform_release == '10' and sys_platform == 'darwin'", False),
         ("platform_release == '10' or os_name in 'posix nt'", False),
@@ -69,6 +71,18 @@ def test_a_condition_with_no_answer_is_followed_and_said(marker):
 def test_a_dependency_for_some_releases_of_the_system_is_said(marker, said):
     _, found = doubts(Info([f"lib; {marker}"]), targets=BOTH)
     assert found == ([("system", "pypi/pkg")] if said else [])
+
+
+def test_a_name_that_no_target_has_is_undecided_with_every_packaging(monkeypatch):
+    """packaging 25.0 and 26.0 raise KeyError here, and not an error of their own."""
+
+    def evaluate(self, environment=None):
+        raise KeyError("extras")
+
+    monkeypatch.setattr("packaging.markers.Marker.evaluate", evaluate)
+    w, found = doubts(Info(["lib; extras == 'x'"]))
+    assert kept(w, "lib") == ["1"] and found == [("undecided", "pypi/pkg")]
+    assert doubts(Info(["lib (<3.*); extras == 'x'"]))[1] == [("unparsed", "pypi/pkg")]
 
 
 def test_a_dependency_at_an_address_is_said():

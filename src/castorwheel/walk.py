@@ -1075,12 +1075,9 @@ class Walk:
         try:
             for e in self._envs:
                 open_.evaluate({**e, "extra": ""})
-        except (
-            UndefinedComparison,
-            UndefinedEnvironmentName,
-            InvalidSpecifier,
-            InvalidVersion,
-        ) as e:
+        except (KeyError, UndefinedEnvironmentName) as e:  # by version of packaging
+            return f"a target has no {e}"
+        except (UndefinedComparison, InvalidSpecifier, InvalidVersion) as e:
             return f"{type(e).__name__}: {e}"
         return ""
 
@@ -1097,15 +1094,21 @@ class Walk:
         memo = (text, extras if read.named is None else extras & read.named)
         if memo not in self._relevant_memo:
             # a target does not say which release its system is
-            self._relevant_memo[memo] = self._holds(read.marker, possible(read.marker), memo[1])
+            self._relevant_memo[memo] = any(
+                holds for holds, _ in self._answers(read.marker, memo[1])
+            )
         return self._relevant_memo[memo]
 
-    def _holds(self, marker: Marker, asked: Marker, extras: frozenset[str]) -> bool:
-        """Whether `asked`, which is `marker` with some answers put in, holds on some target."""
+    def _answers(self, marker: Marker, extras: frozenset[str]) -> Iterator[tuple[bool, bool]]:
+        """For each kind of client, with none or one of these extras: whether the marker holds
+        on some release of its system, and whether it does on every one."""
         written = str(marker)
         by_patch = PATCH.search(written) or WITHIN.search(written)
-        envs = self._environments(written) if by_patch else self._envs
-        return any(asked.evaluate({**e, "extra": x}) for e in envs for x in ("", *extras))
+        some = possible(marker)
+        every = settled(marker, {m[0]: False for m in COMPARISON.finditer(written)})
+        for e in self._environments(written) if by_patch else self._envs:
+            clients = [{**e, "extra": x} for x in ("", *extras)]
+            yield any(map(some.evaluate, clients)), any(map(every.evaluate, clients))
 
     # -------------------------------------------------------------- results
     def unavailable(self) -> dict[str, dict[str, list[str]]]:
@@ -1213,12 +1216,15 @@ class Walk:
         return any(p is not None and p.kept for p in on)
 
     def _regardless(self, read: Read, extras: frozenset[str]) -> bool:
-        """Whether a dependency applies whatever the release of the system is."""
+        """Whether no client's need for a dependency hangs on the release of its system.
+
+        Each kind of client is looked at by itself: that all on Windows need it says nothing
+        about those on Linux.
+        """
         if read.marker is None:
             return True
-        no = {m[0]: False for m in COMPARISON.finditer(str(read.marker))}
         asked = extras if read.named is None else extras & read.named
-        return self._holds(read.marker, settled(read.marker, no), asked)
+        return all(some == every for some, every in self._answers(read.marker, asked))
 
     def gaps(self) -> list[tuple[Key, str, str]]:
         """Requirements of mirrored versions that nothing in the mirror satisfies.
