@@ -92,7 +92,7 @@ What a package needs cannot always be read without running its build script, whi
 | --- | --- | --- |
 | `unreadable` | The metadata of a file could not be read. | What it needs may be missing |
 | `hidden` | A source archive states no dependencies, but its build script names some. | May be missing |
-| `unparsed` | A dependency is written in a form that cannot be parsed. uv repairs some of these. | Not followed |
+| `unparsed` | A dependency is written in a form that cannot be parsed. uv refuses such a release altogether. | Not followed |
 | `address` | A dependency is given as `name @ https://...`. | The package of that name on the index, not the file at that address |
 | `extra` | An extra is asked for that no mirrored version has. | What it would bring is not known |
 | `build` | A build asks for more than the archive declares, by `setup_requires` or because its build backend adds tools of its own. | The build may fail |
