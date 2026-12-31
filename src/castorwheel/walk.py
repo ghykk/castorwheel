@@ -1151,7 +1151,6 @@ class Walk:
         with the pages, so nothing here may go by which of them was first.
         """
         found: dict[tuple[str, str, str], set[Version]] = {}
-        linux = any(t.platform.glibc for t in self.targets)
         for p in self.projects.values():
 
             def add(
@@ -1169,16 +1168,23 @@ class Walk:
                     continue
                 if versions:
                     add(kind, detail, versions)
-            for backend, versions in p.backends.items():
-                lacking = [
-                    tool
-                    for tool in BACKENDS[backend]
-                    if (linux or tool not in LINUX_ONLY) and not self._mirrored(p.key, tool)
-                ]
-                if lacking and self.build_tools:
-                    also = " and ".join(lacking)
-                    why = f"{backend} also asks for {also} where the machine has none"
-                    add("build", why, versions)
+            for backend, versions in p.backends.items() if self.build_tools else ():
+                for version in versions:
+                    building = self._building(p.kept.get(version, []))
+                    lacking = [
+                        tool
+                        for tool in BACKENDS[backend]
+                        if not self._mirrored(
+                            p.key,
+                            tool,
+                            [t for t in building if t.platform.glibc or tool not in LINUX_ONLY],
+                        )
+                    ]
+                    if lacking:
+                        also = " and ".join(lacking)
+                        why = f"{backend} also asks for {also} where the machine has none, and "
+                        why += "not every target that has to build this finds it here"
+                        add("build", why, [version])
             extras = self._extras_of(p)
             for (text, build), versions in p.vague.items():
                 read = self._reading(text)
@@ -1211,10 +1217,24 @@ class Walk:
             key=lambda d: (order.index(d.kind), d),
         )
 
-    def _mirrored(self, asking: Key, name: str) -> bool:
-        """Whether a package is mirrored on an index that a client of `asking` gets it from."""
+    def _building(self, files: list[File]) -> list[Target]:
+        """The targets that have to build a version from its source archive: those with some
+        client that no wheel of it serves."""
+        wheels = [(f, fits(f, self.targets)) for f in files if f.is_wheel and not f.yanked]
+        return [
+            t
+            for t in self.targets
+            if any(
+                _left(f, frozenset({t}), wheels) for f in files if not f.is_wheel and fits(f, [t])
+            )
+        ]
+
+    def _mirrored(self, asking: Key, name: str, targets: list[Target]) -> bool:
+        """Whether each of these targets can install some mirrored version of a package, from
+        an index that a client of `asking` gets it from."""
         on = (self.projects.get(Key(u, name)) for u in self.route(name, asking.upstream))
-        return any(p is not None and p.kept for p in on)
+        files = [f for p in on if p for kept in p.kept.values() for f in kept]
+        return all(any(fits(f, [t]) for f in files) for t in targets)
 
     def _regardless(self, read: Read, extras: frozenset[str]) -> bool:
         """Whether no client's need for a dependency hangs on the release of its system.

@@ -144,6 +144,13 @@ def test_a_tool_that_a_build_backend_adds_is_said_unless_it_is_mirrored():
     assert "ninja" not in doubt.detail and "patchelf" in doubt.detail
     windows = build(["3.12"], ["windows-amd64"])
     assert walk(["pkg", "ninja"], index, targets=windows).doubts() == []
+    # a tool for one system is none for the other, unless only the first has to build
+    index |= {"ninja": {"ninja-1-py3-none-win_amd64.whl": Info()}, "patchelf": {"1": Info()}}
+    named = ["pkg", "ninja", "patchelf"]
+    (doubt,) = walk(named, index, targets=BOTH).doubts()
+    assert "ninja" in doubt.detail and "patchelf" not in doubt.detail
+    index["pkg"]["pkg-1-cp312-cp312-manylinux_2_17_x86_64.whl"] = Info()
+    assert walk(named, index, targets=BOTH).doubts() == []
 
 
 @pytest.mark.parametrize(
