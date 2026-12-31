@@ -570,13 +570,17 @@ class Mirror:
         walk = self.walk
         walk.published(listed, lost)
         for p in map(walk.projects.__getitem__, walk.unknown_extras()):
-            # A wheel that only an earlier sync read can have the extra all the same.
+            # A file that only an earlier sync read can have the extra all the same.
             for f in (f for files in listed(p.key).values() for f in files):
-                if f.is_wheel and not walk.read(p.key, f):
+                if not walk.read(p.key, f):
                     where = self.stores[p.key.upstream].path(f.hashes["sha256"], f.filename)
                     with contextlib.suppress(OSError, dists.DistError):
-                        data = where.with_name(f"{f.filename}.metadata").read_bytes()
-                        walk.offer(p, f.filename, dists.parse_metadata(data))
+                        if f.is_wheel:
+                            data = where.with_name(f"{f.filename}.metadata").read_bytes()
+                            info = dists.parse_metadata(data)
+                        else:
+                            info = dists.read_sdist(where)
+                        walk.offer(p, f.filename, info)
         for name, store in self.stores.items():
             try:
                 before = store.uncertain()

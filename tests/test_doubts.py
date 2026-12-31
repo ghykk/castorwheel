@@ -436,6 +436,21 @@ def test_an_extra_that_a_condition_names_counts_once_its_file_is_published(run, 
     assert recorded(run) == []
 
 
+def test_an_extra_that_only_a_kept_source_archive_has_is_there(run, tmp_path):
+    index = Index("pypi.test")
+    info = "Metadata-Version: 2.2\nName: lib\nVersion: 1\nProvides-Extra: fast\n"
+    index.add("pkg", wheel("pkg", "1", ["lib[fast]"]))
+    index.add("lib", sdist("lib", "1", {"PKG-INFO": info}))
+    for name in ("setuptools", "wheel"):
+        index.add(name, wheel(name, "70"))
+    assert run("sync", toml=TOML, index=index).exit_code == 0
+    assert recorded(run) == []
+    index.projects["lib"].clear()
+    index.add("lib", wheel("lib", "2"))
+    later(run, tmp_path)
+    assert recorded(run) == []
+
+
 def test_a_withdrawn_wheel_does_not_speak_for_an_archive_the_mirror_kept(run, tmp_path):
     index = uncertain_index()
     assert run("sync", toml=TOML, index=index).exit_code == 0
