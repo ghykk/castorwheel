@@ -536,14 +536,18 @@ def _left(
     A client is a target on one patch release of its Python. A wheel for 3.13.1 to 3.13.3
     leaves 3.13.0 and 3.13.4 to the archive, where the archive is for those as well.
     """
-    for t in match:
-        left = releases(archive.requires_python or "", t.python)
-        for f, fitting in wheels:
-            if t in fitting:
-                left -= releases(f.requires_python or "", t.python)
-        if left:
-            return True
-    return False
+    return any(_unserved(archive, t, wheels) for t in match)
+
+
+def _unserved(
+    archive: File, target: Target, wheels: list[tuple[File, frozenset[Target]]]
+) -> frozenset[int]:
+    """The patch releases of a target's Python that are left to this source archive."""
+    left = releases(archive.requires_python or "", target.python)
+    for f, fitting in wheels:
+        if target in fitting:
+            left -= releases(f.requires_python or "", target.python)
+    return left
 
 
 class Walk:
@@ -1177,7 +1181,11 @@ class Walk:
                         if not self._mirrored(
                             p.key,
                             tool,
-                            [t for t in building if t.platform.glibc or tool not in LINUX_ONLY],
+                            {
+                                t: on
+                                for t, on in building.items()
+                                if t.platform.glibc or tool not in LINUX_ONLY
+                            },
                         )
                     ]
                     if lacking:
@@ -1217,24 +1225,31 @@ class Walk:
             key=lambda d: (order.index(d.kind), d),
         )
 
-    def _building(self, files: list[File]) -> list[Target]:
-        """The targets that have to build a version from its source archive: those with some
-        client that no wheel of it serves."""
+    def _building(self, files: list[File]) -> dict[Target, frozenset[int]]:
+        """The targets that have to build a version from its source archive, each with the
+        patch releases of its Python that no wheel serves."""
         wheels = [(f, fits(f, self.targets)) for f in files if f.is_wheel and not f.yanked]
-        return [
-            t
-            for t in self.targets
-            if any(
-                _left(f, frozenset({t}), wheels) for f in files if not f.is_wheel and fits(f, [t])
-            )
-        ]
+        out: dict[Target, frozenset[int]] = {}
+        for f in files:
+            for t in fits(f, self.targets) if not f.is_wheel else ():
+                if on := _unserved(f, t, wheels):
+                    out[t] = out.get(t, frozenset()) | on
+        return out
 
-    def _mirrored(self, asking: Key, name: str, targets: list[Target]) -> bool:
-        """Whether each of these targets can install some mirrored version of a package, from
-        an index that a client of `asking` gets it from."""
-        on = (self.projects.get(Key(u, name)) for u in self.route(name, asking.upstream))
-        files = [f for p in on if p for kept in p.kept.values() for f in kept]
-        return all(any(fits(f, [t]) for f in files) for t in targets)
+    def _mirrored(self, asking: Key, name: str, clients: dict[Target, frozenset[int]]) -> bool:
+        """Whether every one of these clients can install some mirrored version of a package,
+        from an index that a client of `asking` gets it from."""
+        left = dict(clients)
+        for upstream in self.route(name, asking.upstream):
+            p = self.projects.get(Key(upstream, name))
+            for f in (f for files in p.kept.values() for f in files) if p else ():
+                for t in fits(f, list(left)):
+                    left[t] -= releases(f.requires_python or "", t.python)
+                    if not left[t]:
+                        del left[t]
+                if not left:
+                    return True
+        return not left
 
     def _regardless(self, read: Read, extras: frozenset[str]) -> bool:
         """Whether no client's need for a dependency hangs on the release of its system.

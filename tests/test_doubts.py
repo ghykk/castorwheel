@@ -149,6 +149,12 @@ def test_a_tool_that_a_build_backend_adds_is_said_unless_it_is_mirrored():
     named = ["pkg", "ninja", "patchelf"]
     (doubt,) = walk(named, index, targets=BOTH).doubts()
     assert "ninja" in doubt.detail and "patchelf" not in doubt.detail
+    # nor is one that only later patch releases of the Python can install
+    index["ninja"] = {"1": Info()}
+    late = {"ninja-1-py3-none-any.whl": ">=3.12.5"}
+    assert walk(named, index, targets=BOTH, python=late).doubts() == [doubt]
+    assert walk(named, index, targets=BOTH).doubts() == []
+    index["ninja"] = {"ninja-1-py3-none-win_amd64.whl": Info()}
     index["pkg"]["pkg-1-cp312-cp312-manylinux_2_17_x86_64.whl"] = Info()
     assert walk(named, index, targets=BOTH).doubts() == []
 
