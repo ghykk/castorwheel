@@ -889,7 +889,8 @@ def test_prune_does_not_take_an_index_that_lost_its_pages_for_one_that_lists_not
     assert all(p.is_file() for p in files)
     assert (preview.exit_code, removal.exit_code, candidates) == (1, 1, []), preview.stdout
     said = " ".join(removal.stderr.split())
-    assert said == " ".join(preview.stderr.split())
+    # the same words, whatever second each was logged in
+    assert said.split(" ERROR ")[1:] == " ".join(preview.stderr.split()).split(" ERROR ")[1:] != []
     assert "pypi holds 8 files, and generation" in said
     assert "no list of projects for it at pypi/simple/index.json" in said
     assert "nothing was pruned" in said
