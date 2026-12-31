@@ -10,8 +10,11 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import tomllib
+from contextlib import contextmanager
 from hashlib import sha256
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from fake import Index, sdist, wheel
@@ -41,7 +44,7 @@ def full_index(root, index):
     return root.resolve().as_uri()
 
 
-def lock(directory, url, deps, target):
+def lock(directory, url, deps, target, options=("--offline",)):
     directory.mkdir()
     environment = f"{target} and implementation_name == 'cpython'"
     (directory / "pyproject.toml").write_text(f"""
@@ -58,7 +61,7 @@ environments = {json.dumps([environment])}
         [
             "uv",
             "lock",
-            "--offline",
+            *options,
             "--no-python-downloads",
             "--python",
             sys.executable,
@@ -84,9 +87,9 @@ def versions(graph):
     return {p["name"]: p["version"] for p in graph["package"] if p["name"] != "client-demo"}
 
 
-def compare(run, tmp_path, index, roots, deps, expected, target=LINUX, skip=(), check=True):
+def settings(roots, target=LINUX, skip=()):
     platform = "windows-amd64" if target.startswith(WINDOWS) else "manylinux_2_40_x86_64"
-    toml = f"""
+    return f"""
 skip-extras = {json.dumps(skip)}
 [targets]
 python = ["{PYTHON}"]
@@ -95,6 +98,10 @@ platforms = ["{platform}"]
 url = "https://pypi.test/simple"
 packages = {json.dumps(roots)}
 """
+
+
+def compare(run, tmp_path, index, roots, deps, expected, target=LINUX, skip=(), check=True):
+    toml = settings(roots, target, skip)
     upstream = full_index(tmp_path / "upstream", index)
     synced = run("sync", toml=toml, index=index)
     assert synced.exit_code == 0, synced.stderr
@@ -346,3 +353,94 @@ def test_a_published_extra_for_newer_releases_of_windows_is_locked_as_upstream(r
     asked = ["photini[pyqt6]==2026.11.1"]
     skip = ["pyqt6-linux"]  # it asks for PyQt6 too, and would hide what is missing
     compare(run, tmp_path, index, asked, asked, expected, system, skip, check=False)
+
+
+class Pages(SimpleHTTPRequestHandler):
+    """Serves the JSON pages, as uv reads upload times from no other kind."""
+
+    def translate_path(self, path):
+        return super().translate_path(path + "index.json" if path.endswith("/") else path)
+
+    def guess_type(self, path):
+        page = str(path).endswith("index.json")
+        return "application/vnd.pypi.simple.v1+json" if page else "application/octet-stream"
+
+    def log_message(self, *args):
+        pass
+
+
+@contextmanager
+def serving(root):
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0), lambda *args: Pages(*args, directory=os.fspath(root))
+    )
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# When the wheels of each release of pnu-libpnu were uploaded to PyPI.
+LIBPNU = {
+    "1.0.0": "2022-02-28T10:06:34.886173Z",
+    "1.1.0": "2022-03-27T08:51:29.968776Z",
+    "1.1.1": "2022-12-17T15:06:25.370442Z",
+    "1.1.2": "2022-12-17T15:21:53.439014Z",
+    "1.2.0": "2023-05-08T11:45:14.486249Z",
+    "1.2.1": "2024-03-10T11:32:26.563147Z",
+    "1.3.0": "2024-03-14T00:40:24.128720Z",
+}
+
+
+@needs_uv
+def test_every_release_of_a_dependency_without_a_version_is_there_for_a_lock_with_a_date(
+    run, tmp_path
+):
+    """pnu-libmanconf 1.1.2 asks for `pnu-libpnu` and no more, so the date a client locks by
+    decides which release it gets. Without that one the lock still succeeds, with the release
+    before it, and only the comparison with upstream shows it."""
+    index = Index("pypi.test")
+    parent = wheel("pnu-libmanconf", "1.1.2", ["pnu-libpnu"])
+    index.add("pnu-libmanconf", parent)
+    index.uploaded[parent[0]] = "2022-03-06T21:52:55.301520Z"
+    for version, when in LIBPNU.items():
+        release = wheel("pnu-libpnu", version)
+        index.add("pnu-libpnu", release)
+        index.uploaded[release[0]] = when
+    for name, files in index.projects.items():
+        directory = tmp_path / "upstream" / name
+        directory.mkdir(parents=True)
+        page = json.loads(index.page(name)[1])
+        for entry in page["files"]:
+            entry |= {"url": entry["filename"], "core-metadata": False}
+            (directory / entry["filename"]).write_bytes(files[entry["filename"]])
+        (directory / "index.json").write_text(json.dumps(page))
+
+    toml = settings(["pnu-libmanconf>=1.1.2"])  # and no `[minimums]` for pnu-libpnu
+    synced = run("sync", toml=toml, index=index)
+    assert synced.exit_code == 0, synced.stderr
+    live = Store(load(tmp_path / "castorwheel.toml").mirror, "pypi").live
+
+    with serving(tmp_path / "upstream") as upstream, serving(live) as mirror:
+
+        def locked(name, url, cutoff):
+            options = ("--exclude-newer", cutoff)
+            return lock(tmp_path / name, url, ["pnu-libmanconf==1.1.2"], LINUX, options)
+
+        # The two are 15 minutes apart.
+        first, second = "2022-12-17T15:16:25Z", "2022-12-17T15:31:53Z"
+        for cutoff, expected in ((first, "1.1.1"), (second, "1.1.2")):
+            full = locked(f"full-{expected}", upstream, cutoff)
+            assert versions(full) == {"pnu-libmanconf": "1.1.2", "pnu-libpnu": expected}
+            assert locked(f"copy-{expected}", f"{mirror}/simple", cutoff) == full
+
+        page = live / "simple/pnu-libpnu/index.json"
+        data = json.loads(page.read_bytes())
+        data["files"] = [f for f in data["files"] if "-1.1.1-" not in f["filename"]]
+        assert len(data["files"]) == len(LIBPNU) - 1
+        page.unlink()
+        page.write_text(json.dumps(data))
+        without = locked("without", f"{mirror}/simple", first)
+        assert versions(without) == {"pnu-libmanconf": "1.1.2", "pnu-libpnu": "1.1.0"}
