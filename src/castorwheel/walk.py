@@ -1164,7 +1164,12 @@ class Walk:
 
             # Where a release has a wheel, the wheel speaks for its source archive: a client
             # that locks reads the wheel, and takes what it needs to hold everywhere.
-            spoken = {v for v, files in p.kept.items() if any(f.is_wheel for f in files)}
+            # A withdrawn wheel does so only where the archive is withdrawn as well.
+            spoken = {
+                v
+                for v, files in p.kept.items()
+                if any(f.is_wheel and (not f.yanked or all(o.yanked for o in files)) for f in files)
+            }
             for (kind, detail), versions in p.unsure.items():
                 if kind != "build":
                     versions = versions - spoken
@@ -1237,19 +1242,24 @@ class Walk:
         return out
 
     def _mirrored(self, asking: Key, name: str, clients: dict[Target, frozenset[int]]) -> bool:
-        """Whether every one of these clients can install some mirrored version of a package,
-        from an index that a client of `asking` gets it from."""
-        left = dict(clients)
-        for upstream in self.route(name, asking.upstream):
-            p = self.projects.get(Key(upstream, name))
+        """Whether every one of these clients can install some mirrored version of a package.
+
+        Indexes that own the same name are alternatives, and a client has one of them, so
+        each has to serve them all. A withdrawn file serves none: it takes a requirement
+        that names its version, and a build backend asks for no version by name.
+        """
+
+        def serves(p: Project | None) -> bool:
+            left = dict(clients)
             for f in (f for files in p.kept.values() for f in files) if p else ():
-                for t in fits(f, list(left)):
+                for t in fits(f, list(left)) if not f.yanked else ():
                     left[t] -= releases(f.requires_python or "", t.python)
                     if not left[t]:
                         del left[t]
-                if not left:
-                    return True
-        return not left
+            return not left
+
+        on = self.route(name, asking.upstream)
+        return all(serves(self.projects.get(Key(upstream, name))) for upstream in on)
 
     def _regardless(self, read: Read, extras: frozenset[str]) -> bool:
         """Whether no client's need for a dependency hangs on the release of its system.

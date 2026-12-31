@@ -40,11 +40,20 @@ from castorwheel.walk import (
 LINUX = build(["3.12", "3.13"], ["ubuntu-24.04-x86_64"])
 
 
-def run(packages, index, targets=LINUX, extra_upstreams=(), flip=False, python=None, **options):
+def run(
+    packages,
+    index,
+    targets=LINUX,
+    extra_upstreams=(),
+    flip=False,
+    python=None,
+    withdrawn=(),
+    **options,
+):
     """index: {upstream: {project: {version or filename: Info}}}.
 
     A bare version means a pure Python wheel. `python` is the Requires-Python that the
-    page gives for a file, by filename.
+    page gives for a file, by filename. `withdrawn` names the files that are.
     """
     python = python or {}
     index = index if "pypi" in index else {"pypi": index}
@@ -71,7 +80,12 @@ def run(packages, index, targets=LINUX, extra_upstreams=(), flip=False, python=N
                     Page(
                         q.key.name,
                         [
-                            File(n, f"https://f/{n}", requires_python=python.get(n))
+                            File(
+                                n,
+                                f"https://f/{n}",
+                                requires_python=python.get(n),
+                                yanked=n in withdrawn,
+                            )
                             for n in files(q.key.name, known)
                         ],
                     )

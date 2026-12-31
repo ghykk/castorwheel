@@ -18,6 +18,7 @@ from castorwheel.dists import Info, read_sdist
 from castorwheel.doubts import KINDS, Doubt
 from castorwheel.store import Store
 from castorwheel.targets import build
+from castorwheel.walk import Upstream
 
 BOTH = build(["3.12"], ["ubuntu-24.04-x86_64", "windows-amd64"])
 OLD = "Metadata-Version: 2.1\nName: core\nVersion: 1\n"
@@ -157,6 +158,36 @@ def test_a_tool_that_a_build_backend_adds_is_said_unless_it_is_mirrored():
     index["ninja"] = {"ninja-1-py3-none-win_amd64.whl": Info()}
     index["pkg"]["pkg-1-cp312-cp312-manylinux_2_17_x86_64.whl"] = Info()
     assert walk(named, index, targets=BOTH).doubts() == []
+
+
+def test_a_withdrawn_tool_is_none_for_a_build():
+    index = {"pkg": {"pkg-1.tar.gz": Info(backend="mesonpy")}, "patchelf": {"1": Info()}}
+    index["ninja"] = {"1": Info()}
+    named, gone = ["pkg", "patchelf", "ninja==1"], ["ninja-1-py3-none-any.whl"]
+    assert walk(named, index).doubts() == []
+    (doubt,) = walk(named, index, withdrawn=gone).doubts()
+    assert doubt.kind == "build" and "ninja" in doubt.detail
+
+
+def test_a_tool_has_to_be_on_each_index_a_client_can_have():
+    """Two indexes that own a name are alternatives, such as two CUDA builds."""
+    pypi = {"pkg": {"pkg-1.tar.gz": Info(backend="mesonpy")}, "patchelf": {"1": Info()}}
+    index = {"pypi": pypi, "one": {"ninja": {"1": Info()}}, "two": {"ninja": {"1": Info()}}}
+    owns = frozenset({"ninja"})
+    one, two = (Upstream(name, f"https://{name}/", ("ninja",), owns) for name in ("one", "two"))
+    named = ["pkg", "patchelf"]
+    assert walk(named, index, extra_upstreams=(one, two)).doubts() == []
+    two = Upstream("two", "https://two/", (), owns)
+    (doubt,) = walk(named, index, extra_upstreams=(one, two)).doubts()
+    assert doubt.kind == "build" and "ninja" in doubt.detail
+
+
+def test_a_withdrawn_wheel_does_not_speak_for_an_archive_that_stands():
+    files = {"pkg-1.tar.gz": Info(doubts={"hidden": "x"}), "pkg-1-py3-none-any.whl": Info()}
+    index, wheel_, both = {"pkg": files}, ["pkg-1-py3-none-any.whl"], list(files)
+    assert walk(["pkg"], index).doubts() == []
+    assert [d.kind for d in walk(["pkg"], index, withdrawn=wheel_).doubts()] == ["hidden"]
+    assert walk(["pkg==1"], index, withdrawn=both, sdists="always").doubts() == []
 
 
 @pytest.mark.parametrize(
