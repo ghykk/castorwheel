@@ -1182,11 +1182,12 @@ class Walk:
             extras = self._extras_of(p)
             for (text, build), versions in p.vague.items():
                 read = self._reading(text)
+                active = frozenset() if build else extras  # a build is asked for with none
                 if (
                     read.doubt is None
                     or (build and not self.build_tools)
-                    or not self._applies(text, read, frozenset() if build else extras)
-                    or (read.doubt[0] == "system" and self._regardless(read, extras))
+                    or not self._applies(text, read, active)
+                    or (read.doubt[0] == "system" and self._regardless(read, active))
                 ):
                     continue
                 kind, why = read.doubt

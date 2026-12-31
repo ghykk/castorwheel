@@ -73,6 +73,14 @@ def test_a_dependency_for_some_releases_of_the_system_is_said(marker, said):
     assert found == ([("system", "pypi/pkg")] if said else [])
 
 
+def test_an_extra_in_use_settles_nothing_for_a_build():
+    text = "lib; extra == 'fast' or platform_release == '7'"
+    index = {"lib": {"1": Info()}, "pkg": {"pkg-1.tar.gz": Info(extras=["fast"], build=[text])}}
+    assert [d.kind for d in walk(["pkg"], index).doubts()] == ["system"]
+    index["pkg"] = {"1": Info([text], extras=["fast"])}
+    assert walk(["pkg"], index).doubts() == []
+
+
 def test_a_name_that_no_target_has_is_undecided_with_every_packaging(monkeypatch):
     """packaging 25.0 and 26.0 raise KeyError here, and not an error of their own."""
 
