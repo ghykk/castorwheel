@@ -12,7 +12,8 @@ permissions:
   contents: read
 
 # One uv for every job. Dependabot keeps the actions below current, but not this
-# number: raise it by hand, inside the range that [build-system] in pyproject.toml allows.
+# number: raise it by hand, here and in parity.yml, inside the range that [build-system] in
+# pyproject.toml allows.
 env:
   UV_VERSION: "0.14.0"
 
@@ -34,7 +35,7 @@ jobs:
       - run: uv sync --locked
       - run: uv run ruff check
       - run: uv run ruff format --check
-      - run: uv run mypy src
+      - run: uv run mypy src parity
       - run: uv run reuse lint
       - name: Build, then install and run the wheel on its own
         run: |

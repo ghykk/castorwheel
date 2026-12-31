@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: 2026 ghykk
+#
+# SPDX-License-Identifier: MIT
+
+# Locks real projects from PyPI and from a mirror, and reports how far the locks agree. It only
+# reports: differences leave the run green. See "Lock parity" in README.md.
+name: Lock parity
+
+on:
+  schedule:
+    - cron: "23 4 * * 1" # Mondays
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read # to carry on from the previous run's results
+
+# The same uv as in ci.yml: raise both together.
+env:
+  UV_VERSION: "0.14.0"
+
+concurrency:
+  group: parity
+
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv --version
+      - run: uv sync --locked --python 3.13
+      - name: Fetch the scores so far
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=lock-parity&per_page=100" \
+            --jq '[.artifacts[]
+              | select(.expired == false and .workflow_run.head_branch == env.GITHUB_REF_NAME)]
+              | max_by(.created_at) | .workflow_run.id // empty')
+          if [ -n "$last" ]; then
+            gh run download "$last" --repo "$GITHUB_REPOSITORY" --name lock-parity --dir parity-results
+          fi
+      - run: uv run --python 3.13 python -u parity/parity.py
+      - name: Show the report
+        if: always()
+        run: cat parity-results/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: lock-parity
+          path: parity-results
+          retention-days: 90

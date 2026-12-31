@@ -12,7 +12,8 @@ dist/
 build/
 *.egg-info/
 
-# a local configuration, and the mirror and state it points at
+# a local configuration, the mirror and state it points at, and what a parity run writes
 /castorwheel.toml
 /mirror/
 /state/
+/parity-results/
