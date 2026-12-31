@@ -30,6 +30,9 @@ COMPARISON = re.compile(
 _ANSWER = {True: 'python_version >= "0"', False: 'python_version < "0"'}
 _TURNED = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
 
+# The first and the last of what comes before and after a release, for `_around`.
+MARKS = ("", ".dev0", "rc99", ".post0", ".post99")
+
 Answers = Mapping[str, bool]  # comparison, as the marker has it -> whether it holds
 
 
@@ -125,6 +128,8 @@ def _kinds(name: str, comparisons: Mapping[str, tuple[str, str]]) -> Iterator[An
     seen = set()
     for is_named, found in tried:
         for choice in [()] if is_named else product((True, False), repeat=len(either)):
+            if not _agree(dict(zip(either, choice, strict=False))):
+                continue
             kind = dict(found)
             for holds, same in zip(choice, either.values(), strict=False):
                 kind.update({written: holds is plain for written, plain in same})
@@ -138,6 +143,22 @@ def _holds(marker: Marker, name: str, value: str) -> bool:
         return marker.evaluate({name: value})
     except (InvalidVersion, InvalidSpecifier, UndefinedComparison):
         return False  # a value or a text that this comparison is not made for
+
+
+def _agree(holds: Mapping[tuple[str, str], bool]) -> bool:
+    """Whether one value can have these answers on the texts it holds, or is held in.
+
+    What holds `microsoft-standard` holds `microsoft` too.
+    """
+    yes = [key for key, held in holds.items() if held]
+    within = {text for op, text in yes if op == "in it"}
+    around = {text for op, text in yes if op == "in"}
+    return all(a in b for a in within for b in around) and not any(
+        (op == "in it" and any(text in a for a in within))
+        or (op == "in" and any(b in text for b in around))
+        for (op, text), held in holds.items()
+        if not held
+    )
 
 
 def _spellings(text: str) -> list[str]:
@@ -163,8 +184,12 @@ def _around(text: str) -> list[str]:
         for i in range(len(version.release))
     ]
     ends = [release, *after]
-    beside = [f"{end}{mark}" for end in ends for mark in ("", ".dev0", "rc99", ".post99")]
-    return ["0", str(version), f"{release}.0.0.0.1", *beside, "999999999"]
+    beside = [f"{end}{mark}" for end in ends for mark in MARKS]
+    # And the next one at the last place: 10rc1 has 10rc2, which is before 10rc3.
+    following = re.sub(r"\d+$", lambda m: str(int(m[0]) + 1), version.public)
+    beside += [f"{v}{mark}" for v in (version.public, following) for mark in ("", ".dev0")]
+    found = ["0", f"{release}.0.0.0.1", *beside, "999999999"]
+    return [value for value in found if _version(value) is not None]
 
 
 def _version(text: str) -> Version | None:

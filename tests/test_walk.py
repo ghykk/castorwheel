@@ -482,6 +482,23 @@ def test_a_marker_on_the_release_of_the_system_is_judged_by_the_rest_of_it(marke
             ["lib==1; platform_release < '11'", "lib==2; platform_release >= '11rc1'"],
             ["==1", "==2"],
         ),
+        # What holds the longer text holds the shorter one as well.
+        (
+            [
+                "lib==1; 'microsoft-standard' in platform_release",
+                "lib==2; 'microsoft' not in platform_release",
+            ],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; platform_release in '10 11'", "lib==2; platform_release not in '9 10 11'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; 'WSL' in platform_release", "lib==2; platform_release in '10 11'"],
+            ["==1", "==2"],
+        ),
+        (["lib<3; platform_release > '10rc1' and platform_release < '10rc3'"], ["<3"]),
     ],
 )
 def test_requirements_are_held_together_only_on_the_systems_they_share(requirements, expected):
@@ -496,13 +513,16 @@ def test_requirements_are_held_together_only_on_the_systems_they_share(requireme
 
 def test_the_kinds_of_system_are_those_that_some_release_is():
     """Issue 39. Every combination of answers that a release gives is found, and no other."""
-    texts = ("10", "10.0", "10.2", "11", "11rc1", "10.post1")
+    texts = ("10", "10.0", "10.2", "11", "10rc1", "10rc3", "11rc1", "11a2", "10.post1", "10.post3")
+    texts += ("10.dev2", "10.dev4")
     markers = [f"platform_release {op} '{t}'" for op in ("==", "!=", "===") for t in texts]
     markers += [f"platform_release {op} '{t}'" for op in ("<", "<=", ">", ">=") for t in texts]
     markers += [f"platform_release {op}" for op in ("== '10.*'", "!= '11.*'", "~= '10.2'")]
-    marks = ("", ".0", ".dev0", "rc1", "rc2", "rc99", ".post1", ".post2", ".post99", ".0.0.0.1")
+    marks = ["", ".0", ".0.0", ".0.0.0.1", *(f".dev{n}" for n in (0, 2, 3, 4, 5))]
+    marks += [f"{kind}{n}" for kind in ("a", "rc", ".post") for n in (0, 1, 2, 3, 4, 99)]
+    marks += [f"{kind}{n}.dev0" for kind in ("a", "rc", ".post") for n in (1, 2, 3, 4)]
     numbers = ("0", "9", "10", "10.1", "10.2", "10.2.5", "10.3", "10.9", "11", "11.1", "12")
-    real = [f"{number}{mark}" for number in numbers for mark in marks] + ["10.0.0"]
+    real = [f"{number}{mark}" for number in numbers for mark in marks]
     pick = random.Random(39)
     for _ in range(300):
         asked = [Marker(m) for m in pick.sample(markers, pick.choice((2, 3)))]
