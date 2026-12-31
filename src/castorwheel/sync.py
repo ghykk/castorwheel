@@ -20,7 +20,6 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from castorwheel import dists, pages
@@ -577,8 +576,7 @@ class Mirror:
                     where = self.stores[p.key.upstream].path(f.hashes["sha256"], f.filename)
                     with contextlib.suppress(OSError, dists.DistError):
                         data = where.with_name(f"{f.filename}.metadata").read_bytes()
-                        for extra in dists.parse_metadata(data).extras:
-                            p.offered.setdefault(canonicalize_name(extra), set()).add(f.filename)
+                        walk.offer(p, f.filename, dists.parse_metadata(data))
         for name, store in self.stores.items():
             try:
                 before = store.uncertain()

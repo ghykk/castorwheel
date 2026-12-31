@@ -414,6 +414,28 @@ def test_a_wheel_settles_nothing_until_it_is_published(run, tmp_path):
     assert recorded(run) == [("extra", "core", ()), ("system", "pkg", ("1", "2"))]
 
 
+@pytest.mark.parametrize("extras", [["fast"], []])
+def test_an_extra_that_a_condition_names_counts_once_its_file_is_published(run, tmp_path, extras):
+    index = Index("pypi.test")
+    index.add("pkg", wheel("pkg", "1", ["lib[fast]"]))
+    index.add("lib", wheel("lib", "1"))
+    index.add("opt", wheel("opt", "1"))
+    assert run("sync", toml=TOML, index=index).exit_code == 0
+    assert recorded(run) == [("extra", "lib", ())]
+    index.add("lib", wheel("lib", "2", ["opt; extra == 'fast'"], extras=extras))
+    index.refuse["lib-2-py3-none-any.whl"] = 99
+    stale(tmp_path)
+    assert run("sync", "--partial", toml=TOML).exit_code == 1
+    assert recorded(run) == [("extra", "lib", ())]
+    index.refuse.clear()
+    later(run, tmp_path)
+    assert recorded(run) == []
+    # and goes on counting when only the mirror still has that file
+    del index.projects["lib"]["lib-2-py3-none-any.whl"]
+    later(run, tmp_path)
+    assert recorded(run) == []
+
+
 def test_a_withdrawn_wheel_does_not_speak_for_an_archive_the_mirror_kept(run, tmp_path):
     index = uncertain_index()
     assert run("sync", toml=TOML, index=index).exit_code == 0

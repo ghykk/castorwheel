@@ -796,8 +796,7 @@ class Walk:
         extras = {canonicalize_name(e) for e in info.extras}
         new = extras - p.declared - self.skip_extras
         p.declared |= new
-        for extra in extras:
-            p.offered.setdefault(extra, set()).add(filename)
+        self.offer(p, filename, info)
         self._note(p, f, info)
         fresh = [r for r in info.requires if r not in p.requirements]
         for text in fresh:
@@ -809,6 +808,15 @@ class Walk:
             for text in info.build:
                 if r := self._relevant(text, frozenset()):
                     self._reach(key, r, f"{filename} (to build)")
+
+    def offer(self, p: Project, filename: str, info: Info) -> None:
+        """Keep which extras a file has: those it declares, and those that only a condition
+        of its dependencies names, which a client can ask for just the same."""
+        extras = {str(canonicalize_name(e)) for e in info.extras}
+        for text in info.requires:
+            extras |= self._reading(text).named or frozenset()
+        for extra in extras:
+            p.offered.setdefault(extra, set()).add(filename)
 
     def _note(self, p: Project, f: File, info: Info) -> None:
         """Keep what is uncertain about one file, for `doubts` to weigh once all is read.
@@ -1283,11 +1291,9 @@ class Walk:
                             of.setdefault(canonicalize_name(extra), set()).add(str(p.key))
         for key, extras in asked.items():
             of_it = self.projects[key]  # what applies has been followed, so it is there
-            known = {e for e, names in of_it.offered.items() if self._versions(of_it, names)}
-            for text in of_it.requirements:  # one that no file declares can still be in use
-                known |= self._reading(text).named or frozenset()
-            for extra in known & extras.keys():
-                del extras[extra]
+            for extra, names in of_it.offered.items():
+                if extra in extras and self._versions(of_it, names):
+                    del extras[extra]
         return {key: extras for key, extras in asked.items() if extras}
 
     def recall(self, key: Key, doubts: Iterable[Doubt]) -> None:
