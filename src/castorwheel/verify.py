@@ -31,7 +31,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
 from urllib.parse import quote
@@ -42,6 +42,7 @@ from packaging.version import Version
 
 from castorwheel.config import Config
 from castorwheel.dists import parse_metadata
+from castorwheel.doubts import BadRecord, Doubt
 from castorwheel.pages import File, render
 from castorwheel.store import PAGES, Store, generation, snapshot
 from castorwheel.systems import possible, settled, systems
@@ -60,6 +61,10 @@ from castorwheel.walk import (
 NOTHING = "nothing in the mirror satisfies it for this target"
 UPSTREAM = "the upstream index had nothing for this target at the last sync"
 TOGETHER = "apply together on this target, and nothing in the mirror meets them all"
+RELEASE = (
+    "This may be no fault of the mirror: uv takes the release of the system to be empty, "
+    "and what this needs depends on it"
+)
 TRIES = 3  # checks made before giving up on a mirror that switches during every one
 
 
@@ -481,6 +486,27 @@ def _views(
     return out
 
 
+def unasked(stores: dict[str, Store]) -> tuple[list[Doubt], list[str]]:
+    """The dependencies that hang on the release of the system, which uv cannot be asked about.
+
+    Asked about another platform, uv takes `platform_release` and `platform_version` to be
+    empty. A dependency that some release needs then goes unchecked, and one that no real
+    release needs can be asked for and fail. The mirror holds the first kind all the same.
+
+    Returned with what is wrong with the records of them, for each index whose record cannot
+    be read. That is no fault in what the mirror serves.
+    """
+    out, bad = [], []
+    for name, store in stores.items():
+        try:
+            found = store.uncertain()
+        except BadRecord as e:
+            bad.append(str(e))
+            continue
+        out += [replace(d, project=f"{name}/{d.project}") for d in found if d.kind == "system"]
+    return out, bad
+
+
 T = TypeVar("T")
 
 
@@ -551,6 +577,7 @@ async def resolve(
     env = {k: v for k, v in os.environ.items() if not k.startswith("UV_")}
     env["UV_CACHE_DIR"] = str((config.state / "uv").resolve())
     gate = asyncio.Semaphore(jobs)
+    open_ = {doubt.project.partition("/")[2] for doubt in unasked(stores)[0]}
     beyond = {c.target for c in pending if (c.target.platform.glibc or UV_GLIBC) > UV_GLIBC}
     renamed: dict[tuple[Target, str], str] = {}
 
@@ -605,6 +632,9 @@ async def resolve(
             )
             or None
         )
+        # uv names the packages on the way to what it did not find.
+        if case.problem and open_ & set(re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", case.problem)):
+            case.problem += f". {RELEASE}"
 
     with contextlib.ExitStack() as stack:
         if beyond:

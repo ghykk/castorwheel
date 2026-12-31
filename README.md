@@ -84,6 +84,31 @@ Results go to standard output, and the log goes to standard error. Give `-c FILE
 
 New names deserve a look before they cross the airgap: old releases sometimes depend on misspelled or abandoned names that anyone could register.
 
+## When a dependency is uncertain
+
+What a package needs cannot always be read without running its build script, which castorwheel never does. A dependency that is missed that way leaves no trace in the mirror: a client only locks an older version than it would upstream, or fails. So `plan` and `sync` say where they had to assume something, and why.
+
+| Kind | What is uncertain | In the mirror |
+| --- | --- | --- |
+| `unreadable` | The metadata of a file could not be read. | What it needs may be missing |
+| `hidden` | A source archive states no dependencies, but its build script names some. | May be missing |
+| `unparsed` | A dependency is written in a form that cannot be parsed. uv refuses such a release altogether. | Not followed |
+| `address` | A dependency is given as `name @ https://...`. | The package of that name on the index, not the file at that address |
+| `extra` | An extra is asked for that no mirrored version has. | What it would bring is not known |
+| `build` | A build asks for more than the archive declares, by `setup_requires` or because its build backend adds tools of its own. | The build may fail |
+| `conditional` | A source archive lists dependencies, and its build script looks at the system. | Those for another system may be missing |
+| `undeclared` | A source archive states no dependencies and shows no sign of any. Most have none. | Probably complete |
+| `undecided` | The condition of a dependency has no answer, such as `sys_platform ~= 'linux'`. | Mirrored to be safe |
+| `system` | A dependency goes by `platform_release` or `platform_version`, which a target does not say. | Mirrored to be safe |
+
+`hidden`, `conditional`, `undeclared` and `unreadable` are about releases for which the mirror has no readable wheel, or about the one file that is named. Where a release has a wheel, its metadata is taken to speak for the source archive too, as uv does. `hidden`, `conditional` and `setup_requires` come from looking for words in `setup.py` and `setup.cfg`. They are signs and not proof, and a script can hide a dependency without any.
+
+**This reports, and never blocks.** Nothing here keeps a sync from publishing or changes an exit status. Each sync writes what is uncertain about the releases its pages list to `current/<upstream>/uncertain.json`, a list of entries with `project`, `kind`, `detail` and `versions`. The list is empty when nothing is uncertain, and the file is absent for an index that was last synced before this was recorded. `plan --json` has the same entries under `uncertain`, with the index in front of the project's name. Where a package is missing, name it in the configuration.
+
+An entry stays for as long as the mirror lists a file of the release, even once upstream has taken the release down or a raised minimum leaves it out of the sync, because clients are still given it. With `sync --partial`, files that could not be fetched are not on the pages, so they neither add an entry nor settle one. Such an entry is kept as it was written, for the targets of that time, and goes when `prune --delete` takes the release off the pages. `plan` does not list it, as it is about what a sync would read. `extra` entries name no version and are about what is asked for now.
+
+`verify --resolve` lists the `system` entries as not checked. uv can only be asked about another platform with an empty release and version, so a gap there would go unseen, and a requirement that no real system has can fail. A failure that goes through such a package says so, and still counts as a failure. An `uncertain.json` that cannot be read is named, and everything else is still checked: what uv could not be asked is then not known.
+
 ## Cool-down
 
 Most malicious releases, whether of a new package or slipped into a known one, are noticed and taken down within days. A cool-down keeps the mirror that far behind its indexes:
@@ -217,7 +242,7 @@ Two things to know. The directory needs a file system with symbolic links, and c
 
 ## Layout of the code
 
-- `walk.py`, `pages.py`, `dists.py`, `targets.py`: the rules. No network and, apart from opening a downloaded archive, no disk.
+- `walk.py`, `pages.py`, `dists.py`, `doubts.py`, `systems.py`, `targets.py`: the rules. No network and, apart from opening a downloaded archive, no disk.
 - `net.py`, `store.py`, `sync.py`, `prune.py`: asyncio HTTP, the directory with its generations and the switch, the steps of a sync, and what a prune finds and removes. Disk work stays off the event loop: aiofiles for reading and for writing downloads, and a worker thread for each write that must be synced and renamed into place.
 - `verify.py`, `config.py`: checking and settings.
 - `cli.py`, `report.py`, `output.py`: the typer command line, how outcomes are worded, and where text goes.
@@ -237,7 +262,7 @@ The code is licensed under MIT. See `LICENSES/MIT.txt`.
 ## Limits
 
 - CPython only, without free-threaded builds. Windows, manylinux x86_64 and aarch64; no macOS or musl.
-- Some old source-only releases reveal their dependencies only when their build script runs. The tool never runs it, and lists them instead.
+- Some old source-only releases reveal their dependencies only when their build script runs. The tool never runs it, and lists them instead: see [When a dependency is uncertain](#when-a-dependency-is-uncertain).
 - A first sync takes a while, because of the request limit below.
 
 ## Being a good client

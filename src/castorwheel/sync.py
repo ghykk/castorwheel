@@ -10,6 +10,7 @@ must reach the disk before the next step run in a worker thread.
 
 import asyncio
 import contextlib
+import functools
 import json
 import struct
 import threading
@@ -23,10 +24,12 @@ from packaging.version import InvalidVersion, Version
 
 from castorwheel import dists, pages
 from castorwheel.config import Config
+from castorwheel.doubts import BadRecord, Doubt, dump
 from castorwheel.net import FetchError, Net
 from castorwheel.output import LOG
 from castorwheel.pages import File
 from castorwheel.store import (
+    RECORD,
     Abandoned,
     Store,
     aread,
@@ -486,6 +489,7 @@ class Mirror:
         """
         moved = set() if moved is None else moved
         listed: dict[str, list[str]] = {name: [] for name in self.stores}
+        served: dict[Key, bytes] = {}  # each project's JSON page
         fixes = {name: store.fixes() for name, store in self.stores.items()}
         for p in self.walk.projects.values():
             kept = [
@@ -500,6 +504,7 @@ class Mirror:
             if made is not None:
                 listed[p.key.upstream].append(p.key.name)
                 where = f"{p.key.upstream}/simple/{p.key.name}"
+                served[p.key] = made[0]
                 yield f"{where}/index.json", made[0]
                 yield f"{where}/index.html", made[1]
         unavailable = self.walk.unavailable()
@@ -513,6 +518,7 @@ class Mirror:
                     misplaced.append((name, project))
                 elif (old := store.page(project)) is not None:
                     listed[name].append(project)
+                    served[Key(name, project)] = old[0]
                     yield f"{name}/simple/{project}/index.json", old[0]
                     yield f"{name}/simple/{project}/index.html", old[1]
         # What an index no longer owns leaves it, once an owner serves it. See `moved`.
@@ -522,8 +528,10 @@ class Mirror:
             moved.add(_moves(project, name, owners, ready))
             if not ready and (old := self.stores[name].page(project)) is not None:
                 listed[name].append(project)
+                served[Key(name, project)] = old[0]
                 yield f"{name}/simple/{project}/index.json", old[0]
                 yield f"{name}/simple/{project}/index.html", old[1]
+        uncertain = self._uncertain(served, lost)
         for name in self.stores:
             # Every index gets its list of projects, an empty one too. An index with no
             # list is then one whose pages were lost, or that no sync has published, and
@@ -533,11 +541,55 @@ class Mirror:
             yield f"{name}/simple/index.html", root[1]
             found = json.dumps(unavailable[name], indent=1, sort_keys=True).encode() + b"\n"
             yield f"{name}/unavailable.json", found
+            yield f"{name}/{RECORD}", dump(uncertain[name])
             if fixes[name]:  # only ever added to: a version passes its cool-down once
                 record = json.dumps(fixes[name], indent=1, sort_keys=True).encode() + b"\n"
                 yield f"{name}/fixes.json", record
         for name in gone:  # an index taken out of the configuration: lock files still name it
             yield from carried(self.config.mirror, name)
+
+    def _uncertain(
+        self, served: dict[Key, bytes], lost: set[tuple[Key, str]]
+    ) -> dict[str, list[Doubt]]:
+        """What to write down as uncertain, by index: what this walk was unsure of, and what
+        an earlier sync was, for files the walk did not read and the pages still list.
+
+        `served` has the new pages, which are what all of it goes by.
+        """
+
+        @functools.cache
+        def listed(key: Key) -> dict[Version, list[File]]:
+            out: dict[Version, list[File]] = {}
+            for e in json.loads(served[key])["files"] if key in served else ():
+                f = File(e["filename"], e["url"], e["hashes"], e["size"])
+                f.requires_python, f.yanked = e.get("requires-python"), e["yanked"]
+                if (version := file_version(f)) is not None:
+                    out.setdefault(version, []).append(f)
+            return out
+
+        walk = self.walk
+        walk.published(listed, lost)
+        for p in map(walk.projects.__getitem__, walk.unknown_extras()):
+            # A wheel that only an earlier sync read can have the extra all the same.
+            for f in (f for files in listed(p.key).values() for f in files):
+                if f.is_wheel and not walk.read(p.key, f):
+                    where = self.stores[p.key.upstream].path(f.hashes["sha256"], f.filename)
+                    with contextlib.suppress(OSError, dists.DistError):
+                        data = where.with_name(f"{f.filename}.metadata").read_bytes()
+                        walk.offer(p, f.filename, dists.parse_metadata(data))
+        for name, store in self.stores.items():
+            try:
+                before = store.uncertain()
+            except BadRecord as e:
+                LOG.warning("%s. What it said of files no longer upstream is lost", e)
+                continue
+            for project in sorted({d.project for d in before}):
+                walk.recall(Key(name, project), [d for d in before if d.project == project])
+        out: dict[str, list[Doubt]] = {name: [] for name in self.stores}
+        for doubt in walk.doubts():
+            upstream, _, project = doubt.project.partition("/")
+            out[upstream].append(replace(doubt, project=project))
+        return out
 
     async def _place(self, key: Key, f: File, report: Report) -> None:
         store = self.stores[key.upstream]
