@@ -472,6 +472,8 @@ def test_source_archives_bring_their_build_tools(tmp_path):
             True,
         ),
         ('dependencies = "lib"', [], False),  # not a list: no build accepts this
+        ("[project.optional-dependencies]\nx = 1", [], False),
+        ('optional-dependencies = ["lib"]', [], False),
     ],
 )
 def test_what_pyproject_toml_states_stands_in_for_metadata_that_is_not_there(

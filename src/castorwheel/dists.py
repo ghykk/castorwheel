@@ -174,7 +174,12 @@ def _add_project(info: Info, project: dict[str, Any]) -> None:
     """
     dynamic = project.get("dynamic", [])
     needs, optional = project.get("dependencies", []), project.get("optional-dependencies", {})
-    if not (isinstance(dynamic, list) and isinstance(needs, list) and isinstance(optional, dict)):
+    if not (
+        isinstance(dynamic, list)
+        and isinstance(needs, list)
+        and isinstance(optional, dict)
+        and all(isinstance(wanted, list) for wanted in optional.values())
+    ):
         return  # not a table that a build would accept
     if "dependencies" not in dynamic:
         info.requires += map(str, needs)

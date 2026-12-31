@@ -91,7 +91,10 @@ def _kinds(comparisons: Mapping[str, tuple[str, str]]) -> Iterator[Answers]:
         for op, text in comparisons.values()
         if op in ("==", "===", "!=") and not text.endswith(".*")
     }
-    bounds = sorted({_order(text) for op, text in comparisons.values() if op in _TURNED})
+    ends = {_order(text) for op, text in comparisons.values() if op in _TURNED}
+    for op, text in comparisons.values():
+        ends.update(_range(op, text) or ())
+    bounds = sorted(ends)
     # Those that go neither by one value nor by order can be answered either way.
     free = sorted({p for op, text in comparisons.values() if (p := _plain(op, text)) is not None})
     seen = set()
@@ -99,7 +102,10 @@ def _kinds(comparisons: Mapping[str, tuple[str, str]]) -> Iterator[Answers]:
     def kind(at: float, value: str | None, holding: Mapping[tuple[str, str], bool]) -> Answers:
         out = {}
         for written, (op, text) in comparisons.items():
-            if (plain := _plain(op, text)) is not None:
+            if (between := _range(op, text)) is not None:
+                first, end = map(bounds.index, between)
+                out[written] = (first <= at < end) is (op != "!=")
+            elif (plain := _plain(op, text)) is not None:
                 answer = holding[plain] if value is None else _holds(plain, value)
                 out[written] = answer is not (op.startswith("not") or op == "!=")
             elif op in _TURNED:
@@ -132,12 +138,30 @@ def _kinds(comparisons: Mapping[str, tuple[str, str]]) -> Iterator[Answers]:
                 yield answers
 
 
+def _range(op: str, text: str) -> tuple[Order, Order] | None:
+    """The first version that `== 10.*` or `~= 10.2` accepts, and the first one after those."""
+    if op in ("==", "!=") and text.endswith(".*"):
+        head, first = text[:-2], f"{text[:-2]}.dev0"
+    elif op == "~=":
+        head, first = text.rpartition(".")[0], text
+    else:
+        return None
+    try:
+        *start, last = Version(head).release
+        end = ".".join(map(str, (*start, last + 1)))
+        return (0, Version(first)), (0, Version(f"{end}.dev0"))
+    except InvalidVersion:
+        return None
+
+
 def _plain(op: str, text: str) -> tuple[str, str] | None:
     """A comparison that is neither with one value nor by order, without its negation."""
+    if _range(op, text) is not None:
+        return None
     if op.removesuffix(" it").endswith("in"):
         return op.removeprefix("not "), text
     if op == "~=" or (op in ("==", "!=") and text.endswith(".*")):
-        return "~=" if op == "~=" else "==", text
+        return "~=" if op == "~=" else "==", text  # of what is no version
     return None
 
 
@@ -147,10 +171,7 @@ def _holds(plain: tuple[str, str], value: str) -> bool:
         return text in value
     if op == "in":
         return value in text
-    if op == "==":
-        return f"{value}.".startswith(text.removesuffix("*"))
-    head, _, _ = text.rpartition(".")
-    return f"{value}.".startswith(f"{head}.") and _order(value) >= _order(text)
+    return op == "==" and f"{value}.".startswith(text.removesuffix("*"))
 
 
 def _order(text: str) -> Order:

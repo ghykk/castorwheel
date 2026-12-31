@@ -428,6 +428,31 @@ def test_a_marker_on_the_release_of_the_system_is_judged_by_the_rest_of_it(marke
             ["lib<3; platform_release in '10 11'", "lib>=2; platform_release == '10'"],
             ["<3", "<3,>=2"],
         ),
+        # 10 and 11 again, by the first number only.
+        (
+            ["lib==1; platform_release == '10.*'", "lib==2; platform_release == '11.*'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; platform_release == '10.*'", "lib==2; platform_release != '10.*'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; platform_release ~= '10.0'", "lib==2; platform_release >= '11'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib==1; platform_release ~= '10.2'", "lib==2; platform_release < '10.2'"],
+            ["==1", "==2"],
+        ),
+        (
+            ["lib<3; platform_release == '10.*'", "lib>=2; platform_release == '10.5'"],
+            ["<3", "<3,>=2"],
+        ),
+        (
+            ["lib<3; platform_release == '10.*'", "lib>=2; platform_release ~= '10.2'"],
+            ["<3", "<3,>=2"],
+        ),
     ],
 )
 def test_requirements_are_held_together_only_on_the_systems_they_share(requirements, expected):
